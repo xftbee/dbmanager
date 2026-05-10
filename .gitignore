@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyc
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Virtual environment
+venv/
+.venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.sw?
+*.suo
+
+# Local configs
+.env
+.env.local
+
+# Misc
+*.log
+*.sqlite3
+.DS_Store
