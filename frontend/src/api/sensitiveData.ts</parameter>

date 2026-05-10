@@ -1,0 +1,38 @@
+import http from './http'
+import type { AxiosPromise } from 'axios'
+
+const axios = http
+
+export interface SensitiveColumn {
+  table_schema: string
+  table_name: string
+  column_name: string
+  data_type: string
+  sensitive_type: string
+  confidence: string
+  sample_values: string[]
+  has_rule: boolean
+}
+
+export interface ScanResult {
+  total_tables: number
+  scanned_tables: number
+  sensitive_columns: SensitiveColumn[]
+  summary: Record<string, number>
+  scanned_at: string
+}
+
+export const sensitiveDataApi = {
+  /** 扫描指定数据库，识别敏感字段 */
+  discover: (instanceId: number, database: string, tables?: string[]): AxiosPromise<ScanResult> =>
+    axios.post('/sensitive-data/discover', { instance_id: instanceId, database, tables }),
+
+  /** 将扫描结果一键生成脱敏规则 */
+  generateRules: (columns: SensitiveColumn[]): AxiosPromise<{
+    created_count: number
+    skipped_count: number
+    created: string[]
+    skipped: string[]
+  }> =>
+    axios.post('/sensitive-data/generate-rules', { columns }),
+}

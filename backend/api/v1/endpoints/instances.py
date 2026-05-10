@@ -1,0 +1,221 @@
+import time
+from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks
+from sqlalchemy.ext.asyncio import AsyncSession
+from typing import List
+from db.database import get_db
+from schemas.instance import (
+    InstanceCreate, InstanceUpdate, InstanceResponse, 
+    InstanceDetailResponse, InstanceTestResult, InstanceWithDatabases,
+    DatabaseResponse
+)
+from services.instance_service import InstanceService
+from services.db_executor import (
+    MySQLExecutor, PostgreSQLExecutor, MongoDBExecutor, RedisExecutor,
+    TiDBExecutor, OceanBaseExecutor, OpenGaussExecutor,
+    ClickHouseExecutor, StarRocksExecutor, DorisExecutor, GreenplumExecutor, DM8Executor
+)
+from core.security import get_current_user
+from models.user import User
+
+router = APIRouter(prefix="/instances", tags=["实例管理"])
+
+
+def get_executor(db_type: str):
+    executors = {
+        "mysql": MySQLExecutor,
+        "postgresql": PostgreSQLExecutor,
+        "mongodb": MongoDBExecutor,
+        "redis": RedisExecutor,
+        "tidb": TiDBExecutor,
+        "oceanbase": OceanBaseExecutor,
+        "opengauss": OpenGaussExecutor,
+        "clickhouse": ClickHouseExecutor,
+        "starrocks": StarRocksExecutor,
+        "doris": DorisExecutor,
+        "greenplum": GreenplumExecutor,
+        "dm8": DM8Executor,
+    }
+    return executors.get(db_type.lower())
+
+
+@router.get("", response_model=List[InstanceResponse])
+async def list_instances(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    return await InstanceService.get_instances(db, current_user.id, current_user.role)
+
+
+@router.post("", response_model=InstanceResponse, status_code=status.HTTP_201_CREATED)
+async def create_instance(
+    body: InstanceCreate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    return await InstanceService.create_instance(db, body, current_user.id)
+
+
+@router.get("/with-databases", response_model=List[InstanceWithDatabases])
+async def get_instances_with_databases(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """获取所有实例及其数据库（用于权限申请）"""
+    return await InstanceService.get_instances_with_databases(db)
+
+
+@router.get("/{instance_id}", response_model=InstanceResponse)
+async def get_instance(
+    instance_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    instance = await InstanceService.get_instance(db, instance_id)
+    if not instance:
+        raise HTTPException(status_code=404, detail="实例不存在")
+    return instance
+
+
+@router.put("/{instance_id}", response_model=InstanceResponse)
+async def update_instance(
+    instance_id: int,
+    body: InstanceUpdate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    instance = await InstanceService.update_instance(db, instance_id, body)
+    if not instance:
+        raise HTTPException(status_code=404, detail="实例不存在")
+    return instance
+
+
+@router.delete("/{instance_id}")
+async def delete_instance(
+    instance_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    success = await InstanceService.delete_instance(db, instance_id)
+    if not success:
+        raise HTTPException(status_code=404, detail="实例不存在")
+    return {"message": "删除成功"}
+
+
+@router.post("/{instance_id}/test", response_model=InstanceTestResult)
+async def test_instance(
+    instance_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """测试已有实例连接"""
+    instance = await InstanceService.get_instance(db, instance_id)
+    if not instance:
+        raise HTTPException(status_code=404, detail="实例不存在")
+    
+    password = InstanceService.get_decrypted_password(instance)
+    Executor = get_executor(instance.db_type)
+    
+    start = time.time()
+    try:
+        if instance.db_type in ("mysql", "tidb", "oceanbase", "starrocks", "doris"):
+            await Executor.execute_query(instance, password, instance.database, "SELECT 1", 1)
+        elif instance.db_type in ("postgresql", "opengauss", "greenplum"):
+            await Executor.execute_query(instance, password, instance.database or "postgres", "SELECT 1", 1)
+        elif instance.db_type == "clickhouse":
+            await Executor.execute_query(instance, password, instance.database or "default", "SELECT 1", 1)
+        elif instance.db_type == "dm8":
+            await Executor.execute_query(instance, password, instance.database, "SELECT 1 FROM DUAL", 1)
+        elif instance.db_type == "mongodb":
+            await Executor.execute_query(instance, password, "admin", "{\"ping\": 1}", 1)
+        elif instance.db_type == "redis":
+            await Executor.execute_command(instance, password, "PING")
+        
+        latency = (time.time() - start) * 1000
+        return InstanceTestResult(success=True, message="连接成功", latency_ms=latency)
+    except Exception as e:
+        return InstanceTestResult(success=False, message=str(e))
+
+
+@router.post("/test-new", response_model=InstanceTestResult)
+async def test_new_instance(
+    body: InstanceCreate,
+    current_user: User = Depends(get_current_user)
+):
+    """测试新实例连接"""
+    Executor = get_executor(body.db_type)
+    
+    start = time.time()
+    try:
+        if body.db_type in ("mysql", "tidb", "oceanbase", "starrocks", "doris"):
+            from models.instance import DbInstance
+            temp_instance = DbInstance(
+                host=body.host, port=body.port, db_type=body.db_type,
+                database=body.database, username=body.username
+            )
+            await Executor.execute_query(temp_instance, body.password, body.database, "SELECT 1", 1)
+        elif body.db_type in ("postgresql", "opengauss", "greenplum"):
+            from models.instance import DbInstance
+            temp_instance = DbInstance(
+                host=body.host, port=body.port, db_type=body.db_type,
+                database=body.database or "postgres", username=body.username
+            )
+            await Executor.execute_query(temp_instance, body.password, body.database or "postgres", "SELECT 1", 1)
+        elif body.db_type == "clickhouse":
+            from models.instance import DbInstance
+            temp_instance = DbInstance(
+                host=body.host, port=body.port, db_type=body.db_type,
+                database=body.database or "default", username=body.username
+            )
+            await Executor.execute_query(temp_instance, body.password, body.database or "default", "SELECT 1", 1)
+        elif body.db_type == "dm8":
+            from models.instance import DbInstance
+            temp_instance = DbInstance(
+                host=body.host, port=body.port, db_type=body.db_type,
+                database=body.database, username=body.username
+            )
+            await Executor.execute_query(temp_instance, body.password, body.database, "SELECT 1 FROM DUAL", 1)
+        elif body.db_type == "mongodb":
+            from models.instance import DbInstance
+            temp_instance = DbInstance(host=body.host, port=body.port, db_type=body.db_type)
+            await Executor.execute_query(temp_instance, body.password, "admin", "{\"ping\": 1}", 1)
+        elif body.db_type == "redis":
+            from models.instance import DbInstance
+            temp_instance = DbInstance(host=body.host, port=body.port, db_type=body.db_type)
+            await Executor.execute_command(temp_instance, body.password, "PING")
+        
+        latency = (time.time() - start) * 1000
+        return InstanceTestResult(success=True, message="连接成功", latency_ms=latency)
+    except Exception as e:
+        return InstanceTestResult(success=False, message=str(e))
+
+
+@router.post("/{instance_id}/load-metadata")
+async def load_instance_metadata(
+    instance_id: int,
+    background_tasks: BackgroundTasks,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """加载实例元数据（数据库列表）"""
+    result = await InstanceService.load_metadata(db, instance_id)
+    
+    if result.get("success"):
+        # 保存数据库列表
+        databases = result.get("databases", [])
+        await InstanceService.save_instance_databases(
+            db, instance_id, 
+            [{"name": name, "charset": "utf8mb4"} for name in databases]
+        )
+        await db.commit()
+    
+    return result
+
+
+@router.get("/{instance_id}/databases", response_model=List[DatabaseResponse])
+async def get_instance_databases(
+    instance_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """获取实例的数据库列表"""
+    return await InstanceService.get_instance_databases(db, instance_id)

@@ -1,0 +1,27 @@
+from fastapi import APIRouter
+from api.v1.endpoints import auth, users, connections, instances, query, audit, permissions, monitor, knowledge, ops, workflow, masking, dashboard, tablespace, lock, scheduler, ai, sensitive_data, backup, alert
+
+api_router = APIRouter(prefix="/api/v1")
+
+api_router.include_router(auth.router)
+api_router.include_router(users.router)
+api_router.include_router(connections.router)  # 保留兼容
+api_router.include_router(instances.router)     # 实例管理
+api_router.include_router(query.router)
+api_router.include_router(audit.router)
+api_router.include_router(permissions.router)   # 权限管理
+api_router.include_router(monitor.router)       # 数据库监控
+api_router.include_router(knowledge.router)     # 知识库
+api_router.include_router(ops.router)          # 运维管理
+api_router.include_router(workflow.router)      # SQL工单审批
+api_router.include_router(masking.router)       # 数据脱敏
+api_router.include_router(dashboard.router)     # 监控大盘
+api_router.include_router(tablespace.router)    # 表空间分析
+api_router.include_router(lock.router)          # 锁分析
+api_router.include_router(scheduler.router)     # 定时任务
+api_router.include_router(ai.router)            # AI辅助SQL
+api_router.include_router(sensitive_data.router) # 敏感数据发现
+api_router.include_router(backup.router)      # 备份恢复
+api_router.include_router(alert.router)       # 告警管理
+
+

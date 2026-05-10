@@ -1,0 +1,448 @@
+<template>
+  <div class="h-full overflow-y-auto" style="background: #111827">
+    <div class="px-5 py-4 max-w-6xl mx-auto">
+
+      <!-- Header -->
+      <div class="flex items-center justify-between mb-5">
+        <div class="flex items-center gap-2">
+          <div class="w-8 h-8 rounded-lg flex items-center justify-center"
+            style="background: rgba(239,68,68,0.12); border: 1px solid rgba(239,68,68,0.25)">
+            <Bell class="w-4 h-4 text-red-400" />
+          </div>
+          <div>
+            <h1 class="text-base font-bold text-white">告警管理</h1>
+            <p class="text-[11px] text-gray-600">配置阈值告警规则，支持邮件/飞书/webhook通知</p>
+          </div>
+        </div>
+        <div class="flex gap-2">
+          <button @click="activeTab = 'rules'" :class="activeTab==='rules' ? 'text-white' : 'text-gray-400'"
+            class="px-3 py-1.5 rounded-lg text-xs font-medium transition" style="border: 1px solid rgba(255,255,255,0.1)">
+            告警规则
+          </button>
+          <button @click="activeTab = 'channels'; loadChannels()"
+            :class="activeTab==='channels' ? 'text-white' : 'text-gray-400'"
+            class="px-3 py-1.5 rounded-lg text-xs font-medium transition" style="border: 1px solid rgba(255,255,255,0.1)">
+            通知渠道
+          </button>
+          <button @click="activeTab = 'history'; loadHistory()"
+            :class="activeTab==='history' ? 'text-white' : 'text-gray-400'"
+            class="px-3 py-1.5 rounded-lg text-xs font-medium transition" style="border: 1px solid rgba(255,255,255,0.1)">
+            告警历史
+          </button>
+        </div>
+      </div>
+
+      <!-- Rules Tab -->
+      <div v-if="activeTab === 'rules'">
+        <div class="flex items-center justify-between mb-4">
+          <div class="flex items-center gap-2">
+            <select v-model="filterInstanceId" @change="loadRules"
+              class="px-3 py-2 rounded-lg text-xs text-gray-300 border"
+              style="background:#1f2937; border-color:rgba(255,255,255,0.1); min-width:150px">
+              <option value="">所有实例</option>
+              <option v-for="inst in instances" :key="inst.id" :value="inst.id">{{ inst.name }}</option>
+            </select>
+          </div>
+          <button @click="openCreateRule"
+            class="flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium text-white"
+            style="background:#1E90FF">
+            <Plus class="w-3.5 h-3.5" /> 新建规则
+          </button>
+        </div>
+
+        <div class="rounded-xl overflow-hidden" style="border: 1px solid rgba(255,255,255,0.08)">
+          <table class="w-full text-xs">
+            <thead>
+              <tr style="background: rgba(255,255,255,0.04); border-bottom: 1px solid rgba(255,255,255,0.08)">
+                <th class="px-4 py-3 text-left text-gray-400 font-medium">规则名称</th>
+                <th class="px-4 py-3 text-left text-gray-400 font-medium">指标</th>
+                <th class="px-4 py-3 text-left text-gray-400 font-medium">条件</th>
+                <th class="px-4 py-3 text-left text-gray-400 font-medium">严重程度</th>
+                <th class="px-4 py-3 text-left text-gray-400 font-medium">渠道</th>
+                <th class="px-4 py-3 text-left text-gray-400 font-medium">状态</th>
+                <th class="px-4 py-3 text-left text-gray-400 font-medium">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="rules.length === 0">
+                <td colspan="7" class="px-4 py-12 text-center text-gray-600">
+                  <Bell class="w-8 h-8 mx-auto mb-2 opacity-30" /> 暂无告警规则
+                </td>
+              </tr>
+              <tr v-for="rule in rules" :key="rule.id"
+                class="border-t" style="border-color: rgba(255,255,255,0.04)">
+                <td class="px-4 py-2.5 text-white">{{ rule.name }}</td>
+                <td class="px-4 py-2.5 text-gray-400">{{ metricLabel(rule.metric) }}</td>
+                <td class="px-4 py-2.5 font-mono text-gray-300">
+                  {{ rule.operator === 'gt' ? '>' : rule.operator === 'gte' ? '>=' : rule.operator === 'lt' ? '<' : rule.operator === 'lte' ? '<=' : '=' }}
+                  {{ rule.threshold }}
+                </td>
+                <td class="px-4 py-2.5">
+                  <span class="px-2 py-0.5 rounded-full text-[10px]"
+                    :class="rule.severity === 'critical' ? 'bg-red-500/15 text-red-400' : rule.severity === 'warning' ? 'bg-yellow-500/15 text-yellow-400' : 'bg-blue-500/15 text-blue-400'">
+                    {{ rule.severity === 'critical' ? '严重' : rule.severity === 'warning' ? '警告' : '提示' }}
+                  </span>
+                </td>
+                <td class="px-4 py-2.5 text-gray-500 text-[10px]">{{ rule.channels || '-' }}</td>
+                <td class="px-4 py-2.5">
+                  <span class="px-2 py-0.5 rounded-full text-[10px]"
+                    :class="rule.enabled ? 'bg-green-500/15 text-green-400' : 'bg-gray-500/15 text-gray-500'">
+                    {{ rule.enabled ? '启用' : '禁用' }}
+                  </span>
+                </td>
+                <td class="px-4 py-2.5">
+                  <div class="flex gap-2">
+                    <button @click="toggleRule(rule)" class="text-xs text-blue-400 hover:text-blue-300">
+                      {{ rule.enabled ? '禁用' : '启用' }}
+                    </button>
+                    <button @click="deleteRule(rule.id)" class="text-xs text-red-400 hover:text-red-300">删除</button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Channels Tab -->
+      <div v-if="activeTab === 'channels'">
+        <div class="flex items-center justify-between mb-4">
+          <p class="text-xs text-gray-500">配置通知渠道后，在告警规则中引用渠道名称即可触发通知</p>
+          <button @click="showChannelModal = true"
+            class="flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium text-white" style="background:#1E90FF">
+            <Plus class="w-3.5 h-3.5" /> 添加渠道
+          </button>
+        </div>
+        <div class="grid grid-cols-3 gap-3">
+          <div v-for="ch in channels" :key="ch.id"
+            class="rounded-xl p-4" style="background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08)">
+            <div class="flex items-center justify-between mb-2">
+              <span class="text-xs font-semibold text-white">{{ ch.name }}</span>
+              <span class="px-2 py-0.5 rounded-full text-[10px]"
+                :class="ch.enabled ? 'bg-green-500/15 text-green-400' : 'bg-gray-500/15 text-gray-500'">
+                {{ ch.enabled ? '启用' : '禁用' }}
+              </span>
+            </div>
+            <p class="text-[11px] text-gray-500 mb-1">类型: {{ channelTypeLabel(ch.channel_type) }}</p>
+            <p class="text-[11px] text-gray-600 truncate">{{ ch.config }}</p>
+            <button @click="deleteChannel(ch.id)" class="mt-2 text-xs text-red-400 hover:text-red-300">删除</button>
+          </div>
+          <div v-if="channels.length === 0"
+            class="col-span-3 rounded-xl flex flex-col items-center justify-center py-12"
+            style="background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.06)">
+            <Bell class="w-8 h-8 text-gray-600 mb-2" />
+            <p class="text-xs text-gray-600">暂无通知渠道</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- History Tab -->
+      <div v-if="activeTab === 'history'">
+        <div class="mb-4 flex items-center justify-between">
+          <span class="text-xs text-gray-600 font-mono">共 {{ historyTotal }} 条</span>
+          <button @click="loadHistory" :disabled="loadingHistory"
+            class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs text-gray-400 hover:text-white transition"
+            style="border: 1px solid rgba(255,255,255,0.08)">
+            <RefreshCw class="w-3.5 h-3.5" :class="loadingHistory ? 'animate-spin' : ''" /> 刷新
+          </button>
+        </div>
+        <div class="rounded-xl overflow-hidden" style="border: 1px solid rgba(255,255,255,0.08)">
+          <table class="w-full text-xs">
+            <thead>
+              <tr style="background: rgba(255,255,255,0.04); border-bottom: 1px solid rgba(255,255,255,0.08)">
+                <th class="px-4 py-3 text-left text-gray-400 font-medium">状态</th>
+                <th class="px-4 py-3 text-left text-gray-400 font-medium">规则</th>
+                <th class="px-4 py-3 text-left text-gray-400 font-medium">指标</th>
+                <th class="px-4 py-3 text-left text-gray-400 font-medium">当前值</th>
+                <th class="px-4 py-3 text-left text-gray-400 font-medium">触发时间</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="loadingHistory">
+                <td colspan="5" class="px-4 py-12 text-center text-gray-500">
+                  <RefreshCw class="w-5 h-5 animate-spin mx-auto mb-2" /> 加载中...
+                </td>
+              </tr>
+              <tr v-else-if="history.length === 0">
+                <td colspan="5" class="px-4 py-12 text-center text-gray-600">暂无告警历史</td>
+              </tr>
+              <tr v-for="h in history" :key="h.id"
+                class="border-t" style="border-color: rgba(255,255,255,0.04)">
+                <td class="px-4 py-2.5">
+                  <span class="px-2 py-0.5 rounded-full text-[10px]"
+                    :class="h.status === 'firing' ? 'bg-red-500/15 text-red-400' : 'bg-gray-500/15 text-gray-500'">
+                    {{ h.status === 'firing' ? '触发中' : '已解决' }}
+                  </span>
+                </td>
+                <td class="px-4 py-2.5 text-white">{{ h.rule_name }}</td>
+                <td class="px-4 py-2.5 text-gray-400">{{ h.metric }}</td>
+                <td class="px-4 py-2.5 font-mono text-red-400">{{ h.current_value }}</td>
+                <td class="px-4 py-2.5 text-gray-500 font-mono text-[10px]">{{ formatTime(h.fired_at) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+    </div>
+
+    <!-- Create Rule Modal -->
+    <Teleport to="body">
+      <div v-if="showRuleModal" class="fixed inset-0 z-50 flex items-center justify-center" style="background: rgba(0,0,0,0.7)">
+        <div class="w-full max-w-md rounded-xl p-6" style="background: #1a2744; border: 1px solid rgba(255,255,255,0.1)">
+          <h3 class="text-sm font-bold text-white mb-4">新建告警规则</h3>
+          <div class="space-y-3">
+            <div>
+              <label class="block text-[11px] text-gray-400 mb-1">规则名称</label>
+              <input v-model="ruleForm.name" type="text"
+                class="w-full px-3 py-2 rounded-lg text-xs text-white"
+                style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1)" />
+            </div>
+            <div>
+              <label class="block text-[11px] text-gray-400 mb-1">实例</label>
+              <select v-model="ruleForm.instance_id"
+                class="w-full px-3 py-2 rounded-lg text-xs text-white"
+                style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1)">
+                <option value="">选择实例</option>
+                <option v-for="inst in instances" :key="inst.id" :value="inst.id">{{ inst.name }}</option>
+              </select>
+            </div>
+            <div class="grid grid-cols-3 gap-2">
+              <div class="col-span-2">
+                <label class="block text-[11px] text-gray-400 mb-1">指标</label>
+                <select v-model="ruleForm.metric"
+                  class="w-full px-3 py-2 rounded-lg text-xs text-white"
+                  style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1)">
+                  <option v-for="m in metrics" :key="m.value" :value="m.value">{{ m.label }}</option>
+                </select>
+              </div>
+              <div>
+                <label class="block text-[11px] text-gray-400 mb-1">阈值</label>
+                <input v-model="ruleForm.threshold" type="text"
+                  class="w-full px-3 py-2 rounded-lg text-xs text-white"
+                  style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1)" />
+              </div>
+            </div>
+            <div class="grid grid-cols-2 gap-2">
+              <div>
+                <label class="block text-[11px] text-gray-400 mb-1">操作符</label>
+                <select v-model="ruleForm.operator"
+                  class="w-full px-3 py-2 rounded-lg text-xs text-white"
+                  style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1)">
+                  <option value="gt">大于 (&gt;)</option>
+                  <option value="gte">大于等于 (&gt;=)</option>
+                  <option value="lt">小于 (&lt;)</option>
+                  <option value="lte">小于等于 (&lt;=)</option>
+                </select>
+              </div>
+              <div>
+                <label class="block text-[11px] text-gray-400 mb-1">严重程度</label>
+                <select v-model="ruleForm.severity"
+                  class="w-full px-3 py-2 rounded-lg text-xs text-white"
+                  style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1)">
+                  <option value="critical">严重</option>
+                  <option value="warning">警告</option>
+                  <option value="info">提示</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <label class="block text-[11px] text-gray-400 mb-1">通知渠道（逗号分隔）</label>
+              <input v-model="ruleForm.channels" type="text" placeholder="feishu,email"
+                class="w-full px-3 py-2 rounded-lg text-xs text-white"
+                style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1)" />
+            </div>
+          </div>
+          <div class="flex gap-2 justify-end mt-5">
+            <button @click="showRuleModal = false"
+              class="px-4 py-2 rounded-lg text-xs text-gray-400" style="border: 1px solid rgba(255,255,255,0.1)">取消</button>
+            <button @click="createRule" :disabled="creatingRule"
+              class="flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium text-white" style="background:#1E90FF">
+              <RefreshCw v-if="creatingRule" class="w-3.5 h-3.5 animate-spin" />
+              {{ creatingRule ? '创建中...' : '创建' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
+    <!-- Create Channel Modal -->
+    <Teleport to="body">
+      <div v-if="showChannelModal" class="fixed inset-0 z-50 flex items-center justify-center" style="background: rgba(0,0,0,0.7)">
+        <div class="w-full max-w-md rounded-xl p-6" style="background: #1a2744; border: 1px solid rgba(255,255,255,0.1)">
+          <h3 class="text-sm font-bold text-white mb-4">添加通知渠道</h3>
+          <div class="space-y-3">
+            <div>
+              <label class="block text-[11px] text-gray-400 mb-1">渠道名称</label>
+              <input v-model="channelForm.name" type="text" placeholder="飞书告警"
+                class="w-full px-3 py-2 rounded-lg text-xs text-white"
+                style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1)" />
+            </div>
+            <div>
+              <label class="block text-[11px] text-gray-400 mb-1">渠道类型</label>
+              <select v-model="channelForm.channel_type"
+                class="w-full px-3 py-2 rounded-lg text-xs text-white"
+                style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1)">
+                <option value="feishu">飞书（Lark）Webhook</option>
+                <option value="webhook">通用 Webhook</option>
+                <option value="email">邮件</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-[11px] text-gray-400 mb-1">配置（JSON）</label>
+              <textarea v-model="channelForm.config" rows="3"
+                class="w-full px-3 py-2 rounded-lg text-xs text-white font-mono resize-none"
+                style="background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.1)"
+                :placeholder="configPlaceholder" />
+              <p class="text-[10px] text-gray-600 mt-1">{{ configHint }}</p>
+            </div>
+          </div>
+          <div class="flex gap-2 justify-end mt-5">
+            <button @click="showChannelModal = false"
+              class="px-4 py-2 rounded-lg text-xs text-gray-400" style="border: 1px solid rgba(255,255,255,0.1)">取消</button>
+            <button @click="createChannel" :disabled="creatingChannel"
+              class="flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium text-white" style="background:#1E90FF">
+              <RefreshCw v-if="creatingChannel" class="w-3.5 h-3.5 animate-spin" />
+              {{ creatingChannel ? '添加中...' : '添加' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
+  </div>
+</template>
+
+<script setup lang="ts">
+import { ref, computed, onMounted } from "vue"
+import { Plus, RefreshCw, Bell } from "lucide-vue-next"
+import { instanceApi } from "@/api/instance"
+import { alertApi } from "@/api/alert"
+
+const activeTab = ref("rules")
+const instances = ref<any[]>([])
+const filterInstanceId = ref<number | "">("")
+const rules = ref<any[]>([])
+const channels = ref<any[]>([])
+const history = ref<any[]>([])
+const historyTotal = ref(0)
+const loadingHistory = ref(false)
+
+const showRuleModal = ref(false)
+const showChannelModal = ref(false)
+const creatingRule = ref(false)
+const creatingChannel = ref(false)
+
+const ruleForm = ref({ name: "", instance_id: "", metric: "connection_usage_pct", operator: "gt", threshold: "80", severity: "warning", channels: "" })
+const channelForm = ref({ name: "", channel_type: "feishu", config: "" })
+
+const metrics = [
+  { value: "connection_usage_pct", label: "连接数使用率 (%)" },
+  { value: "slow_query_count", label: "慢查询数量" },
+  { value: "threads_running", label: "运行中线程数" },
+  { value: "innodb_log_waits", label: "InnoDB日志等待次数" },
+]
+
+const configPlaceholder = computed(() => {
+  if (channelForm.value.channel_type === "feishu")
+    return '{"webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/xxx"}'
+  if (channelForm.value.channel_type === "webhook")
+    return '{"url": "https://your-webhook-url"}'
+  return '{"smtp_host": "smtp.gmail.com", "smtp_port": 465, "username": "", "password": "", "from": "", "to": ["a@b.com"]}'
+})
+
+const configHint = computed(() => {
+  if (channelForm.value.channel_type === "feishu") return "飞书群机器人 Webhook 地址"
+  if (channelForm.value.channel_type === "webhook") return "POST 请求的目标 URL"
+  return "SMTP 配置，用于发送告警邮件"
+})
+
+onMounted(async () => {
+  const res: any = await instanceApi.list()
+  instances.value = res?.data?.instances ?? res?.data ?? []
+  await loadRules()
+})
+
+async function loadRules() {
+  const params: any = {}
+  if (filterInstanceId.value) params.instance_id = filterInstanceId.value
+  const res: any = await alertApi.listRules(params)
+  rules.value = res?.items ?? []
+}
+
+async function loadChannels() {
+  const res: any = await alertApi.listChannels()
+  channels.value = res?.items ?? []
+}
+
+async function loadHistory() {
+  loadingHistory.value = true
+  try {
+    const res: any = await alertApi.listHistory({ page: 1, page_size: 50 })
+    history.value = res?.items ?? []
+    historyTotal.value = res?.total ?? 0
+  } finally { loadingHistory.value = false }
+}
+
+function openCreateRule() {
+  ruleForm.value = { name: "", instance_id: "", metric: "connection_usage_pct", operator: "gt", threshold: "80", severity: "warning", channels: "" }
+  showRuleModal.value = true
+}
+
+async function createRule() {
+  if (!ruleForm.value.name || !ruleForm.value.instance_id) {
+    alert("请填写规则名称和选择实例")
+    return
+  }
+  creatingRule.value = true
+  try {
+    await alertApi.createRule({ ...ruleForm.value, instance_id: Number(ruleForm.value.instance_id) })
+    showRuleModal.value = false
+    await loadRules()
+  } catch (e: any) {
+    alert("创建失败: " + (e?.detail || e?.message || "未知错误"))
+  } finally { creatingRule.value = false }
+}
+
+async function toggleRule(rule: any) {
+  await alertApi.updateRule(rule.id, { enabled: rule.enabled ? 0 : 1 })
+  await loadRules()
+}
+
+async function deleteRule(id: number) {
+  if (!confirm("确定删除这条告警规则？")) return
+  await alertApi.deleteRule(id)
+  await loadRules()
+}
+
+async function createChannel() {
+  if (!channelForm.value.name) { alert("请填写渠道名称"); return }
+  creatingChannel.value = true
+  try {
+    await alertApi.createChannel({ ...channelForm.value })
+    showChannelModal.value = false
+    await loadChannels()
+  } catch (e: any) {
+    alert("添加失败: " + (e?.detail || e?.message || "未知错误"))
+  } finally { creatingChannel.value = false }
+}
+
+async function deleteChannel(id: number) {
+  if (!confirm("确定删除此渠道？")) return
+  await alertApi.deleteChannel(id)
+  await loadChannels()
+}
+
+function metricLabel(metric: string) {
+  return metrics.find(m => m.value === metric)?.label || metric
+}
+
+function channelTypeLabel(type: string) {
+  return { feishu: "飞书", webhook: "Webhook", email: "邮件" }[type] || type
+}
+
+function formatTime(iso: string) {
+  if (!iso) return "-"
+  return new Date(iso).toLocaleString("zh-CN", { hour12: false })
+}
+</script>

@@ -1,0 +1,292 @@
+# alert_service.py
+"""
+告警服务
+支持邮件/飞书/webhook通知，与APScheduler集成定期检查告警规则
+"""
+import json
+import aiohttp
+from datetime import datetime
+from typing import List, Dict, Any, Optional
+from sqlalchemy import select, desc
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from models.alert import AlertRule, AlertChannel, AlertHistory
+from models.instance import DBInstance
+
+
+async def _get_instance_password(instance: DBInstance, db: AsyncSession) -> Optional[str]:
+    from api.v1.endpoints.login import get_password_from_instance
+    return get_password_from_instance(instance, db)
+
+
+async def _run_mysql_query(instance_id: int, password: str, sql: str, db_type: str) -> Dict[str, Any]:
+    from database import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        instance = session.get(DBInstance, instance_id)
+        if not instance:
+            return {}
+        try:
+            from services.mysql_executor import MySQLExecutor
+            result = await MySQLExecutor.execute_query(instance, password, "", sql, 1)
+            rows = result.get("rows", [])
+            if rows and len(rows) > 0:
+                row = rows[0]
+                if isinstance(row, dict):
+                    return row
+                if isinstance(row, (list, tuple)) and len(row) >= 2:
+                    return {"Variable_name": str(row[0]), "Value": str(row[1])}
+        except Exception:
+            pass
+        return {}
+
+
+async def _get_metric_value(instance_id: int, password: str, metric: str, db_type: str) -> Optional[float]:
+    try:
+        if metric == "connection_usage_pct":
+            v1 = await _run_mysql_query(instance_id, password, "SHOW GLOBAL STATUS LIKE 'Threads_connected'", db_type)
+            v2 = await _run_mysql_query(instance_id, password, "SHOW GLOBAL VARIABLES LIKE 'max_connections'", db_type)
+            threads = int(v1.get("Threads_connected", 0))
+            max_conn = int(v2.get("max_connections", 151))
+            if max_conn == 0:
+                return None
+            return round(threads / max_conn * 100, 2)
+        elif metric == "slow_query_count":
+            r = await _run_mysql_query(instance_id, password, "SHOW GLOBAL STATUS LIKE 'Slow_queries'", db_type)
+            return float(r.get("Slow_queries", 0))
+        elif metric == "threads_running":
+            r = await _run_mysql_query(instance_id, password, "SHOW GLOBAL STATUS LIKE 'Threads_running'", db_type)
+            return float(r.get("Threads_running", 0))
+        elif metric == "innodb_log_waits":
+            r = await _run_mysql_query(instance_id, password, "SHOW GLOBAL STATUS LIKE 'Innodb_log_waits'", db_type)
+            return float(r.get("Innodb_log_waits", 0))
+        return None
+    except Exception:
+        return None
+
+
+class AlertService:
+
+    @staticmethod
+    async def check_and_fire_alerts() -> List[AlertHistory]:
+        """检查所有启用的告警规则，触发告警（由APScheduler调用）"""
+        from database import AsyncSessionLocal
+        fired: List[AlertHistory] = []
+
+        async with AsyncSessionLocal() as session:
+            result = await session.execute(select(AlertRule).where(AlertRule.enabled == 1))
+            rules: List[AlertRule] = list(result.scalars().all())
+
+            inst_result = await session.execute(select(DBInstance))
+            instances = {inst.id: inst for inst in inst_result.scalars().all()}
+
+            for rule in rules:
+                instance = instances.get(rule.instance_id)
+                if not instance:
+                    continue
+                password = await _get_instance_password(instance, session)
+                if not password:
+                    continue
+
+                current = await _get_metric_value(
+                    rule.instance_id, password, rule.metric, instance.db_type
+                )
+                if current is None:
+                    continue
+
+                threshold = float(rule.threshold)
+                triggered = False
+                if rule.operator == "gt":
+                    triggered = current > threshold
+                elif rule.operator == "gte":
+                    triggered = current >= threshold
+                elif rule.operator == "lt":
+                    triggered = current < threshold
+                elif rule.operator == "lte":
+                    triggered = current <= threshold
+
+                if triggered:
+                    # 检查冷却时间
+                    recent = await session.execute(
+                        select(AlertHistory).where(
+                            AlertHistory.rule_id == rule.id,
+                            AlertHistory.status == "firing",
+                        ).order_by(desc(AlertHistory.fired_at)).limit(1)
+                    )
+                    last = recent.scalar_one_or_none()
+                    if last:
+                        elapsed = (datetime.now() - last.fired_at).total_seconds() / 60
+                        if elapsed < (rule.cooldown_minutes or 30):
+                            continue
+
+                    history = AlertHistory(
+                        rule_id=rule.id, rule_name=rule.name,
+                        instance_id=rule.instance_id, metric=rule.metric,
+                        current_value=str(current), threshold=rule.threshold,
+                        severity=rule.severity,
+                        message=f"[{rule.name}] {rule.metric}={current}（阈值={rule.threshold}）",
+                        status="firing",
+                    )
+                    session.add(history)
+                    fired.append(history)
+                    await AlertService._send_notifications(session, rule, current)
+
+            if fired:
+                await session.commit()
+        return fired
+
+    @staticmethod
+    async def _send_notifications(session: AsyncSession, rule: AlertRule, current_value: float):
+        channels = [ch.strip() for ch in (rule.channels or "").split(",") if ch.strip()]
+        if not channels:
+            return
+        result = await session.execute(select(AlertChannel).where(AlertChannel.enabled == 1))
+        all_ch: List[AlertChannel] = list(result.scalars().all())
+        enabled = {ch.name: ch for ch in all_ch}
+
+        for name in channels:
+            ch = enabled.get(name)
+            if not ch:
+                continue
+            try:
+                cfg = json.loads(ch.config) if ch.config else {}
+                if ch.channel_type == "feishu":
+                    await AlertService._send_feishu(cfg, rule, current_value)
+                elif ch.channel_type == "webhook":
+                    await AlertService._send_webhook(cfg, rule, current_value)
+                elif ch.channel_type == "email":
+                    await AlertService._send_email(cfg, rule, current_value)
+            except Exception as e:
+                import logging
+                logging.warning(f"发送通知失败 [{name}]: {e}")
+
+    @staticmethod
+    async def _send_feishu(cfg: Dict, rule: AlertRule, current_value: float):
+        url = cfg.get("webhook_url")
+        if not url:
+            return
+        payload = {
+            "msg_type": "text",
+            "content": {
+                "text": f"[{rule.severity.upper()}] {rule.name}\n指标: {rule.metric}\n当前值: {current_value}\n阈值: {rule.operator} {rule.threshold}\n时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+            }
+        }
+        async with aiohttp.ClientSession() as s:
+            await s.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=10))
+
+    @staticmethod
+    async def _send_webhook(cfg: Dict, rule: AlertRule, current_value: float):
+        url = cfg.get("url")
+        if not url:
+            return
+        payload = {
+            "alert": rule.name, "severity": rule.severity,
+            "metric": rule.metric, "current_value": current_value,
+            "threshold": rule.threshold, "operator": rule.operator,
+            "timestamp": datetime.now().isoformat(),
+        }
+        async with aiohttp.ClientSession() as s:
+            await s.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=10))
+
+    @staticmethod
+    async def _send_email(cfg: Dict, rule: AlertRule, current_value: float):
+        import smtplib, ssl
+        from email.mime.text import MIMEText
+        from email.mime.multipart import MIMEMultipart
+
+        msg = MIMEMultipart()
+        msg["From"] = cfg.get("from", "")
+        msg["To"] = ",".join(cfg.get("to", []))
+        msg["Subject"] = f"[{rule.severity.upper()}] DBManager 告警: {rule.name}"
+        body = f"""DBManager 告警通知
+
+规则: {rule.name}
+严重程度: {rule.severity}
+指标: {rule.metric}
+当前值: {current_value}
+阈值: {rule.operator} {rule.threshold}
+时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+
+请及时处理。
+"""
+        msg.attach(MIMEText(body, "plain"))
+        try:
+            context = ssl.create_default_context()
+            with smtplib.SMTP_SSL(
+                cfg.get("smtp_host", "smtp.gmail.com"),
+                int(cfg.get("smtp_port", 465)), context=context
+            ) as server:
+                server.login(cfg.get("username", ""), cfg.get("password", ""))
+                server.sendmail(cfg["from"], cfg["to"], msg.as_string())
+        except Exception as e:
+            import logging
+            logging.warning(f"邮件发送失败: {e}")
+
+    @staticmethod
+    async def list_rules(db: AsyncSession, instance_id: Optional[int] = None) -> List[AlertRule]:
+        query = select(AlertRule).order_by(desc(AlertRule.created_at))
+        if instance_id:
+            query = query.where(AlertRule.instance_id == instance_id)
+        result = await db.execute(query)
+        return list(result.scalars().all())
+
+    @staticmethod
+    async def create_rule(db: AsyncSession, data: Dict, user_id: int) -> AlertRule:
+        rule = AlertRule(**data, created_by=user_id)
+        db.add(rule)
+        await db.flush()
+        return rule
+
+    @staticmethod
+    async def update_rule(db: AsyncSession, rule_id: int, data: Dict) -> Optional[AlertRule]:
+        result = await db.execute(select(AlertRule).where(AlertRule.id == rule_id))
+        rule = result.scalar_one_or_none()
+        if not rule:
+            return None
+        for k, v in data.items():
+            if v is not None:
+                setattr(rule, k, v)
+        await db.flush()
+        return rule
+
+    @staticmethod
+    async def delete_rule(db: AsyncSession, rule_id: int) -> bool:
+        result = await db.execute(select(AlertRule).where(AlertRule.id == rule_id))
+        rule = result.scalar_one_or_none()
+        if not rule:
+            return False
+        await db.delete(rule)
+        await db.flush()
+        return True
+
+    @staticmethod
+    async def list_history(db: AsyncSession, page: int = 1, page_size: int = 50) -> Dict:
+        query = select(AlertHistory).order_by(desc(AlertHistory.fired_at))
+        offset = (page - 1) * page_size
+        query = query.offset(offset).limit(page_size)
+        result = await db.execute(query)
+        items = list(result.scalars().all())
+        total_result = await db.execute(select(AlertHistory.id))
+        total = len(list(total_result.scalars().all()))
+        return {"items": items, "total": total, "page": page, "page_size": page_size}
+
+    @staticmethod
+    async def list_channels(db: AsyncSession) -> List[AlertChannel]:
+        result = await db.execute(select(AlertChannel).order_by(AlertChannel.created_at))
+        return list(result.scalars().all())
+
+    @staticmethod
+    async def create_channel(db: AsyncSession, data: Dict, user_id: int) -> AlertChannel:
+        channel = AlertChannel(**data, created_by=user_id)
+        db.add(channel)
+        await db.flush()
+        return channel
+
+    @staticmethod
+    async def delete_channel(db: AsyncSession, channel_id: int) -> bool:
+        result = await db.execute(select(AlertChannel).where(AlertChannel.id == channel_id))
+        channel = result.scalar_one_or_none()
+        if not channel:
+            return False
+        await db.delete(channel)
+        await db.flush()
+        return True

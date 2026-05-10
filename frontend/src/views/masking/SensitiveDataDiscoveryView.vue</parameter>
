@@ -1,0 +1,300 @@
+<template>
+  <div class="h-full overflow-y-auto" style="background: #111827">
+    <div class="px-5 py-4 max-w-7xl mx-auto">
+      <!-- Page Header -->
+      <div class="flex items-center justify-between mb-5">
+        <div class="flex items-center gap-2">
+          <div class="w-8 h-8 rounded-lg flex items-center justify-center"
+            style="background: rgba(168,85,247,0.12); border: 1px solid rgba(168,85,247,0.25)">
+            <ScanSearch class="w-4 h-4 text-purple-400" />
+          </div>
+          <div>
+            <h1 class="text-base font-bold text-white">敏感数据发现</h1>
+            <p class="text-[11px] text-gray-600">自动扫描数据库中的敏感字段，一键生成脱敏规则</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Scan Controls -->
+      <div class="flex items-end gap-3 mb-5 p-4 rounded-xl"
+        style="background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08)">
+        <div>
+          <label class="block text-[11px] text-gray-400 mb-1.5">实例</label>
+          <select v-model="selectedInstanceId" @change="onInstanceChange"
+            class="px-3 py-2 rounded-lg text-xs text-gray-300 border"
+            style="background:#1f2937; border-color:rgba(255,255,255,0.1); min-width:160px">
+            <option value="">选择实例</option>
+            <option v-for="inst in instances" :key="inst.id" :value="inst.id">
+              {{ inst.name }} ({{ inst.db_type }})
+            </option>
+          </select>
+        </div>
+        <div>
+          <label class="block text-[11px] text-gray-400 mb-1.5">数据库</label>
+          <select v-model="selectedDatabase"
+            :disabled="!selectedInstanceId || loadingDatabases"
+            class="px-3 py-2 rounded-lg text-xs text-gray-300 border"
+            style="background:#1f2937; border-color:rgba(255,255,255,0.1); min-width:140px">
+            <option value="">{{ loadingDatabases ? '加载中...' : '选择数据库' }}</option>
+            <option v-for="db in databases" :key="db" :value="db">{{ db }}</option>
+          </select>
+        </div>
+        <button @click="startScan" :disabled="!selectedInstanceId || !selectedDatabase || scanning"
+          class="flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium text-white transition-all"
+          :style="selectedInstanceId && selectedDatabase && !scanning
+            ? 'background: rgba(168,85,247,0.3); border: 1px solid rgba(168,85,247,0.5)'
+            : 'opacity:0.4; cursor:not-allowed'">
+          <RefreshCw v-if="scanning" class="w-3.5 h-3.5 animate-spin" />
+          <ScanSearch v-else class="w-3.5 h-3.5" />
+          {{ scanning ? '扫描中...' : '开始扫描' }}
+        </button>
+        <button v-if="scanResult && selectedColumns.length > 0" @click="generateRules"
+          :disabled="generating"
+          class="flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium text-white transition-all"
+          :style="!generating
+            ? 'background: rgba(34,197,94,0.2); border: 1px solid rgba(34,197,94,0.4)'
+            : 'opacity:0.4; cursor:not-allowed'">
+          <ShieldCheck v-if="!generating" class="w-3.5 h-3.5 text-green-400" />
+          <RefreshCw v-else class="w-3.5 h-3.5 animate-spin" />
+          {{ generating ? '生成中...' : '生成规则 (' + selectedColumns.length + ')' }}
+        </button>
+      </div>
+
+      <!-- Summary -->
+      <div v-if="scanResult" class="grid grid-cols-7 gap-3 mb-5">
+        <div v-for="(count, type) in scanResult.summary" :key="type"
+          class="rounded-xl px-3 py-2.5 flex flex-col items-center"
+          style="background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.06)">
+          <span class="text-lg font-bold" :class="typeColor(type)">{{ count }}</span>
+          <span class="text-[10px] text-gray-500 mt-0.5">{{ type }}</span>
+        </div>
+        <div class="rounded-xl px-3 py-2.5 flex flex-col items-center"
+          style="background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.06)">
+          <span class="text-lg font-bold text-gray-300">{{ scanResult.total_tables }}</span>
+          <span class="text-[10px] text-gray-500 mt-0.5">总表数</span>
+        </div>
+        <div class="rounded-xl px-3 py-2.5 flex flex-col items-center"
+          style="background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.06)">
+          <span class="text-lg font-bold text-gray-300">{{ scanResult.scanned_tables }}</span>
+          <span class="text-[10px] text-gray-500 mt-0.5">已扫描</span>
+        </div>
+      </div>
+
+      <!-- Error -->
+      <div v-if="scanError" class="mb-4 px-4 py-3 rounded-lg text-xs text-red-400"
+        style="background: rgba(239,68,68,0.1); border: 1px solid rgba(239,68,68,0.2)">
+        {{ scanError }}
+      </div>
+
+      <!-- Generate Result -->
+      <div v-if="generateResult" class="mb-4 px-4 py-3 rounded-lg text-xs"
+        style="background: rgba(34,197,94,0.1); border: 1px solid rgba(34,197,94,0.2); color: #4ade80">
+        <p>成功生成 {{ generateResult.created_count }} 条规则
+          <span v-if="generateResult.skipped_count > 0">，跳过 {{ generateResult.skipped_count }} 条（已存在）</span>
+        </p>
+        <p v-if="generateResult.skipped.length > 0" class="mt-1 text-gray-500">跳过: {{ generateResult.skipped.join(', ') }}</p>
+      </div>
+
+      <!-- Results Table -->
+      <div v-if="scanResult && scanResult.sensitive_columns.length > 0"
+        class="rounded-xl overflow-hidden" style="border: 1px solid rgba(255,255,255,0.08)">
+        <table class="w-full text-xs">
+          <thead>
+            <tr style="background: rgba(255,255,255,0.04); border-bottom: 1px solid rgba(255,255,255,0.08)">
+              <th class="px-4 py-3 text-left w-8">
+                <input type="checkbox" @change="toggleAll" :checked="allSelected" class="accent-purple-500" />
+              </th>
+              <th class="px-4 py-3 text-left text-gray-400 font-medium">敏感类型</th>
+              <th class="px-4 py-3 text-left text-gray-400 font-medium">表名</th>
+              <th class="px-4 py-3 text-left text-gray-400 font-medium">列名</th>
+              <th class="px-4 py-3 text-left text-gray-400 font-medium">数据类型</th>
+              <th class="px-4 py-3 text-left text-gray-400 font-medium w-16">置信度</th>
+              <th class="px-4 py-3 text-left text-gray-400 font-medium w-20">已有规则</th>
+              <th class="px-4 py-3 text-left text-gray-400 font-medium">样本数据</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="col in scanResult.sensitive_columns" :key="col.table_name + '.' + col.column_name"
+              class="border-t" style="border-color: rgba(255,255,255,0.04)">
+              <td class="px-4 py-2.5">
+                <input type="checkbox" :value="col" v-model="selectedColumns"
+                  :disabled="col.has_rule" class="accent-purple-500" />
+              </td>
+              <td class="px-4 py-2.5">
+                <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium"
+                  :class="typeBadgeClass(col.sensitive_type)">
+                  {{ col.sensitive_type }}
+                </span>
+              </td>
+              <td class="px-4 py-2.5 text-gray-300 font-mono">{{ col.table_name }}</td>
+              <td class="px-4 py-2.5 text-gray-300 font-mono">{{ col.column_name }}</td>
+              <td class="px-4 py-2.5 text-gray-500">{{ col.data_type }}</td>
+              <td class="px-4 py-2.5">
+                <span v-if="col.confidence === 'high'" class="text-green-400">高</span>
+                <span v-else-if="col.confidence === 'medium'" class="text-yellow-400">中</span>
+                <span v-else class="text-orange-400">低</span>
+              </td>
+              <td class="px-4 py-2.5">
+                <span v-if="col.has_rule" class="text-purple-400 text-[10px]">已有规则</span>
+                <span v-else class="text-gray-600">-</span>
+              </td>
+              <td class="px-4 py-2.5 text-gray-500 font-mono text-[10px]">
+                {{ col.sample_values.slice(0, 2).join(', ') || '-' }}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Empty: no sensitive found -->
+      <div v-else-if="scanResult && scanResult.sensitive_columns.length === 0 && !scanning"
+        class="rounded-xl flex flex-col items-center justify-center py-20"
+        style="background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.06)">
+        <ShieldCheck class="w-12 h-12 text-green-500 mb-3" />
+        <p class="text-gray-400 text-sm font-medium">扫描完成，未发现敏感字段</p>
+        <p class="text-gray-600 text-xs mt-1">当前数据库字段命名规范，无需特殊脱敏处理</p>
+      </div>
+
+      <!-- Initial State -->
+      <div v-if="!scanResult && !scanning"
+        class="rounded-xl flex flex-col items-center justify-center py-20"
+        style="background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.06)">
+        <ScanSearch class="w-12 h-12 text-gray-600 mb-3" />
+        <p class="text-gray-400 text-sm font-medium">选择实例和数据库开始扫描</p>
+        <p class="text-gray-600 text-xs mt-1">自动识别手机号、身份证、银行卡、邮箱、密码等敏感字段</p>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { ref, computed, onMounted, watch } from 'vue'
+import { RefreshCw, ScanSearch, ShieldCheck } from 'lucide-vue-next'
+import { instanceApi } from '@/api/instance'
+import { sensitiveDataApi } from '@/api/sensitiveData'
+import type { ScanResult, SensitiveColumn } from '@/api/sensitiveData'
+
+const instances = ref<any[]>([])
+const selectedInstanceId = ref<number | ''>('')
+const databases = ref<string[]>([])
+const selectedDatabase = ref('')
+const loadingDatabases = ref(false)
+
+const scanning = ref(false)
+const scanResult = ref<ScanResult | null>(null)
+const scanError = ref('')
+const selectedColumns = ref<SensitiveColumn[]>([])
+const generating = ref(false)
+const generateResult = ref<{ created_count: number; skipped_count: number; created: string[]; skipped: string[] } | null>(null)
+
+const allSelected = computed({
+  get: () => {
+    const total = scanResult.value?.sensitive_columns.length ?? 0
+    const selectable = scanResult.value?.sensitive_columns.filter(c => !c.has_rule).length ?? 0
+    return selectable > 0 && selectedColumns.value.length === selectable
+  },
+  set: (val: boolean) => {
+    if (val) {
+      selectedColumns.value = scanResult.value?.sensitive_columns.filter(c => !c.has_rule) ?? []
+    } else {
+      selectedColumns.value = []
+    }
+  }
+})
+
+onMounted(async () => {
+  try {
+    const res: any = await instanceApi.list()
+    instances.value = res?.data?.instances ?? res?.data ?? []
+  } catch { instances.value = [] }
+})
+
+watch(selectedInstanceId, async (newId) => {
+  selectedDatabase.value = ''
+  databases.value = []
+  scanResult.value = null
+  scanError.value = ''
+  selectedColumns.value = []
+  if (!newId) return
+  loadingDatabases.value = true
+  try {
+    const res: any = await instanceApi.getDatabases(newId as number)
+    const dbs = Array.isArray(res) ? res : (res?.data ?? [])
+    databases.value = dbs.map((db: any) => typeof db === 'string' ? db : db.name)
+  } catch { databases.value = [] }
+  finally { loadingDatabases.value = false }
+})
+
+function onInstanceChange() {}
+
+async function startScan() {
+  if (!selectedInstanceId.value || !selectedDatabase.value) return
+  scanning.value = true
+  scanError.value = ''
+  scanResult.value = null
+  selectedColumns.value = []
+  generateResult.value = null
+  try {
+    const res: any = await sensitiveDataApi.discover(selectedInstanceId.value as number, selectedDatabase.value)
+    scanResult.value = res?.data ?? res
+  } catch (e: any) {
+    scanError.value = e?.response?.data?.detail ?? e?.message ?? '扫描失败'
+  } finally {
+    scanning.value = false
+  }
+}
+
+async function generateRules() {
+  if (selectedColumns.value.length === 0) return
+  generating.value = true
+  generateResult.value = null
+  try {
+    const res: any = await sensitiveDataApi.generateRules(selectedColumns.value)
+    generateResult.value = res?.data ?? res
+    const createdSet = new Set(generateResult.value?.created ?? [])
+    for (const col of scanResult.value?.sensitive_columns ?? []) {
+      if (createdSet.has(col.table_name + '.' + col.column_name)) {
+        col.has_rule = true
+      }
+    }
+    selectedColumns.value = []
+  } catch { /* ignore */ }
+  finally { generating.value = false }
+}
+
+function toggleAll() {
+  allSelected.value = !allSelected.value
+}
+
+function typeBadgeClass(type: string) {
+  const m: Record<string, string> = {
+    '手机号': 'bg-blue-500/15 text-blue-400',
+    '身份证': 'bg-orange-500/15 text-orange-400',
+    '银行卡': 'bg-yellow-500/15 text-yellow-400',
+    '邮箱': 'bg-cyan-500/15 text-cyan-400',
+    '姓名': 'bg-green-500/15 text-green-400',
+    '地址': 'bg-emerald-500/15 text-emerald-400',
+    '密码': 'bg-red-500/15 text-red-400',
+    '护照': 'bg-purple-500/15 text-purple-400',
+    '出生日期': 'bg-pink-500/15 text-pink-400',
+    '薪资': 'bg-amber-500/15 text-amber-400',
+    '社保号': 'bg-indigo-500/15 text-indigo-400',
+    '驾驶证': 'bg-violet-500/15 text-violet-400',
+    'IP地址': 'bg-sky-500/15 text-sky-400',
+    'CVV': 'bg-red-500/15 text-red-400',
+    '交易流水号': 'bg-gray-500/15 text-gray-400',
+  }
+  return m[type] ?? 'bg-gray-500/15 text-gray-400'
+}
+
+function typeColor(type: string) {
+  const m: Record<string, string> = {
+    '手机号': 'text-blue-400', '身份证': 'text-orange-400', '银行卡': 'text-yellow-400',
+    '邮箱': 'text-cyan-400', '姓名': 'text-green-400', '地址': 'text-emerald-400',
+    '密码': 'text-red-400', '护照': 'text-purple-400', '出生日期': 'text-pink-400',
+    '薪资': 'text-amber-400', '社保号': 'text-indigo-400', '驾驶证': 'text-violet-400',
+    'IP地址': 'text-sky-400', 'CVV': 'text-red-400', '交易流水号': 'text-gray-400',
+  }
+  return m[type] ?? 'text-gray-300'
+}
+</script>

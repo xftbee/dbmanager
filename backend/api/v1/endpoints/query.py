@@ -1,0 +1,450 @@
+import io
+import csv
+import json
+import time
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, BackgroundTasks, Request
+from fastapi.responses import StreamingResponse
+from sqlalchemy.ext.asyncio import AsyncSession
+from typing import Optional, Union
+from db.database import get_db
+from schemas.query import QueryExecuteRequest, QueryFavoriteCreate, QueryFavoriteUpdate, QueryFavoriteResponse
+from services.connection_service import ConnectionService
+from services.instance_service import InstanceService
+from services.permission_service import PermissionService
+from services.db_executor import (
+    MySQLExecutor, PostgreSQLExecutor, MongoDBExecutor, RedisExecutor,
+    TiDBExecutor, OceanBaseExecutor, OpenGaussExecutor,
+    ClickHouseExecutor, StarRocksExecutor, DorisExecutor, GreenplumExecutor, DM8Executor
+)
+from services.audit_service import AuditService
+from services.favorite_service import FavoriteService
+from services.workflow_service import WorkflowService
+from services.masking_service import MaskingService
+from core.security import get_current_user
+from models.user import User
+from models.connection import DbConnection
+from models.instance import DbInstance
+
+router = APIRouter(prefix="/query", tags=["查询执行"])
+
+
+def get_executor_by_type(db_type: str):
+    return {
+        "mysql": MySQLExecutor,
+        "postgresql": PostgreSQLExecutor,
+        "mongodb": MongoDBExecutor,
+        "redis": RedisExecutor,
+        "tidb": TiDBExecutor,
+        "oceanbase": OceanBaseExecutor,
+        "opengauss": OpenGaussExecutor,
+        "clickhouse": ClickHouseExecutor,
+        "starrocks": StarRocksExecutor,
+        "doris": DorisExecutor,
+        "greenplum": GreenplumExecutor,
+        "dm8": DM8Executor,
+    }.get(db_type.lower())
+
+
+@router.post("/execute")
+async def execute_query(
+    request: Request,
+    body: QueryExecuteRequest,
+    background_tasks: BackgroundTasks,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    # 支持两种模式：基于连接（旧版）或基于实例（新版，带权限检查）
+    # 优先尝试按实例查找，如果找不到再按连接查找
+    instance = await InstanceService.get_instance(db, body.connection_id)
+    conn = None
+
+    if instance:
+        # 新版：基于实例的查询，需要检查权限
+        if current_user.role != "admin":
+            if not await PermissionService.check_user_access(db, current_user.id, instance.id, body.database or instance.database):
+                raise HTTPException(status_code=403, detail="您没有权限访问此数据库")
+        password = InstanceService.get_decrypted_password(instance)
+        conn = instance
+        conn_type = "instance"
+    else:
+        # 旧版：基于连接的查询（兼容性）
+        conn = await ConnectionService.get_connection(db, body.connection_id)
+        if not conn:
+            raise HTTPException(status_code=404, detail="实例或连接不存在")
+        password = ConnectionService.get_decrypted_password(conn)
+        conn_type = "connection"
+
+    client_ip = request.client.host if request.client else None
+
+    # ── 高危SQL检测 ──────────────────────────────────────────
+    sql_analysis = WorkflowService.analyze_sql(body.sql)
+    if WorkflowService.needs_approval(sql_analysis["risk_level"]):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "REQUIRES_APPROVAL",
+                "message": f"该SQL为高风险操作（{sql_analysis['sql_type']}），需提交工单审批后执行",
+                "sql_type": sql_analysis["sql_type"],
+                "risk_level": sql_analysis["risk_level"],
+            }
+        )
+
+    try:
+        start_time = time.time()
+        # 如果没有传 limit，使用连接/实例的默认 limit
+        effective_limit = body.limit if body.limit is not None else (conn.limit or 200)
+
+        if conn.db_type in ("mysql", "tidb", "oceanbase", "starrocks", "doris"):
+            result = await MySQLExecutor.execute_query(conn, password, body.database or conn.database, body.sql, effective_limit)
+        elif conn.db_type in ("postgresql", "opengauss", "greenplum"):
+            result = await PostgreSQLExecutor.execute_query(conn, password, body.database or conn.database, body.sql, effective_limit)
+        elif conn.db_type == "clickhouse":
+            result = await ClickHouseExecutor.execute_query(conn, password, body.database or conn.database, body.sql, effective_limit)
+        elif conn.db_type == "dm8":
+            result = await DM8Executor.execute_query(conn, password, body.database or conn.database, body.sql, effective_limit)
+        elif conn.db_type == "mongodb":
+            result = await MongoDBExecutor.execute_query(conn, password, body.database or conn.database, body.sql, effective_limit)
+        elif conn.db_type == "redis":
+            result = await RedisExecutor.execute_command(conn, password, body.sql)
+        else:
+            raise HTTPException(status_code=400, detail=f"不支持的数据库类型: {conn.db_type}")
+
+        exec_time = result.get("execution_time_ms", (time.time() - start_time) * 1000)
+
+        # ── 查询结果脱敏 ──────────────────────────────────────
+        if result.get("columns") and conn_type == "instance":
+            try:
+                masking_rules = await MaskingService.get_rules(db, conn.id)
+                if masking_rules:
+                    result = MaskingService.apply_masking_to_result(
+                        result, masking_rules, user_role=current_user.role
+                    )
+            except Exception:
+                pass  # 脱敏失败不影响正常返回
+
+        # BackgroundTask 传 db=None，让 log_query 自己开独立 session 写入
+        background_tasks.add_task(
+            AuditService.log_query, None,
+            user_id=current_user.id, username=current_user.username,
+            sql_text=body.sql, execution_time_ms=exec_time,
+            connection_id=conn.id, connection_name=conn.name,
+            db_type=conn.db_type, database_name=body.database,
+            affected_rows=result.get("affected_rows"),
+            status="success", client_ip=client_ip
+        )
+        return result
+    except Exception as e:
+        background_tasks.add_task(
+            AuditService.log_query, None,
+            user_id=current_user.id, username=current_user.username,
+            sql_text=body.sql, execution_time_ms=0,
+            connection_id=conn.id, connection_name=conn.name,
+            db_type=conn.db_type, database_name=body.database,
+            status="error", error_message=str(e), client_ip=client_ip
+        )
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/explain")
+async def explain_sql(
+    body: dict,   # {connection_id, database, sql}
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """获取 SQL 执行计划"""
+    conn_id = body.get("connection_id")
+    database = body.get("database", "")
+    sql = body.get("sql", "").strip()
+    if not conn_id or not sql:
+        raise HTTPException(status_code=400, detail="缺少 connection_id 或 sql")
+
+    instance = await InstanceService.get_instance(db, conn_id)
+    if not instance:
+        raise HTTPException(status_code=404, detail="实例不存在")
+    if current_user.role != "admin":
+        if not await PermissionService.check_user_access(db, current_user.id, instance.id, database):
+            raise HTTPException(status_code=403, detail="无权限")
+
+    password = InstanceService.get_decrypted_password(instance)
+    try:
+        from services.explain_service import ExplainService
+        result = await ExplainService.get_explain(instance, password, database, sql)
+        return result.model_dump()
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/export")
+async def export_data(
+    request: Request,
+    body: QueryExecuteRequest,
+    background_tasks: BackgroundTasks,
+    format: str = "csv",
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    client_ip = request.client.host if request.client else None
+
+    # 支持从 db_instances 或 db_connections 查找
+    instance = await InstanceService.get_instance(db, body.connection_id)
+    conn = None
+    if instance:
+        password = InstanceService.get_decrypted_password(instance)
+        conn = instance
+    else:
+        conn = await ConnectionService.get_connection(db, body.connection_id)
+        if not conn:
+            raise HTTPException(status_code=404, detail="连接不存在")
+        password = ConnectionService.get_decrypted_password(conn)
+
+    try:
+        if conn.db_type in ("mysql", "tidb", "oceanbase", "starrocks", "doris"):
+            result = await MySQLExecutor.execute_query(conn, password, body.database or conn.database, body.sql, 50000)
+        elif conn.db_type in ("postgresql", "opengauss", "greenplum"):
+            result = await PostgreSQLExecutor.execute_query(conn, password, body.database or conn.database, body.sql, 50000)
+        elif conn.db_type == "clickhouse":
+            result = await ClickHouseExecutor.execute_query(conn, password, body.database or conn.database, body.sql, 50000)
+        elif conn.db_type == "dm8":
+            result = await DM8Executor.execute_query(conn, password, body.database or conn.database, body.sql, 50000)
+        else:
+            raise HTTPException(status_code=400, detail="该数据库类型暂不支持导出")
+
+        columns = result["columns"]
+        rows = result["rows"]
+        row_count = len(rows)
+
+        # 记录导出审计日志
+        background_tasks.add_task(
+            AuditService.log_action, None,
+            user_id=current_user.id, username=current_user.username,
+            action_type="export", status="success",
+            connection_id=conn.id, connection_name=conn.name,
+            db_type=conn.db_type, database_name=body.database or conn.database,
+            sql_text=body.sql, rows_exported=row_count, export_format=format,
+            client_ip=client_ip,
+            detail=f"导出 {row_count} 行，格式：{format.upper()}"
+        )
+
+        if format == "csv":
+            output = io.StringIO()
+            writer = csv.writer(output)
+            writer.writerow(columns)
+            writer.writerows(rows)
+            content = output.getvalue().encode("utf-8-sig")
+            return StreamingResponse(
+                io.BytesIO(content),
+                media_type="text/csv",
+                headers={"Content-Disposition": f"attachment; filename=export.csv"}
+            )
+        elif format == "json":
+            data = [dict(zip(columns, row)) for row in rows]
+            content = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+            return StreamingResponse(
+                io.BytesIO(content),
+                media_type="application/json",
+                headers={"Content-Disposition": f"attachment; filename=export.json"}
+            )
+        else:
+            raise HTTPException(status_code=400, detail="不支持的导出格式")
+    except HTTPException:
+        raise
+    except Exception as e:
+        background_tasks.add_task(
+            AuditService.log_action, None,
+            user_id=current_user.id, username=current_user.username,
+            action_type="export", status="error",
+            connection_id=conn.id if conn else None,
+            connection_name=conn.name if conn else None,
+            sql_text=body.sql, client_ip=client_ip,
+            error_message=str(e)
+        )
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+# --- SQL Favorites ---
+@router.get("/favorites")
+async def list_favorites(
+    keyword: Optional[str] = None,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    items = await FavoriteService.get_favorites(db, current_user.id, keyword)
+    return {"items": items, "total": len(items)}
+
+
+@router.post("/favorites", status_code=201)
+async def create_favorite(
+    body: QueryFavoriteCreate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    return await FavoriteService.create_favorite(db, body, current_user.id)
+
+
+@router.put("/favorites/{fav_id}")
+async def update_favorite(
+    fav_id: int,
+    body: QueryFavoriteUpdate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    fav = await FavoriteService.update_favorite(db, fav_id, current_user.id, body)
+    if not fav:
+        raise HTTPException(status_code=404, detail="收藏不存在")
+    return fav
+
+
+@router.delete("/favorites/{fav_id}")
+async def delete_favorite(
+    fav_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    success = await FavoriteService.delete_favorite(db, fav_id, current_user.id)
+    if not success:
+        raise HTTPException(status_code=404, detail="收藏不存在")
+    return {"message": "删除成功"}
+
+
+# ---------- 数据导入接口 ----------
+
+@router.post("/import")
+async def import_data(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    connection_id: int = Form(...),
+    database: str = Form(...),
+    table: str = Form(...),
+    file: UploadFile = File(...),
+    mode: str = Form("append"),   # append / replace
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    从 CSV / JSON 文件导入数据到指定表。
+    - mode=append：追加（INSERT）
+    - mode=replace：先 TRUNCATE 再插入
+    """
+    client_ip = request.client.host if request.client else None
+
+    # 查找连接（支持 db_instances / db_connections）
+    instance = await InstanceService.get_instance(db, connection_id)
+    conn = None
+    if instance:
+        password = InstanceService.get_decrypted_password(instance)
+        conn = instance
+    else:
+        conn = await ConnectionService.get_connection(db, connection_id)
+        if not conn:
+            raise HTTPException(status_code=404, detail="连接不存在")
+        password = ConnectionService.get_decrypted_password(conn)
+
+    if conn.db_type not in ("mysql", "postgresql", "tidb", "oceanbase", "opengauss"):
+        raise HTTPException(status_code=400, detail="当前仅支持 MySQL / PostgreSQL / TiDB / OceanBase / OpenGauss 导入")
+
+    # 检查权限（非管理员）
+    if current_user.role != "admin" and instance:
+        if not await PermissionService.check_user_access(db, current_user.id, instance.id, database):
+            raise HTTPException(status_code=403, detail="无权访问此数据库")
+
+    # 读取文件内容
+    content_bytes = await file.read()
+    filename = file.filename or ""
+
+    try:
+        if filename.lower().endswith(".csv") or file.content_type in ("text/csv", "application/vnd.ms-excel"):
+            # 解析 CSV
+            text = content_bytes.decode("utf-8-sig")
+            reader = csv.DictReader(io.StringIO(text))
+            rows = list(reader)
+            columns = reader.fieldnames or []
+        elif filename.lower().endswith(".json") or "json" in (file.content_type or ""):
+            data = json.loads(content_bytes.decode("utf-8"))
+            if isinstance(data, list) and data:
+                rows = data
+                columns = list(rows[0].keys())
+            else:
+                raise ValueError("JSON 文件需为对象数组格式")
+        else:
+            raise ValueError("仅支持 CSV 和 JSON 格式")
+
+        if not rows:
+            raise ValueError("文件内容为空")
+
+        # 构建批量 INSERT SQL 并执行
+        import aiomysql
+        import aiomysql.cursors
+
+        col_names = ", ".join(f"`{c}`" for c in columns)
+        placeholders = ", ".join(["%s"] * len(columns))
+        insert_sql = f"INSERT INTO `{table}` ({col_names}) VALUES ({placeholders})"
+
+        values_list = [tuple(row.get(c, None) for c in columns) for row in rows]
+
+        if conn.db_type in ("mysql", "tidb", "oceanbase"):
+            mysql_conn = await aiomysql.connect(
+                host=conn.host, port=conn.port,
+                user=conn.username, password=password,
+                db=database, charset="utf8mb4",
+                connect_timeout=10
+            )
+            try:
+                async with mysql_conn.cursor() as cur:
+                    if mode == "replace":
+                        await cur.execute(f"TRUNCATE TABLE `{table}`")
+                    await cur.executemany(insert_sql, values_list)
+                    affected = cur.rowcount
+                await mysql_conn.commit()
+            finally:
+                mysql_conn.close()
+        else:
+            # PostgreSQL / OpenGauss
+            import asyncpg
+            pg_conn = await asyncpg.connect(
+                host=conn.host, port=conn.port,
+                user=conn.username, password=password,
+                database=database, timeout=10
+            )
+            try:
+                pg_col_names = ", ".join(f'"{c}"' for c in columns)
+                pg_placeholders = ", ".join([f"${i+1}" for i in range(len(columns))])
+                pg_insert = f'INSERT INTO "{table}" ({pg_col_names}) VALUES ({pg_placeholders})'
+                pg_values = [tuple(row.get(c, None) for c in columns) for row in rows]
+                if mode == "replace":
+                    await pg_conn.execute(f'TRUNCATE TABLE "{table}"')
+                await pg_conn.executemany(pg_insert, pg_values)
+                affected = len(pg_values)
+            finally:
+                await pg_conn.close()
+
+        # 记录导入审计日志
+        background_tasks.add_task(
+            AuditService.log_action, None,
+            user_id=current_user.id, username=current_user.username,
+            action_type="import", status="success",
+            connection_id=conn.id, connection_name=conn.name,
+            db_type=conn.db_type, database_name=database,
+            client_ip=client_ip,
+            detail=f"导入文件 {filename}，目标表 {table}，写入 {len(rows)} 行，模式：{mode}"
+        )
+
+        return {
+            "success": True,
+            "message": f"成功导入 {len(rows)} 行到 `{table}`",
+            "rows_imported": len(rows),
+            "table": table
+        }
+
+    except Exception as e:
+        background_tasks.add_task(
+            AuditService.log_action, None,
+            user_id=current_user.id, username=current_user.username,
+            action_type="import", status="error",
+            connection_id=conn.id if conn else None,
+            connection_name=conn.name if conn else None,
+            db_type=conn.db_type if conn else None, database_name=database,
+            client_ip=client_ip,
+            error_message=str(e),
+            detail=f"导入文件 {filename} 失败"
+        )
+        raise HTTPException(status_code=400, detail=f"导入失败：{str(e)}")

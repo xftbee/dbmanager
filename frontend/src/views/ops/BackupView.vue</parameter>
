@@ -1,0 +1,248 @@
+<template>
+  <div class="h-full overflow-y-auto" style="background: #111827">
+    <div class="px-5 py-4 max-w-6xl mx-auto">
+      <div class="flex items-center justify-between mb-5">
+        <div class="flex items-center gap-2">
+          <div class="w-8 h-8 rounded-lg flex items-center justify-center"
+            style="background: rgba(30,144,255,0.12); border: 1px solid rgba(30,144,255,0.25)">
+            <HardDrive class="w-4 h-4 text-primary" />
+          </div>
+          <div>
+            <h1 class="text-base font-bold text-white">备份与恢复</h1>
+            <p class="text-[11px] text-gray-600">MySQL 逻辑备份（mysqldump），支持一键恢复</p>
+          </div>
+        </div>
+        <button @click="loadBackups"
+          class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs text-gray-400 hover:text-white transition"
+          style="border: 1px solid rgba(255,255,255,0.08)">
+          <RefreshCw class="w-3.5 h-3.5" :class="loading ? 'animate-spin' : ''" /> 刷新
+        </button>
+      </div>
+      <!-- Create Backup -->
+      <div class="flex items-end gap-3 mb-5 p-4 rounded-xl"
+        style="background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08)">
+        <div>
+          <label class="block text-[11px] text-gray-400 mb-1.5">实例</label>
+          <select v-model="selectedInstanceId" @change="onInstanceChange"
+            class="px-3 py-2 rounded-lg text-xs text-gray-300 border"
+            style="background:#1f2937; border-color:rgba(255,255,255,0.1); min-width:160px">
+            <option value="">选择实例</option>
+            <option v-for="inst in instances" :key="inst.id" :value="inst.id">
+              {{ inst.name }} ({{ inst.db_type }})
+            </option>
+          </select>
+        </div>
+        <div>
+          <label class="block text-[11px] text-gray-400 mb-1.5">数据库</label>
+          <select v-model="selectedDatabase"
+            :disabled="!selectedInstanceId || loadingDatabases"
+            class="px-3 py-2 rounded-lg text-xs text-gray-300 border"
+            style="background:#1f2937; border-color:rgba(255,255,255,0.1); min-width:130px">
+            <option value="">全库备份</option>
+            <option v-for="db in databases" :key="db" :value="db">{{ db }}</option>
+          </select>
+        </div>
+        <button @click="createBackup" :disabled="!selectedInstanceId || creating"
+          class="flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium text-white transition"
+          :style="!selectedInstanceId || creating ? 'opacity:0.4' : 'background:#1E90FF'">
+          <RefreshCw v-if="creating" class="w-3.5 h-3.5 animate-spin" />
+          <HardDrive v-else class="w-3.5 h-3.5" />
+          {{ creating ? '备份中...' : '立即备份' }}
+        </button>
+        <p v-if="createResult" class="text-xs" :class="createResult.status === 'success' ? 'text-green-400' : 'text-red-400'">
+          {{ createResult.message || createResult.error }}
+        </p>
+      </div>
+      <!-- Table -->
+      <div class="mb-4 flex items-center justify-between">
+        <h2 class="text-sm font-semibold text-gray-300">备份记录（共 {{ total }} 条）</h2>
+      </div>
+      <div class="rounded-xl overflow-hidden" style="border: 1px solid rgba(255,255,255,0.08)">
+        <table class="w-full text-xs">
+          <thead>
+            <tr style="background: rgba(255,255,255,0.04); border-bottom: 1px solid rgba(255,255,255,0.08)">
+              <th class="px-4 py-3 text-left text-gray-400 font-medium">状态</th>
+              <th class="px-4 py-3 text-left text-gray-400 font-medium">类型</th>
+              <th class="px-4 py-3 text-left text-gray-400 font-medium">数据库</th>
+              <th class="px-4 py-3 text-left text-gray-400 font-medium">文件</th>
+              <th class="px-4 py-3 text-left text-gray-400 font-medium">大小</th>
+              <th class="px-4 py-3 text-left text-gray-400 font-medium">时间</th>
+              <th class="px-4 py-3 text-left text-gray-400 font-medium">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="loading">
+              <td colspan="7" class="px-4 py-12 text-center text-gray-500">
+                <RefreshCw class="w-5 h-5 animate-spin mx-auto mb-2" /> 加载中...
+              </td>
+            </tr>
+            <tr v-else-if="backups.length === 0">
+              <td colspan="7" class="px-4 py-12 text-center text-gray-600">
+                <HardDrive class="w-8 h-8 mx-auto mb-2 opacity-30" /> 暂无备份记录
+              </td>
+            </tr>
+            <tr v-for="b in backups" :key="b.id"
+              class="border-t" style="border-color: rgba(255,255,255,0.04)">
+              <td class="px-4 py-2.5">
+                <span v-if="b.status === 'success'" class="inline-flex items-center gap-1 text-green-400">
+                  <div class="w-1.5 h-1.5 rounded-full bg-green-400"></div> 成功
+                </span>
+                <span v-else-if="b.status === 'running'" class="inline-flex items-center gap-1 text-blue-400">
+                  <RefreshCw class="w-3 h-3 animate-spin" /> 进行中
+                </span>
+                <span v-else-if="b.status === 'pending'" class="inline-flex items-center gap-1 text-yellow-400">
+                  <Clock class="w-3 h-3" /> 等待中
+                </span>
+                <span v-else class="inline-flex items-center gap-1 text-red-400">
+                  <AlertCircle class="w-3 h-3" /> 失败
+                </span>
+              </td>
+              <td class="px-4 py-2.5 text-gray-400">{{ b.backup_type === 'full' ? '全量' : '增量' }}</td>
+              <td class="px-4 py-2.5 text-gray-300 font-mono text-[10px]">{{ b.database_name || '全库' }}</td>
+              <td class="px-4 py-2.5 text-gray-500 text-[10px] font-mono truncate max-w-48">{{ b.file_path || '-' }}</td>
+              <td class="px-4 py-2.5 text-gray-400">{{ b.file_size ? formatSize(b.file_size) : '-' }}</td>
+              <td class="px-4 py-2.5 text-gray-500 font-mono text-[10px]">{{ formatTime(b.created_at) }}</td>
+              <td class="px-4 py-2.5">
+                <div class="flex gap-2">
+                  <button v-if="b.status === 'success' && b.file_path" @click="confirmRestore(b)"
+                    class="text-xs text-blue-400 hover:text-blue-300">恢复</button>
+                  <button v-if="b.status === 'failed' && b.error_message" @click="showError(b.error_message)"
+                    class="text-xs text-red-400 hover:text-red-300">错误</button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <!-- Restore Confirm -->
+    <Teleport to="body">
+      <div v-if="restoreTarget" class="fixed inset-0 z-50 flex items-center justify-center" style="background: rgba(0,0,0,0.7)">
+        <div class="w-full max-w-md rounded-xl p-6" style="background: #1a2744; border: 1px solid rgba(255,255,255,0.1)">
+          <div class="flex items-center gap-2 mb-4">
+            <AlertCircle class="w-5 h-5 text-orange-400" />
+            <h3 class="text-sm font-bold text-white">确认恢复</h3>
+          </div>
+          <p class="text-xs text-gray-400 mb-3">此操作将使用备份文件覆盖数据库，是否继续？</p>
+          <pre class="text-xs text-gray-500 font-mono p-3 rounded-lg mb-4 whitespace-pre-wrap"
+            style="background: rgba(0,0,0,0.3)">{{ restoreTarget.file_path }}</pre>
+          <div class="flex gap-2 justify-end">
+            <button @click="restoreTarget = null" class="px-4 py-2 rounded-lg text-xs text-gray-400"
+              style="border: 1px solid rgba(255,255,255,0.1)">取消</button>
+            <button @click="doRestore" :disabled="restoring"
+              class="flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium text-white"
+              style="background: #f97316">
+              <RefreshCw v-if="restoring" class="w-3.5 h-3.5 animate-spin" />
+              {{ restoring ? '恢复中...' : '确认恢复' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+    <!-- Error Modal -->
+    <Teleport to="body">
+      <div v-if="errorMsg" class="fixed inset-0 z-50 flex items-center justify-center" style="background: rgba(0,0,0,0.7)">
+        <div class="w-full max-w-md rounded-xl p-6" style="background: #1a2744; border: 1px solid rgba(255,255,255,0.1)">
+          <div class="flex items-center justify-between mb-4">
+            <h3 class="text-sm font-bold text-white">错误详情</h3>
+            <button @click="errorMsg = null" class="text-gray-500 hover:text-white"><X class="w-4 h-4" /></button>
+          </div>
+          <pre class="text-xs text-red-400 font-mono p-3 rounded-lg whitespace-pre-wrap"
+            style="background: rgba(239,68,68,0.1); border: 1px solid rgba(239,68,68,0.2)">{{ errorMsg }}</pre>
+        </div>
+      </div>
+    </Teleport>
+  </div>
+</template>
+<script setup lang="ts">
+import { ref, onMounted, watch } from "vue"
+import { RefreshCw, HardDrive, AlertCircle, Clock, X } from "lucide-vue-next"
+import { instanceApi } from "@/api/instance"
+import { backupApi } from "@/api/backup"
+import type { BackupTask } from "@/api/backup"
+
+const instances = ref<any[]>([])
+const selectedInstanceId = ref<number | "">("")
+const databases = ref<string[]>([])
+const selectedDatabase = ref("")
+const loadingDatabases = ref(false)
+const backups = ref<any[]>([])
+const loading = ref(false)
+const creating = ref(false)
+const restoring = ref(false)
+const total = ref(0)
+const createResult = ref<any>(null)
+const restoreTarget = ref<any>(null)
+const errorMsg = ref<string | null>(null)
+
+onMounted(async () => {
+  const res: any = await instanceApi.list()
+  instances.value = res?.data?.instances ?? res?.data ?? []
+  await loadBackups()
+})
+
+watch(selectedInstanceId, async (newId) => {
+  databases.value = []; selectedDatabase.value = ""
+  if (!newId) return
+  loadingDatabases.value = true
+  try {
+    const res: any = await instanceApi.getDatabases(newId as number)
+    const dbs = Array.isArray(res) ? res : (res?.data ?? [])
+    databases.value = dbs.map((db: any) => typeof db === "string" ? db : db.name)
+  } finally { loadingDatabases.value = false }
+  await loadBackups()
+})
+
+function onInstanceChange() {}
+
+async function loadBackups() {
+  loading.value = true
+  try {
+    const params: any = { page: 1, page_size: 50 }
+    if (selectedInstanceId.value) params.instance_id = selectedInstanceId.value
+    const res: any = await backupApi.list(params)
+    const data = res?.data ?? res
+    backups.value = data.items ?? []
+    total.value = data.total ?? 0
+  } catch { backups.value = [] }
+  finally { loading.value = false }
+}
+
+async function createBackup() {
+  if (!selectedInstanceId.value) return
+  creating.value = true; createResult.value = null
+  try {
+    await backupApi.create({ instance_id: selectedInstanceId.value as number, database: selectedDatabase.value || undefined, backup_type: "full" })
+    createResult.value = { status: "success", message: "备份任务已创建，后台执行中" }
+    setTimeout(loadBackups, 2000)
+  } catch (e: any) {
+    createResult.value = { status: "failed", error: e?.detail || "创建失败" }
+  } finally { creating.value = false }
+}
+
+function confirmRestore(b: any) { restoreTarget.value = b }
+function showError(msg: string) { errorMsg.value = msg }
+
+async function doRestore() {
+  if (!restoreTarget.value) return
+  restoring.value = true
+  try {
+    await backupApi.restore({ instance_id: restoreTarget.value.instance_id, file_path: restoreTarget.value.file_path })
+    restoreTarget.value = null
+    alert("恢复成功")
+  } catch (e: any) { alert("恢复失败: " + (e?.detail || e?.message || "未知错误")) }
+  finally { restoring.value = false }
+}
+
+function formatSize(bytes: number) {
+  if (!bytes) return "-"
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB"
+  if (bytes < 1024 * 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1) + " MB"
+  return (bytes / 1024 / 1024 / 1024).toFixed(2) + " GB"
+}
+
+function formatTime(iso: string) {
+  if (!iso) return "-"
+  return new Date(iso).toLocaleString("zh-CN", { hour12: false })
+}
+</script>
