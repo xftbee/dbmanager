@@ -46,6 +46,14 @@ class SchedulerService:
                 SchedulerService._schedule_job(task)
             logger.info(f"已加载 {len(tasks)} 个定时任务")
 
+        # 加载所有定时备份计划
+        try:
+            from services.backup_service import BackupService
+            async with db_factory() as db:
+                await BackupService.schedule_all_backups(db)
+        except Exception as e:
+            logger.warning(f"加载定时备份任务失败: {e}")
+
     @staticmethod
     def stop():
         sched = get_scheduler()

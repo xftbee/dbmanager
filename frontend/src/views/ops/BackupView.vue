@@ -278,6 +278,83 @@
         </div>
       </div>
 
+      <!-- Tab: 定时备份 -->
+      <div v-if="activeTab === 'schedule'">
+        <!-- 工具栏 -->
+        <div class="flex items-center justify-between mb-4">
+          <p class="text-xs text-gray-500">配置定时备份计划，系统将按 Cron 表达式自动执行备份并清理过期文件。</p>
+          <button @click="openScheduleModal(null)"
+            class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-white transition"
+            style="background:#1E90FF">
+            <span class="text-base leading-none">+</span> 新建计划
+          </button>
+        </div>
+
+        <!-- 定时备份列表 -->
+        <div class="rounded-xl overflow-hidden" style="background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08)">
+          <table class="w-full text-xs">
+            <thead>
+              <tr class="text-gray-500 border-b" style="border-color: rgba(255,255,255,0.06)">
+                <th class="px-4 py-3 text-left font-medium">实例</th>
+                <th class="px-4 py-3 text-left font-medium">数据库</th>
+                <th class="px-4 py-3 text-left font-medium">Cron 表达式</th>
+                <th class="px-4 py-3 text-left font-medium">保留天数</th>
+                <th class="px-4 py-3 text-left font-medium">状态</th>
+                <th class="px-4 py-3 text-left font-medium">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="sb in schedules" :key="sb.id"
+                class="border-b last:border-0 hover:bg-white/5 transition-colors"
+                style="border-color: rgba(255,255,255,0.04)">
+                <td class="px-4 py-3 text-gray-200">{{ getInstanceName(sb.instance_id) }}</td>
+                <td class="px-4 py-3 font-mono text-gray-300">{{ sb.database_name || '全库' }}</td>
+                <td class="px-4 py-3 font-mono text-gray-400">{{ sb.schedule_cron }}</td>
+                <td class="px-4 py-3 text-gray-400">{{ sb.retention_days }} 天</td>
+                <td class="px-4 py-3">
+                  <button @click="toggleSchedule(sb)"
+                    class="flex items-center gap-1 px-2 py-1 rounded text-[11px] transition"
+                    :class="sb.enabled ? 'text-green-400 hover:bg-green-500/10' : 'text-gray-500 hover:bg-gray-500/10'">
+                    <span :class="sb.enabled ? 'text-green-400' : 'text-gray-600'" class="text-lg leading-none">●</span>
+                    {{ sb.enabled ? '已启用' : '已禁用' }}
+                  </button>
+                </td>
+                <td class="px-4 py-3">
+                  <div class="flex gap-2">
+                    <button @click="runScheduleNow(sb)"
+                      class="px-2 py-1 rounded text-[11px] text-amber-400 hover:bg-amber-500/10 transition-colors">
+                      立即执行
+                    </button>
+                    <button @click="openScheduleModal(sb)"
+                      class="px-2 py-1 rounded text-[11px] text-blue-400 hover:bg-blue-500/10 transition-colors">
+                      编辑
+                    </button>
+                    <button @click="deleteSchedule(sb)"
+                      class="px-2 py-1 rounded text-[11px] text-red-400 hover:bg-red-500/10 transition-colors">
+                      删除
+                    </button>
+                  </div>
+                </td>
+              </tr>
+              <tr v-if="schedules.length === 0">
+                <td colspan="6" class="px-4 py-12 text-center text-gray-500">
+                  暂无定时备份计划，点击右上角「新建计划」创建
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Cron 说明 -->
+        <div class="mt-4 p-3 rounded-lg text-xs text-gray-500" style="background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.05)">
+          <span class="text-gray-400 font-medium">Cron 格式：</span>
+          分钟 小时 日 月 周 &nbsp;|&nbsp; 示例：
+          <code class="text-blue-400 ml-1">0 2 * * *</code>（每天 02:00）&nbsp;
+          <code class="text-blue-400 ml-1">0 3 * * 0</code>（每周日 03:00）&nbsp;
+          <code class="text-blue-400 ml-1">0 4 1 * *</code>（每月 1 日 04:00）
+        </div>
+      </div>
+
     </div>
 
     <!-- Restore Modal -->
@@ -311,12 +388,66 @@
     </div>
 
   </div>
+
+  <!-- Schedule Modal -->
+  <div v-if="showScheduleModal" class="fixed inset-0 bg-black/50 flex items-center justify-center z-50"
+    @click.self="showScheduleModal = false">
+    <div class="rounded-xl p-6 w-full max-w-md" style="background: #1f2937; border: 1px solid rgba(255,255,255,0.1)">
+      <h3 class="text-base font-bold text-white mb-5">{{ editingSchedule ? '编辑定时备份' : '新建定时备份' }}</h3>
+      <div class="space-y-4">
+        <div>
+          <label class="block text-[11px] text-gray-400 mb-1.5">实例 <span class="text-red-400">*</span></label>
+          <select v-model="scheduleForm.instance_id"
+            class="w-full px-3 py-2 rounded-lg text-xs text-gray-300 border"
+            style="background:#111827; border-color:rgba(255,255,255,0.1)">
+            <option value="">选择实例</option>
+            <option v-for="inst in instances" :key="inst.id" :value="inst.id">
+              {{ inst.name }} ({{ inst.db_type }})
+            </option>
+          </select>
+        </div>
+        <div>
+          <label class="block text-[11px] text-gray-400 mb-1.5">数据库（留空=全库）</label>
+          <input v-model="scheduleForm.database_name" type="text"
+            class="w-full px-3 py-2 rounded-lg text-xs text-white border"
+            style="background:#111827; border-color:rgba(255,255,255,0.1)"
+            placeholder="留空则备份全部数据库" />
+        </div>
+        <div>
+          <label class="block text-[11px] text-gray-400 mb-1.5">Cron 表达式 <span class="text-red-400">*</span></label>
+          <input v-model="scheduleForm.schedule_cron" type="text"
+            class="w-full px-3 py-2 rounded-lg text-xs text-white font-mono border"
+            style="background:#111827; border-color:rgba(255,255,255,0.1)"
+            placeholder="0 2 * * *（每天凌晨 2 点）" />
+          <p class="text-[10px] text-gray-600 mt-1">格式：分钟 小时 日 月 周</p>
+        </div>
+        <div>
+          <label class="block text-[11px] text-gray-400 mb-1.5">保留天数</label>
+          <input v-model.number="scheduleForm.retention_days" type="number" min="1"
+            class="w-full px-3 py-2 rounded-lg text-xs text-white border"
+            style="background:#111827; border-color:rgba(255,255,255,0.1)" />
+          <p class="text-[10px] text-gray-600 mt-1">超过此天数的备份文件将被自动删除</p>
+        </div>
+      </div>
+      <div class="flex justify-end gap-2 mt-6">
+        <button @click="showScheduleModal = false"
+          class="px-4 py-2 rounded-lg text-xs text-gray-400 hover:text-white"
+          style="border: 1px solid rgba(255,255,255,0.1)">取消</button>
+        <button @click="saveSchedule" :disabled="savingSchedule"
+          class="px-4 py-2 rounded-lg text-xs font-medium text-white"
+          style="background:#1E90FF">
+          {{ savingSchedule ? '保存中...' : '保存' }}
+        </button>
+      </div>
+    </div>
+  </div>
+
 </template>
 
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
 import { RefreshCw, HardDrive, CheckCircle, AlertCircle, Clock, FileText, Database } from 'lucide-vue-next'
-import { backupApi, type BackupTask, type BackupFile } from '@/api/backup'
+import { backupApi, type BackupTask, type BackupFile, type ScheduledBackup } from '@/api/backup'
 import { instanceApi } from '@/api/instance'
 
 // State
@@ -327,7 +458,8 @@ const activeTab = ref('create')
 const tabs = [
   { key: 'create', label: '创建备份' },
   { key: 'history', label: '备份历史' },
-  { key: 'files', label: '备份文件' }
+  { key: 'files', label: '备份文件' },
+  { key: 'schedule', label: '定时备份' },
 ]
 
 const instances = ref<any[]>([])
@@ -355,6 +487,20 @@ const restoreTargetDb = ref('')
 const pendingRestoreTask = ref<any>(null)
 const pendingRestoreFile = ref<any>(null)
 
+// Scheduled Backups
+const schedules = ref<ScheduledBackup[]>([])
+const showScheduleModal = ref(false)
+const editingSchedule = ref<ScheduledBackup | null>(null)
+const scheduleForm = ref({
+  instance_id: '' as number | '',
+  database_name: '',
+  backup_type: 'full',
+  schedule_cron: '0 2 * * *',
+  retention_days: 7,
+  enabled: 1,
+})
+const savingSchedule = ref(false)
+
 // Methods
 async function loadInstances() {
   try {
@@ -365,11 +511,15 @@ async function loadInstances() {
   }
 }
 
+function getInstanceName(id: number): string {
+  const inst = instances.value.find((i: any) => i.id === id)
+  return inst ? `${inst.name} (${inst.db_type})` : String(id)
+}
+
 async function onInstanceChange() {
   selectedDatabase.value = ''
   databases.value = []
   if (!selectedInstanceId.value) return
-
   loadingDatabases.value = true
   try {
     const res: any = await instanceApi.getDatabases(Number(selectedInstanceId.value))
@@ -383,7 +533,6 @@ async function onInstanceChange() {
 
 async function createBackup() {
   if (!selectedInstanceId.value) return
-
   creating.value = true
   createResult.value = null
   try {
@@ -405,7 +554,6 @@ async function loadBackupHistory() {
   try {
     const params: any = { page: backupPage.value, page_size: backupPageSize.value }
     if (filterInstanceId.value) params.instance_id = filterInstanceId.value
-
     const res: any = await backupApi.list(params)
     backupHistory.value = res?.items || []
     backupTotal.value = res?.total || 0
@@ -418,7 +566,6 @@ async function loadBackupHistory() {
 
 async function loadBackupFiles() {
   if (!filesInstanceId.value) return
-
   loading.value = true
   try {
     const res: any = await backupApi.files(Number(filesInstanceId.value))
@@ -430,6 +577,98 @@ async function loadBackupFiles() {
   }
 }
 
+// ── 定时备份 ────────────────────────────────────────────
+async function loadSchedules() {
+  try {
+    const res: any = await backupApi.listSchedules()
+    schedules.value = res || []
+  } catch (e) {
+    console.error('加载定时备份失败', e)
+  }
+}
+
+function openScheduleModal(sb: ScheduledBackup | null) {
+  editingSchedule.value = sb
+  if (sb) {
+    scheduleForm.value = {
+      instance_id: sb.instance_id,
+      database_name: sb.database_name || '',
+      backup_type: sb.backup_type,
+      schedule_cron: sb.schedule_cron,
+      retention_days: sb.retention_days,
+      enabled: sb.enabled,
+    }
+  } else {
+    scheduleForm.value = {
+      instance_id: '',
+      database_name: '',
+      backup_type: 'full',
+      schedule_cron: '0 2 * * *',
+      retention_days: 7,
+      enabled: 1,
+    }
+  }
+  showScheduleModal.value = true
+}
+
+async function saveSchedule() {
+  if (!scheduleForm.value.instance_id || !scheduleForm.value.schedule_cron) {
+    alert('请填写必填字段（实例和 Cron 表达式）')
+    return
+  }
+  savingSchedule.value = true
+  try {
+    const data: any = {
+      instance_id: Number(scheduleForm.value.instance_id),
+      database_name: scheduleForm.value.database_name || undefined,
+      backup_type: scheduleForm.value.backup_type,
+      schedule_cron: scheduleForm.value.schedule_cron,
+      retention_days: scheduleForm.value.retention_days,
+      enabled: scheduleForm.value.enabled,
+    }
+    if (editingSchedule.value) {
+      await backupApi.updateSchedule(editingSchedule.value.id, data)
+    } else {
+      await backupApi.createSchedule(data)
+    }
+    showScheduleModal.value = false
+    await loadSchedules()
+  } catch (e: any) {
+    alert('保存失败: ' + (e?.detail || e?.message || '未知错误'))
+  } finally {
+    savingSchedule.value = false
+  }
+}
+
+async function toggleSchedule(sb: ScheduledBackup) {
+  try {
+    await backupApi.toggleSchedule(sb.id, !sb.enabled)
+    await loadSchedules()
+  } catch (e: any) {
+    alert('操作失败: ' + (e?.detail || e?.message || '未知错误'))
+  }
+}
+
+async function deleteSchedule(sb: ScheduledBackup) {
+  if (!confirm(`确定要删除定时备份计划（Cron: ${sb.schedule_cron}）吗？`)) return
+  try {
+    await backupApi.deleteSchedule(sb.id)
+    await loadSchedules()
+  } catch (e: any) {
+    alert('删除失败: ' + (e?.detail || e?.message || '未知错误'))
+  }
+}
+
+async function runScheduleNow(sb: ScheduledBackup) {
+  try {
+    await backupApi.runScheduleNow(sb.id)
+    alert('已触发备份，请稍后在「备份历史」查看结果')
+  } catch (e: any) {
+    alert('触发失败: ' + (e?.detail || e?.message || '未知错误'))
+  }
+}
+
+// ── Restore ─────────────────────────────────────────────
 function showRestoreModal(task: any) {
   pendingRestoreTask.value = task
   pendingRestoreFile.value = null
@@ -449,7 +688,6 @@ async function confirmRestore() {
   try {
     let instanceId: number
     let filePath: string
-
     if (pendingRestoreTask.value) {
       instanceId = pendingRestoreTask.value.instance_id
       filePath = pendingRestoreTask.value.file_path
@@ -459,13 +697,11 @@ async function confirmRestore() {
     } else {
       return
     }
-
     const res: any = await backupApi.restore({
       instance_id: instanceId,
       file_path: filePath,
       target_database: restoreTargetDb.value || undefined
     })
-
     if (res.status === 'success') {
       alert('恢复成功！')
     } else {
@@ -481,7 +717,6 @@ async function confirmRestore() {
 
 async function deleteBackupFile(file: BackupFile) {
   if (!confirm(`确定要删除备份文件 "${file.filename}" 吗？`)) return
-
   try {
     await backupApi.deleteFile(file.path)
     await loadBackupFiles()
@@ -493,10 +728,7 @@ async function deleteBackupFile(file: BackupFile) {
 async function loadAll() {
   loading.value = true
   try {
-    await Promise.all([
-      loadInstances(),
-      loadBackupHistory()
-    ])
+    await Promise.all([loadInstances(), loadBackupHistory(), loadSchedules()])
   } finally {
     loading.value = false
   }
@@ -514,20 +746,11 @@ function formatDate(dateStr: string): string {
   if (!dateStr) return '-'
   try {
     const d = new Date(dateStr)
-    return d.toLocaleString('zh-CN', {
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit'
-    })
+    return d.toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
   } catch {
     return dateStr
   }
 }
 
-// Init
-onMounted(() => {
-  loadInstances()
-})
+onMounted(() => { loadAll() })
 </script>
