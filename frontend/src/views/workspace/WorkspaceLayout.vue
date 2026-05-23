@@ -16,21 +16,94 @@
       </div>
 
       <!-- Nav Links -->
-      <nav class="flex items-center gap-0.5 flex-1">
-        <router-link v-for="item in navItems" :key="item.path" :to="item.path"
-          class="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-all duration-150 relative group"
+      <nav class="flex items-center gap-0.5 flex-1 overflow-hidden">
+        <!-- 核心功能 -->
+        <router-link v-for="item in coreNavItems" :key="item.path" :to="item.path"
+          class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium transition-all duration-150 relative group flex-shrink-0"
           :class="isActive(item.path)
             ? 'text-white'
             : 'text-gray-400 hover:text-gray-200 hover:bg-white/5'">
-          <!-- Active indicator -->
           <div v-if="isActive(item.path)"
             class="absolute inset-0 rounded-md"
             style="background: linear-gradient(135deg, rgba(30,144,255,0.15), rgba(30,144,255,0.05));
                    border: 1px solid rgba(30,144,255,0.25)"></div>
           <component :is="item.icon" class="w-3.5 h-3.5 relative z-10" />
-          <span class="relative z-10">{{ item.label }}</span>
+          <span class="relative z-10 whitespace-nowrap">{{ item.label }}</span>
         </router-link>
+
+        <!-- 更多菜单按钮 -->
+        <div class="relative flex-shrink-0" ref="moreMenuRef">
+          <button @click="onToggleMore($event)"
+            class="flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium transition-all duration-150 text-gray-400 hover:text-gray-200 hover:bg-white/5"
+            :class="{ 'text-white bg-white/10': showMoreMenu || moreMenuActive }">
+            <MoreHorizontal class="w-3.5 h-3.5" />
+            <span>更多</span>
+            <ChevronDown class="w-3 h-3 transition-transform" :class="showMoreMenu ? 'rotate-180' : ''" />
+          </button>
+        </div>
       </nav>
+
+      <!-- 更多下拉菜单 (Teleport 到 body，避免 overflow-hidden 裁切) -->
+      <Teleport to="body">
+        <div v-if="showMoreMenu"
+          ref="moreDropdownRef"
+          class="fixed rounded-xl shadow-2xl py-1 z-[9999]"
+          :style="dropdownPosition"
+          style="background: #1e293b; border: 1px solid rgba(255,255,255,0.15)">
+          <!-- 分组：数据管理 -->
+          <div class="px-3 py-1.5 text-[10px] text-gray-500 font-semibold">数据管理</div>
+          <router-link v-for="item in moreNavItemsGroup1" :key="item.path" :to="item.path"
+            @click="showMoreMenu = false"
+            class="flex items-center gap-2.5 px-3 py-2 text-xs transition-colors"
+            :class="isActive(item.path)
+              ? 'text-primary bg-primary/10'
+              : 'text-gray-300 hover:text-white hover:bg-white/5'">
+            <component :is="item.icon" class="w-3.5 h-3.5" />
+            <span>{{ item.label }}</span>
+          </router-link>
+
+          <div class="border-t border-white/10 my-1"></div>
+          <!-- 分组：智能与优化 -->
+          <div class="px-3 py-1.5 text-[10px] text-gray-500 font-semibold">智能与优化</div>
+          <router-link v-for="item in moreNavItemsGroup2" :key="item.path" :to="item.path"
+            @click="showMoreMenu = false"
+            class="flex items-center gap-2.5 px-3 py-2 text-xs transition-colors"
+            :class="isActive(item.path)
+              ? 'text-primary bg-primary/10'
+              : 'text-gray-300 hover:text-white hover:bg-white/5'">
+            <component :is="item.icon" class="w-3.5 h-3.5" />
+            <span>{{ item.label }}</span>
+          </router-link>
+
+          <template v-if="auth.isAdmin">
+            <div class="border-t border-white/10 my-1"></div>
+            <!-- 分组：运维管理 -->
+            <div class="px-3 py-1.5 text-[10px] text-gray-500 font-semibold">运维管理</div>
+            <router-link v-for="item in moreNavItemsGroup3" :key="item.path" :to="item.path"
+              @click="showMoreMenu = false"
+              class="flex items-center gap-2.5 px-3 py-2 text-xs transition-colors"
+              :class="isActive(item.path)
+                ? 'text-primary bg-primary/10'
+                : 'text-gray-300 hover:text-white hover:bg-white/5'">
+              <component :is="item.icon" class="w-3.5 h-3.5" />
+              <span>{{ item.label }}</span>
+            </router-link>
+
+            <div class="border-t border-white/10 my-1"></div>
+            <!-- 分组：系统管理 -->
+            <div class="px-3 py-1.5 text-[10px] text-gray-500 font-semibold">系统管理</div>
+            <router-link v-for="item in moreNavItemsGroup4" :key="item.path" :to="item.path"
+              @click="showMoreMenu = false"
+              class="flex items-center gap-2.5 px-3 py-2 text-xs transition-colors"
+              :class="isActive(item.path)
+                ? 'text-primary bg-primary/10'
+                : 'text-gray-300 hover:text-white hover:bg-white/5'">
+              <component :is="item.icon" class="w-3.5 h-3.5" />
+              <span>{{ item.label }}</span>
+            </router-link>
+          </template>
+        </div>
+      </Teleport>
 
       <!-- Right Controls -->
       <div class="flex items-center gap-2">
@@ -66,7 +139,7 @@
           <Transition name="dropdown">
             <div v-if="showUserMenu"
               class="absolute top-full right-0 mt-1.5 w-48 rounded-xl shadow-modal py-1 z-50 animate-scale-in"
-              style="background: #1a2744; border: 1px solid rgba(255,255,255,0.1)">
+              style="background: #1e293b; border: 1px solid rgba(255,255,255,0.1)">
               <div class="px-3 py-2.5 border-b border-white/10 mb-1">
                 <p class="text-xs font-semibold text-white">{{ auth.user?.username }}</p>
                 <p class="text-[11px] text-gray-500 mt-0.5">{{ auth.user?.email || '数据库管理员' }}</p>
@@ -111,7 +184,7 @@ import { useRoute, useRouter } from 'vue-router'
 import {
   Database, Terminal, Table2, Download, Upload, ClipboardList, Users, Server, Shield,
   ChevronDown, LogOut, UserCog, Activity, BookOpen, Wrench, ClipboardCheck, EyeOff, Clock, GitFork,
-  Sparkles, Lightbulb, ScanSearch, HardDrive
+  Sparkles, Lightbulb, ScanSearch, HardDrive, MoreHorizontal
 } from 'lucide-vue-next'
 import { useAuthStore } from '../../stores/auth'
 import { useConnectionStore } from '../../stores/connections'
@@ -123,35 +196,61 @@ const auth = useAuthStore()
 const connStore = useConnectionStore()
 const showUserMenu = ref(false)
 const userMenuRef = ref<HTMLElement | null>(null)
+const showMoreMenu = ref(false)
+const moreMenuRef = ref<HTMLElement | null>(null)
+const moreDropdownRef = ref<HTMLElement | null>(null)
+const dropdownPosition = ref({})
 
-const navItems = computed(() => {
-  const items: any[] = [
-    { path: '/query', label: 'SQL 查询', icon: Terminal },
-    { path: '/data-browser', label: '数据浏览', icon: Table2 },
-    { path: '/export', label: '数据导出', icon: Download },
-    { path: '/import', label: '数据导入', icon: Upload },
-    { path: '/audit', label: '审计日志', icon: ClipboardList },
+// 核心导航（始终显示在顶部）
+const coreNavItems = computed(() => [
+  { path: '/query', label: 'SQL 查询', icon: Terminal },
+  { path: '/data-browser', label: '数据浏览', icon: Table2 },
+  { path: '/export', label: '数据导出', icon: Download },
+  { path: '/import', label: '数据导入', icon: Upload },
+])
+
+// 更多菜单 - 数据管理
+const moreNavItemsGroup1 = computed(() => [
+  { path: '/audit', label: '审计日志', icon: ClipboardList },
+  { path: '/permissions', label: '权限管理', icon: Shield },
+  { path: '/workflow', label: 'SQL 工单', icon: ClipboardCheck },
+  { path: '/masking', label: '数据脱敏', icon: EyeOff },
+  { path: '/sensitive-data', label: '敏感数据发现', icon: ScanSearch },
+])
+
+// 更多菜单 - 智能与优化
+const moreNavItemsGroup2 = computed(() => [
+  { path: '/knowledge', label: '知识库', icon: BookOpen },
+  { path: '/ai-assistant', label: 'AI SQL 助手', icon: Sparkles },
+  { path: '/sql-optimizer', label: 'SQL 优化器', icon: Lightbulb },
+  { path: '/explain', label: '执行计划', icon: GitFork },
+])
+
+// 更多菜单 - 运维管理（admin only）
+const moreNavItemsGroup3 = computed(() => auth.isAdmin ? [
+  { path: '/monitor-dashboard', label: '监控大盘', icon: Activity },
+  { path: '/monitor', label: '数据库监控', icon: Activity },
+  { path: '/ops', label: '运维管理', icon: Wrench },
+  { path: '/backup', label: '备份恢复', icon: HardDrive },
+  { path: '/diagnostics', label: '参数诊断', icon: Lightbulb },
+  { path: '/scheduler', label: '定时任务', icon: Clock },
+] : [])
+
+// 更多菜单 - 系统管理（admin only）
+const moreNavItemsGroup4 = computed(() => auth.isAdmin ? [
+  { path: '/users', label: '用户管理', icon: Users },
+  { path: '/instances', label: '实例管理', icon: Server },
+] : [])
+
+// 更多菜单是否有激活项
+const moreMenuActive = computed(() => {
+  const allMore = [
+    ...moreNavItemsGroup1.value,
+    ...moreNavItemsGroup2.value,
+    ...moreNavItemsGroup3.value,
+    ...moreNavItemsGroup4.value,
   ]
-  // 所有用户都可以看到权限管理
-  items.push({ path: '/permissions', label: '权限管理', icon: Shield })
-  items.push({ path: '/workflow', label: 'SQL工单', icon: ClipboardCheck })
-  items.push({ path: '/knowledge', label: '知识库', icon: BookOpen })
-  items.push({ path: '/ai-assistant', label: 'AI SQL助手', icon: Sparkles })
-  items.push({ path: '/sql-optimizer', label: 'SQL优化器', icon: Lightbulb })
-  if (auth.isAdmin) {
-    items.push({ path: '/users', label: '用户管理', icon: Users })
-    items.push({ path: '/instances', label: '实例管理', icon: Server })
-    items.push({ path: '/monitor-dashboard', label: '监控大盘', icon: Activity })
-    items.push({ path: '/masking', label: '数据脱敏', icon: EyeOff })
-    items.push({ path: '/sensitive-data', label: '敏感数据发现', icon: ScanSearch })
-    items.push({ path: '/monitor', label: '数据库监控', icon: Activity })
-    items.push({ path: '/ops', label: '运维管理', icon: Wrench })
-    items.push({ path: '/backup', label: '备份恢复', icon: HardDrive })
-    items.push({ path: '/diagnostics', label: '参数诊断', icon: Lightbulb })
-    items.push({ path: '/scheduler', label: '定时任务', icon: Clock })
-    items.push({ path: '/explain', label: '执行计划', icon: GitFork })
-  }
-  return items
+  return allMore.some(item => isActive(item.path))
 })
 
 const isActive = (path: string) => route.path.startsWith(path)
@@ -171,14 +270,33 @@ const activeConnName = computed(() => {
   return c ? c.name : ''
 })
 
+function onToggleMore(e: MouseEvent) {
+  // 计算下拉菜单位置（基于按钮位置）
+  const btn = (e.currentTarget as HTMLElement)
+  const rect = btn.getBoundingClientRect()
+  dropdownPosition.value = {
+    top: `${rect.bottom + 6}px`,
+    left: `${rect.left}px`,
+    width: '13rem',
+  }
+  showMoreMenu.value = !showMoreMenu.value
+}
+
 async function handleLogout() {
   await auth.logout()
   router.push('/login')
 }
 
 function handleClickOutside(e: MouseEvent) {
+  // 用户菜单
   if (userMenuRef.value && !userMenuRef.value.contains(e.target as Node)) {
     showUserMenu.value = false
+  }
+  // 更多菜单：点击按钮区域外 + 下拉菜单区域外才关闭
+  const clickedInButton = moreMenuRef.value?.contains(e.target as Node)
+  const clickedInDropdown = moreDropdownRef.value?.contains(e.target as Node)
+  if (!clickedInButton && !clickedInDropdown) {
+    showMoreMenu.value = false
   }
 }
 
