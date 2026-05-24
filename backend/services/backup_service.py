@@ -22,7 +22,7 @@ from sqlalchemy import select, desc
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.backup import BackupTask, ScheduledBackup
-from models.instance import DBInstance
+from models.instance import DbInstance as DBInstance
 
 logger = logging.getLogger(__name__)
 
@@ -40,11 +40,9 @@ def _ensure_backup_dir():
 
 def _get_password(instance: DBInstance) -> str:
     """从实例获取解密密码"""
-    from api.v1.endpoints.login import get_password_from_instance
-    from db.database import AsyncSessionLocal
-    # get_password_from_instance 是同步的，直接调用
+    from services.instance_service import InstanceService
     try:
-        return get_password_from_instance(instance, None) or ""
+        return InstanceService.get_decrypted_password(instance) or ""
     except Exception:
         return instance.password_encrypted or ""
 

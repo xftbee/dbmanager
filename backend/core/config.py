@@ -28,6 +28,11 @@ class Settings(BaseSettings):
     MAX_QUERY_ROWS: int = 5000
     QUERY_TIMEOUT_SECONDS: int = 30
 
+    # Concurrency & Performance
+    WORKERS_COUNT: int = 1         # uvicorn worker 数量（生产建议 CPU*2+1）
+    AI_CONCURRENCY_LIMIT: int = 5  # AI 请求最大并发数
+    AI_REQUEST_TIMEOUT: int = 60   # AI 请求超时（秒）
+
     class Config:
         env_file = ".env"
         case_sensitive = True

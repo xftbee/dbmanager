@@ -200,11 +200,12 @@
           style="background: linear-gradient(135deg, #7c3aed, #1e90ff)">
           <Sparkles class="w-3.5 h-3.5 text-white" />
         </div>
-        <div class="flex items-center gap-1 px-4 py-2.5 rounded-xl"
+        <div class="flex items-center gap-2 px-4 py-2.5 rounded-xl"
           style="background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08)">
           <div v-for="i in 3" :key="i"
             class="w-1.5 h-1.5 rounded-full bg-purple-400 animate-bounce"
             :style="`animation-delay:${(i-1)*0.15}s`"></div>
+          <span class="text-xs text-gray-500">{{ loadingElapsed < 60 ? '思考中...' : `等待中 (${loadingElapsed}s)` }}</span>
         </div>
       </div>
 
@@ -264,6 +265,7 @@ interface Message {
 const messages = ref<Message[]>([])
 const inputMessage = ref('')
 const loading = ref(false)
+const loadingElapsed = ref(0)
 const chatContainer = ref<HTMLElement | null>(null)
 const showSettings = ref(false)
 
@@ -338,6 +340,10 @@ async function sendMessage() {
   messages.value.push({ role: 'user', content: msg, time: now() })
   inputMessage.value = ''
   loading.value = true
+  loadingElapsed.value = 0
+
+  // 启动计时器
+  const timer = setInterval(() => { loadingElapsed.value++ }, 1000)
   await scrollToBottom()
 
   // 构建历史（最近8轮）
@@ -345,6 +351,10 @@ async function sendMessage() {
   history.pop() // 移除刚添加的用户消息
 
   try {
+    // 前端超时：90秒（比后端60秒多30秒缓冲，给排队留余量）
+    const controller = new AbortController()
+    const timeoutId = setTimeout(() => controller.abort(), 90000)
+
     const res: any = await http.post('/ai/chat', {
       message: msg,
       history,
@@ -352,14 +362,18 @@ async function sendMessage() {
       database: selectedDatabase.value || undefined,
       db_type: getDbType(),
       config: buildConfig(),
-    })
+    }, { signal: controller.signal })
+
+    clearTimeout(timeoutId)
     messages.value.push({
       role: 'assistant',
       content: res.response || '（无返回内容）',
       time: now(),
     })
   } catch (e: any) {
-    const errMsg = e?.response?.data?.detail || e?.message || '请求失败'
+    const errMsg = e?.name === 'AbortError'
+      ? '请求超时（90秒无响应），请稍后重试或检查 AI 服务状态'
+      : (e?.response?.data?.detail || e?.message || '请求失败')
     messages.value.push({
       role: 'assistant',
       content: `AI 服务调用失败：${errMsg}\n\n请检查 AI 配置（提供商/模型/Base URL/API Key）是否正确。`,
@@ -367,7 +381,9 @@ async function sendMessage() {
       error: true,
     })
   } finally {
+    clearInterval(timer)
     loading.value = false
+    loadingElapsed.value = 0
     await scrollToBottom()
   }
 }

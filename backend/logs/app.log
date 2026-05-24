@@ -105,3 +105,15 @@
 2026-05-04 13:43:41.922 | INFO     | main:lifespan:14 - 🚀 DBManager 启动中...
 2026-05-04 13:43:41.957 | INFO     | main:lifespan:23 - ✅ 数据库初始化完成
 2026-05-04 13:43:41.959 | INFO     | main:lifespan:31 - ✅ 定时任务调度器已启动
+2026-05-24 14:18:25.480 | INFO     | main:lifespan:43 - 👋 DBManager 关闭
+2026-05-24 14:23:42.111 | INFO     | main:lifespan:14 - 🚀 DBManager 启动中...
+2026-05-24 14:23:42.220 | INFO     | main:lifespan:23 - ✅ 数据库初始化完成
+2026-05-24 14:23:42.226 | INFO     | main:lifespan:31 - ✅ 定时任务调度器已启动
+2026-05-24 14:24:58.685 | INFO     | main:lifespan:43 - 👋 DBManager 关闭
+2026-05-24 14:25:00.410 | INFO     | main:lifespan:14 - 🚀 DBManager 启动中...
+2026-05-24 14:25:00.451 | INFO     | main:lifespan:23 - ✅ 数据库初始化完成
+2026-05-24 14:25:00.455 | INFO     | main:lifespan:31 - ✅ 定时任务调度器已启动
+2026-05-24 14:31:55.717 | INFO     | main:lifespan:43 - 👋 DBManager 关闭
+2026-05-24 14:51:03.651 | INFO     | main:lifespan:22 - 🚀 DBManager 启动中...
+2026-05-24 14:51:03.686 | INFO     | main:lifespan:31 - ✅ 数据库初始化完成
+2026-05-24 14:51:03.691 | INFO     | main:lifespan:39 - ✅ 定时任务调度器已启动

@@ -2,6 +2,7 @@
 AI辅助SQL生成服务
 支持 Ollama 本地模型 和 OpenAI 兼容 API（含 DeepSeek/智谱/通义等）
 """
+import asyncio
 import json
 import logging
 from typing import Any, Dict, List, Optional
@@ -9,6 +10,20 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 logger = logging.getLogger(__name__)
+
+# ── 并发控制 ──────────────────────────────────────────────────────────
+# 最多允许 N 个 AI 请求同时执行，超出的请求排队等待
+_ai_semaphore: Optional[asyncio.Semaphore] = None
+_ai_request_timeout = 60.0
+
+
+def _init_semaphore():
+    """延迟初始化，避免循环导入"""
+    global _ai_semaphore, _ai_request_timeout
+    if _ai_semaphore is None:
+        from core.config import settings
+        _ai_semaphore = asyncio.Semaphore(settings.AI_CONCURRENCY_LIMIT)
+        _ai_request_timeout = settings.AI_REQUEST_TIMEOUT
 
 
 class AIService:
@@ -23,18 +38,20 @@ class AIService:
         base_url: str = "http://localhost:11434",
     ) -> str:
         """调用 Ollama 本地模型"""
-        url = f"{base_url}/api/generate"
-        payload = {
-            "model": model,
-            "prompt": prompt,
-            "stream": False,
-            "options": {"temperature": 0.2, "top_p": 0.9},
-        }
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(url, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
-            return data.get("response", "")
+        _init_semaphore()
+        async with _ai_semaphore:
+            url = f"{base_url}/api/generate"
+            payload = {
+                "model": model,
+                "prompt": prompt,
+                "stream": False,
+                "options": {"temperature": 0.2, "top_p": 0.9},
+            }
+            async with httpx.AsyncClient(timeout=_ai_request_timeout) as client:
+                resp = await client.post(url, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+                return data.get("response", "")
 
     @staticmethod
     async def query_openai_compatible(
@@ -44,22 +61,24 @@ class AIService:
         model: str = "gpt-3.5-turbo",
     ) -> str:
         """调用 OpenAI 兼容 API（含 DeepSeek/智谱/通义等）"""
-        url = f"{base_url.rstrip('/')}/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        }
-        payload = {
-            "model": model,
-            "messages": messages,
-            "temperature": 0.2,
-            "max_tokens": 2048,
-        }
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(url, json=payload, headers=headers)
-            resp.raise_for_status()
-            data = resp.json()
-            return data["choices"][0]["message"]["content"]
+        _init_semaphore()
+        async with _ai_semaphore:
+            url = f"{base_url.rstrip('/')}/chat/completions"
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            }
+            payload = {
+                "model": model,
+                "messages": messages,
+                "temperature": 0.2,
+                "max_tokens": 2048,
+            }
+            async with httpx.AsyncClient(timeout=_ai_request_timeout) as client:
+                resp = await client.post(url, json=payload, headers=headers)
+                resp.raise_for_status()
+                data = resp.json()
+                return data["choices"][0]["message"]["content"]
 
     # ── 构建系统提示词 ───────────────────────────────────────────────
 

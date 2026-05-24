@@ -8,8 +8,7 @@ from pydantic import BaseModel
 from typing import List, Optional
 from datetime import datetime
 
-from api.v1.endpoints.login import get_password_from_instance
-from database import get_db_connection
+from services.instance_service import InstanceService
 from services.sensitive_data_discovery import (
     SensitiveDataDiscoveryService,
     SensitiveColumn,
@@ -40,7 +39,7 @@ async def discover_sensitive_data(req: DiscoverRequest):
     """
     扫描指定数据库，识别敏感字段
     """
-    from models.instance import DBInstance
+    from models.instance import DbInstance as DBInstance
     from database import AsyncSessionLocal
 
     async with AsyncSessionLocal() as db:
@@ -49,7 +48,7 @@ async def discover_sensitive_data(req: DiscoverRequest):
             raise HTTPException(status_code=404, detail="实例不存在")
 
         # 获取连接密码
-        password = await get_password_from_instance(instance, db)
+        password = InstanceService.get_decrypted_password(instance)
         if not password:
             raise HTTPException(status_code=400, detail="无法获取实例密码")
 

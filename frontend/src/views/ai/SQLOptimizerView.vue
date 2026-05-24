@@ -209,7 +209,7 @@
           <div v-else-if="aiLoading"
             class="flex items-center gap-2 text-xs text-purple-400 mt-8 justify-center">
             <Loader2 class="w-4 h-4 animate-spin" />
-            AI 正在分析执行计划...
+            AI 正在分析执行计划{{ aiElapsed > 60 ? ` (${aiElapsed}s)` : '' }}...
           </div>
           <div v-else class="space-y-3">
             <div class="flex items-center gap-2 mb-2">
@@ -266,6 +266,7 @@ const showAiConfig = ref(false)
 const explainResult = ref<any>(null)
 const aiSuggestion = ref('')
 const aiLoading = ref(false)
+const aiElapsed = ref(0)
 const activeResultTab = ref('explain')
 
 const aiConfig = ref({
@@ -336,9 +337,14 @@ async function runExplain() {
 
 async function fetchAiSuggestion(explain: any) {
   aiLoading.value = true
+  aiElapsed.value = 0
   activeResultTab.value = 'suggest'
+  const timer = setInterval(() => { aiElapsed.value++ }, 1000)
   try {
     const explainStr = JSON.stringify(explain, null, 2)
+    const controller = new AbortController()
+    const timeoutId = setTimeout(() => controller.abort(), 90000)
+
     const res: any = await http.post('/ai/optimize', {
       sql: sqlInput.value.trim(),
       explain_result: explainStr,
@@ -349,12 +355,19 @@ async function fetchAiSuggestion(explain: any) {
         base_url: aiConfig.value.base_url,
         api_key: aiConfig.value.api_key,
       },
-    })
+    }, { signal: controller.signal })
+
+    clearTimeout(timeoutId)
     aiSuggestion.value = res.response || '（AI 未返回建议）'
   } catch (e: any) {
-    aiSuggestion.value = `AI 建议获取失败：${e?.response?.data?.detail || e?.message}\n\n请检查 AI 配置是否正确。`
+    const errMsg = e?.name === 'AbortError'
+      ? '请求超时（90秒无响应），请稍后重试'
+      : (e?.response?.data?.detail || e?.message)
+    aiSuggestion.value = `AI 建议获取失败：${errMsg}\n\n请检查 AI 配置是否正确。`
   } finally {
+    clearInterval(timer)
     aiLoading.value = false
+    aiElapsed.value = 0
   }
 }
 

@@ -5,6 +5,11 @@ from core.config import settings
 engine = create_async_engine(
     settings.DATABASE_URL,
     echo=settings.DEBUG,
+    pool_size=20,            # 常驻连接数
+    max_overflow=30,         # 突发时可额外创建 30 个连接（峰值共 50 个）
+    pool_recycle=3600,       # 1 小时回收连接，防止 MySQL 断开
+    pool_pre_ping=True,      # 每次从池中取出前先 ping，自动剔除死连接
+    pool_timeout=30,         # 等待连接最多 30 秒
 )
 
 AsyncSessionLocal = async_sessionmaker(

@@ -343,14 +343,14 @@ async def get_diagnostics(
     db: AsyncSession = Depends(get_db),
 ):
     """MySQL 参数诊断调优"""
-    from models.instance import DBInstance
+    from models.instance import DbInstance as DBInstance
     from services.mysql_diagnostics import MySQLParameterDiagnostics
 
     instance = await db.get(DBInstance, instance_id)
     if not instance:
         raise HTTPException(status_code=404, detail="实例不存在")
 
-    password = await get_password_from_instance(instance, db)
+    password = InstanceService.get_decrypted_password(instance)
     if not password:
         raise HTTPException(status_code=400, detail="无法获取实例密码")
 

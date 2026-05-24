@@ -49,9 +49,9 @@ class ArticleListOut(BaseModel):
     title: str
     summary: Optional[str] = None
     tags: Optional[str] = None
-    view_count: int
-    sort_order: int
-    is_builtin: bool
+    view_count: Optional[int] = 0
+    sort_order: Optional[int] = 0
+    is_builtin: Optional[bool] = True
 
     class Config:
         from_attributes = True
@@ -65,9 +65,9 @@ class ArticleDetailOut(BaseModel):
     content: str
     summary: Optional[str] = None
     tags: Optional[str] = None
-    view_count: int
-    sort_order: int
-    is_builtin: bool
+    view_count: Optional[int] = 0
+    sort_order: Optional[int] = 0
+    is_builtin: Optional[bool] = True
     created_at: Optional[datetime] = None
 
     class Config:
