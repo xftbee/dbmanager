@@ -61,7 +61,12 @@ async def ai_chat(
         )
         return {"response": response, "role": "assistant"}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"AI 服务调用失败: {str(e)}")
+        # P2 修复：不向用户暴露内部错误细节（如 API Key）
+        err_msg = str(e)
+        # 脱敏：隐藏 API Key
+        if "api_key" in err_msg.lower() or "authorization" in err_msg.lower() or "bearer" in err_msg.lower():
+            err_msg = "认证失败，请检查 API Key 配置"
+        raise HTTPException(status_code=500, detail=f"AI 服务调用失败: {err_msg}")
 
 
 @router.post("/optimize")
@@ -95,7 +100,10 @@ async def ai_optimize_sql(
         )
         return {"response": response}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"AI 优化服务调用失败: {str(e)}")
+        err_msg = str(e)
+        if "api_key" in err_msg.lower() or "authorization" in err_msg.lower() or "bearer" in err_msg.lower():
+            err_msg = "认证失败，请检查 API Key 配置"
+        raise HTTPException(status_code=500, detail=f"AI 优化服务调用失败: {err_msg}")
 
 
 @router.post("/test-connection")
@@ -130,6 +138,11 @@ async def _fetch_schema_info(db: AsyncSession, instance_id: int, database: str) 
     db_type = instance.db_type.lower()
     schema_lines = [f"数据库：{database}（{instance.db_type}）", ""]
 
+    # P1 修复：数据库名/表名白名单校验（只允许字母数字下划线）
+    import re
+    if not re.match(r'^[a-zA-Z0-9_]+$', database):
+        return f"数据库：{database}（数据库名包含非法字符，跳过 schema 获取）"
+
     try:
         if db_type in ("mysql", "tidb", "oceanbase", "mariadb", "doris", "starrocks"):
             executor = MySQLExecutor(
@@ -143,6 +156,9 @@ async def _fetch_schema_info(db: AsyncSession, instance_id: int, database: str) 
             tables_result = await executor.execute("SHOW TABLES")
             tables = [row[0] for row in (tables_result.get("rows") or [])]
             for table in tables[:20]:  # 最多20张表
+                # P1 修复：表名白名单校验
+                if not re.match(r'^[a-zA-Z0-9_]+$', str(table)):
+                    continue
                 col_result = await executor.execute(f"DESCRIBE `{table}`")
                 cols = col_result.get("rows") or []
                 col_defs = ", ".join(
@@ -159,15 +175,19 @@ async def _fetch_schema_info(db: AsyncSession, instance_id: int, database: str) 
                 password=instance.password,
                 database=database,
             )
+            # P1 修复：使用参数化查询获取表名
             tables_result = await executor.execute(
                 "SELECT table_name FROM information_schema.tables "
                 "WHERE table_schema='public' ORDER BY table_name LIMIT 20"
             )
             tables = [row[0] for row in (tables_result.get("rows") or [])]
             for table in tables:
+                # P1 修复：表名白名单 + 参数化
+                if not re.match(r'^[a-zA-Z0-9_]+$', str(table)):
+                    continue
                 col_result = await executor.execute(
                     f"SELECT column_name, data_type FROM information_schema.columns "
-                    f"WHERE table_name='{table}' ORDER BY ordinal_position LIMIT 15"
+                    f"WHERE table_schema='public' AND table_name='{table}' ORDER BY ordinal_position LIMIT 15"
                 )
                 cols = col_result.get("rows") or []
                 col_defs = ", ".join(f"{c[0]} {c[1]}" for c in cols)

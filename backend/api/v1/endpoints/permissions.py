@@ -95,11 +95,20 @@ async def approve_permission(
     """审批权限申请"""
     if current_user.role != "admin":
         raise HTTPException(status_code=403, detail="需要管理员权限")
-    
+
+    # P1 修复：禁止自审批
+    from models.permission import InstancePermission as Permission
+    perm_result = await db.execute(select(Permission).where(Permission.id == permission_id))
+    perm = perm_result.scalar_one_or_none()
+    if not perm:
+        raise HTTPException(status_code=404, detail="权限申请不存在")
+    if perm.user_id == current_user.id:
+        raise HTTPException(status_code=400, detail="不能审批自己的权限申请")
+
     permission = await PermissionService.approve_permission(db, permission_id, current_user.id, body)
     if not permission:
         raise HTTPException(status_code=404, detail="权限申请不存在")
-    
+
     await db.commit()
     return {"message": f"已{body.status}"}
 

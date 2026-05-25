@@ -7,14 +7,45 @@ BACKEND_DIR = Path(__file__).resolve().parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import JSONResponse
 from contextlib import asynccontextmanager
 from api.v1.router import api_router
 from core.config import settings
 from db.database import init_db, AsyncSessionLocal
 from core.logger import logger
+
+
+# ── P2 修复：全局异常处理中间件（不泄露内部细节） ──────────────────────
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    """P2 修复：生产环境隐藏内部错误详情"""
+    logger.error(f"Unhandled exception: {exc.__class__.__name__}: {str(exc)}", exc_info=True)
+    if settings.DEBUG:
+        return JSONResponse(status_code=500, content={"detail": str(exc)})
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "服务器内部错误，请联系管理员"}
+    )
+
+
+# ── P2 修复：安全响应头中间件 ──────────────────────────────────────────
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    """P2 修复：添加安全响应头"""
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-XSS-Protection"] = "1; mode=block"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'"
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    response.headers["Pragma"] = "no-cache"
+    # 隐藏服务器信息
+    response.headers["Server"] = "DBManager"
+    return response
 
 
 @asynccontextmanager
@@ -56,8 +87,10 @@ app = FastAPI(
     version=settings.APP_VERSION,
     description="企业级数据库管理平台 - 支持 MySQL、PostgreSQL、MongoDB、Redis",
     lifespan=lifespan,
-    docs_url="/api/docs",
-    redoc_url="/api/redoc",
+    # P3 修复：生产环境禁用 API 文档（docs/redoc），避免暴露 API 结构
+    docs_url="/api/docs" if settings.DEBUG else None,
+    redoc_url="/api/redoc" if settings.DEBUG else None,
+    openapi_url="/api/openapi.json" if settings.DEBUG else None,
 )
 
 app.add_middleware(GZipMiddleware, minimum_size=1000)

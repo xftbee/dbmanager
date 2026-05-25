@@ -82,11 +82,19 @@ async def approve_workflow(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """审批工单（仅管理员）"""
+    """审批工单（仅管理员，P1 修复：禁止自审批）"""
     if current_user.role != "admin":
         raise HTTPException(status_code=403, detail="需要管理员权限")
     if body.action not in ("approve", "reject"):
         raise HTTPException(status_code=400, detail="action 必须是 approve 或 reject")
+
+    # P1 修复：检查是否审批自己的工单
+    wf = await WorkflowService.get_workflow(db, workflow_id)
+    if not wf:
+        raise HTTPException(status_code=404, detail="工单不存在")
+    if wf.applicant_id == current_user.id:
+        raise HTTPException(status_code=400, detail="不能审批自己提交的工单")
+
     try:
         wf = await WorkflowService.approve_workflow(
             db, workflow_id, current_user.id, body.action, body.comment

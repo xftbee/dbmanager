@@ -27,12 +27,19 @@ class Settings(BaseSettings):
     # P0 修复：生产环境必须通过 .env 设置，否则每次重启密钥变化导致已加密密码无法解密
     ENCRYPTION_KEY: str = ""
 
-    # CORS
+    # CORS — P2 修复：生产环境必须通过 .env 明确配置允许的域名
+    # 示例: BACKEND_CORS_ORIGINS=["https://dbmanager.example.com","https://admin.example.com"]
     BACKEND_CORS_ORIGINS: List[str] = ["http://localhost:3000", "http://localhost:5173"]
 
     # Query limits
     MAX_QUERY_ROWS: int = 5000
     QUERY_TIMEOUT_SECONDS: int = 30
+
+    # Security headers
+    # P2 修复：安全相关配置
+    LOGIN_MAX_ATTEMPTS: int = 5       # 登录最大尝试次数
+    LOGIN_WINDOW_SECONDS: int = 300   # 登录窗口（秒）
+    LOGIN_LOCKOUT_SECONDS: int = 900  # 锁定时间（秒）
 
     # Concurrency & Performance
     WORKERS_COUNT: int = 1         # uvicorn worker 数量（生产建议 CPU*2+1）

@@ -4,7 +4,7 @@ from typing import List
 from db.database import get_db
 from schemas.user import UserCreate, UserUpdate, UserResponse, UserPasswordChange
 from services.user_service import UserService
-from core.security import get_current_user, get_current_admin
+from core.security import get_current_user, get_current_admin, validate_password_strength
 from models.user import User
 
 router = APIRouter(prefix="/users", tags=["用户管理"])
@@ -34,6 +34,10 @@ async def change_my_password(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    # P1+P2 修复：密码复杂度校验
+    pwd_err = validate_password_strength(body.new_password)
+    if pwd_err:
+        raise HTTPException(status_code=400, detail=pwd_err)
     success = await UserService.change_password(db, current_user.id, body.old_password, body.new_password)
     if not success:
         raise HTTPException(status_code=400, detail="原密码错误")
@@ -60,6 +64,10 @@ async def create_user(
     existing_email = await UserService.get_user_by_email(db, body.email)
     if existing_email:
         raise HTTPException(status_code=400, detail="邮箱已存在")
+    # P1+P2 修复：密码复杂度校验
+    pwd_err = validate_password_strength(body.password)
+    if pwd_err:
+        raise HTTPException(status_code=400, detail=pwd_err)
     return await UserService.create_user(db, body)
 
 

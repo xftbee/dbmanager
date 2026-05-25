@@ -52,7 +52,22 @@ def mask_name(value: str) -> str:
 def mask_custom(value: str, pattern: str, replacement: str) -> str:
     """自定义正则脱敏"""
     try:
-        return re.sub(pattern, replacement, value)
+        # P1 修复：防止 ReDoS 攻击 — 限制正则复杂度
+        # 禁止嵌套量词和回溯密集模式
+        dangerous_patterns = [
+            r'(\\.\*){2,}',     # 嵌套 .* 
+            r'(\\.\+){2,}',     # 嵌套 .+
+            r'\(\.\*\)\{',       # (.*){n} 模式
+        ]
+        for dp in dangerous_patterns:
+            if re.search(dp, pattern):
+                return f"[脱敏规则过于复杂，已跳过]"
+        # 设置超时保护（简化版：限制匹配长度）
+        if len(value) > 10000:
+            value = value[:10000]
+        return re.sub(pattern, replacement, value, flags=0)
+    except re.error:
+        return value  # 正则语法错误，返回原文
     except Exception:
         return value
 

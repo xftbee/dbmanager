@@ -1,5 +1,5 @@
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Optional, Set
 import hashlib
 import secrets
 from jose import JWTError, jwt
@@ -10,6 +10,12 @@ from core.config import settings
 from db.database import get_db
 
 security = HTTPBearer()
+
+# ── P1 修复：JWT Token 黑名单（内存，用于登出失效） ──────────────────────────
+# 生产环境应替换为 Redis 缓存
+_token_blacklist: Set[str] = set()
+# 黑名单自动清理（避免内存泄漏）
+_BLACKLIST_MAX_SIZE = 10000
 
 # ── Password hashing (PBKDF2-HMAC-SHA256, no external deps) ──────────────────
 
@@ -61,12 +67,40 @@ def decode_token(token: str) -> dict:
         )
 
 
+def add_token_to_blacklist(token: str):
+    """P1 修复：将 token 加入黑名单（登出时调用）"""
+    global _token_blacklist
+    if len(_token_blacklist) > _BLACKLIST_MAX_SIZE:
+        # 简单清理：保留最近一半
+        import random
+        to_remove = list(_token_blacklist)[:_BLACKLIST_MAX_SIZE // 2]
+        for t in to_remove:
+            _token_blacklist.discard(t)
+    _token_blacklist.add(token)
+
+
+def is_token_blacklisted(token: str) -> bool:
+    """检查 token 是否在黑名单中"""
+    return token in _token_blacklist
+
+
 async def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security),
     db: AsyncSession = Depends(get_db)
 ):
     from services.user_service import UserService
-    payload = decode_token(credentials.credentials)
+    token = credentials.credentials
+
+    # P1 修复：检查 token 黑名单
+    if is_token_blacklisted(token):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token 已失效（已登出）")
+
+    payload = decode_token(token)
+
+    # P1 修复：拒绝 refresh token 被当作 access token 使用
+    if payload.get("type") == "refresh":
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="请使用 Access Token，不要使用 Refresh Token")
+
     user_id: int = payload.get("sub")
     if user_id is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="无效的认证凭证")
@@ -82,3 +116,70 @@ async def get_current_admin(current_user=Depends(get_current_user)):
     if current_user.role != "admin":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="需要管理员权限")
     return current_user
+
+
+# ── P1 修复：密码复杂度验证 ──────────────────────────────────────────────
+def validate_password_strength(password: str) -> str:
+    """
+    P1+P2 修复：验证密码复杂度
+    返回 None 表示通过，否则返回错误描述
+    """
+    if len(password) < 8:
+        return "密码长度至少 8 位"
+    if not any(c.isupper() for c in password):
+        return "密码必须包含至少 1 个大写字母"
+    if not any(c.islower() for c in password):
+        return "密码必须包含至少 1 个小写字母"
+    if not any(c.isdigit() for c in password):
+        return "密码必须包含至少 1 个数字"
+    special = set("!@#$%^&*()_+-=[]{}|;:,.<>?")
+    if not any(c in special for c in password):
+        return "密码必须包含至少 1 个特殊字符（!@#$%^&* 等）"
+    return None  # 通过
+
+
+# ── P1 修复：登录限流 ──────────────────────────────────────────────────
+_login_attempts: dict = {}  # {client_ip: {"count": int, "first": datetime}}
+_LOGIN_MAX_ATTEMPTS = 5     # 最大尝试次数
+_LOGIN_WINDOW = 300         # 窗口（秒）= 5分钟
+_LOGIN_LOCKOUT = 900        # 锁定时间（秒）= 15分钟
+
+
+def check_login_rate_limit(client_ip: str) -> Optional[str]:
+    """检查登录频率限制，返回 None 表示通过，否则返回错误描述"""
+    import time
+    now = time.time()
+    record = _login_attempts.get(client_ip)
+
+    if record is None:
+        return None
+
+    elapsed = now - record["first"]
+
+    # 超出窗口期，重置
+    if elapsed > _LOGIN_WINDOW + _LOGIN_LOCKOUT:
+        del _login_attempts[client_ip]
+        return None
+
+    # 在锁定期内
+    if record["count"] >= _LOGIN_MAX_ATTEMPTS and elapsed < _LOGIN_WINDOW + _LOGIN_LOCKOUT:
+        remaining = int(_LOGIN_WINDOW + _LOGIN_LOCKOUT - elapsed)
+        return f"登录失败次数过多，请 {remaining} 秒后重试"
+
+    return None
+
+
+def record_login_failure(client_ip: str):
+    """记录一次登录失败"""
+    import time
+    now = time.time()
+    record = _login_attempts.get(client_ip)
+    if record is None or now - record["first"] > _LOGIN_WINDOW + _LOGIN_LOCKOUT:
+        _login_attempts[client_ip] = {"count": 1, "first": now}
+    else:
+        record["count"] += 1
+
+
+def clear_login_failures(client_ip: str):
+    """登录成功后清除计数"""
+    _login_attempts.pop(client_ip, None)

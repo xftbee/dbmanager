@@ -28,6 +28,31 @@ from models.instance import DbInstance
 router = APIRouter(prefix="/query", tags=["查询执行"])
 
 
+# ── P1 修复：Redis 危险命令黑名单 ──────────────────────────────────────
+REDIS_DANGEROUS_COMMANDS = {
+    "FLUSHDB", "FLUSHALL", "CONFIG", "DEBUG", "SHUTDOWN",
+    "SLAVEOF", "REPLICAOF", "KEYS", "SCAN", "HSCAN", "SSCAN", "ZSCAN",
+    "EVAL", "EVALSHA", "SCRIPT",  # 可执行任意 Lua
+    "ACL", "AUTH", "CLIENT", "MONITOR", "SYNC", "PSYNC",
+}
+
+
+def _check_redis_command_safety(sql: str):
+    """P1 修复：检查 Redis 命令是否安全"""
+    cmd = sql.strip().split()[0].upper() if sql.strip() else ""
+    if cmd in REDIS_DANGEROUS_COMMANDS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"危险 Redis 命令 '{cmd}' 已被禁止执行"
+        )
+    # KEYS * 也禁止（全量扫描风险）
+    if cmd == "KEYS" and "*" in sql:
+        raise HTTPException(status_code=400, detail="禁止使用 KEYS * 命令，请使用 SCAN 替代")
+    # 防止多命令
+    if "\n" in sql and any(line.strip() for line in sql.split("\n")[1:]):
+        raise HTTPException(status_code=400, detail="Redis 不支持一次执行多条命令")
+
+
 def get_executor_by_type(db_type: str):
     return {
         "mysql": MySQLExecutor,
@@ -105,6 +130,8 @@ async def execute_query(
         elif conn.db_type == "mongodb":
             result = await MongoDBExecutor.execute_query(conn, password, body.database or conn.database, body.sql, effective_limit)
         elif conn.db_type == "redis":
+            # P1 修复：Redis 危险命令过滤
+            _check_redis_command_safety(body.sql)
             result = await RedisExecutor.execute_command(conn, password, body.sql)
         else:
             raise HTTPException(status_code=400, detail=f"不支持的数据库类型: {conn.db_type}")
@@ -142,7 +169,8 @@ async def execute_query(
             db_type=conn.db_type, database_name=body.database,
             status="error", error_message=str(e), client_ip=client_ip
         )
-        raise HTTPException(status_code=400, detail=str(e))
+        # P2 修复：不向用户暴露内部错误细节
+        raise HTTPException(status_code=400, detail="查询执行失败，请检查 SQL 语法和数据库连接")
 
 
 @router.post("/explain")
@@ -184,6 +212,10 @@ async def export_data(
     db: AsyncSession = Depends(get_db)
 ):
     client_ip = request.client.host if request.client else None
+
+    # P1 修复：严格限制导出格式
+    if format not in ("csv", "json"):
+        raise HTTPException(status_code=400, detail="仅支持 csv 和 json 导出格式")
 
     # P0 修复：导出接口添加权限校验
     instance = await InstanceService.get_instance(db, body.connection_id)
@@ -273,7 +305,8 @@ async def export_data(
             sql_text=body.sql, client_ip=client_ip,
             error_message=str(e)
         )
-        raise HTTPException(status_code=400, detail=str(e))
+        # P2 修复：不向用户暴露内部错误细节
+        raise HTTPException(status_code=400, detail="导出失败，请检查 SQL 和数据库连接")
 
 
 # --- SQL Favorites ---
@@ -362,9 +395,20 @@ async def import_data(
         if not await PermissionService.check_user_access(db, current_user.id, instance.id, database):
             raise HTTPException(status_code=403, detail="无权访问此数据库")
 
+    # P1 修复：表名/数据库名白名单校验（防 SQL 注入）
+    import re as _re
+    if not _re.match(r'^[a-zA-Z0-9_]+$', table):
+        raise HTTPException(status_code=400, detail="表名只能包含字母、数字和下划线")
+    if not _re.match(r'^[a-zA-Z0-9_]+$', database):
+        raise HTTPException(status_code=400, detail="数据库名只能包含字母、数字和下划线")
+
     # 读取文件内容
     content_bytes = await file.read()
     filename = file.filename or ""
+
+    # P2 修复：限制上传文件大小（10MB）
+    if len(content_bytes) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="文件大小不能超过 10MB")
 
     try:
         if filename.lower().endswith(".csv") or file.content_type in ("text/csv", "application/vnd.ms-excel"):
@@ -462,4 +506,5 @@ async def import_data(
             error_message=str(e),
             detail=f"导入文件 {filename} 失败"
         )
-        raise HTTPException(status_code=400, detail=f"导入失败：{str(e)}")
+        # P2 修复：不向用户暴露内部错误细节
+        raise HTTPException(status_code=400, detail=f"导入失败，请检查文件格式和目标表结构")

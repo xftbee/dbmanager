@@ -5,7 +5,9 @@ AI辅助SQL生成服务
 import asyncio
 import json
 import logging
+import re
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 import httpx
 
@@ -15,6 +17,45 @@ logger = logging.getLogger(__name__)
 # 最多允许 N 个 AI 请求同时执行，超出的请求排队等待
 _ai_semaphore: Optional[asyncio.Semaphore] = None
 _ai_request_timeout = 60.0
+
+
+# ── P1 修复：SSRF 防护 ──────────────────────────────────────────────────
+# 允许的 AI 服务主机模式（私网地址会被拒绝）
+_BLOCKED_HOST_PATTERNS = [
+    re.compile(r'^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|127\.|0\.|169\.254\.)'),
+    re.compile(r'^(localhost|metadata\.google\.internal|metadata)$'),
+]
+
+_ALLOWED_AI_PORTS = {80, 443, 11434, 8080, 8000, 8443}  # 允许的端口白名单
+
+
+def _validate_ai_url(url: str) -> str:
+    """
+    P1 修复：验证 AI 服务的 URL，防止 SSRF 攻击。
+    阻止对内网地址、云元数据服务、非预期端口的访问。
+    """
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname or ""
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+
+        # 阻止内网地址
+        for pattern in _BLOCKED_HOST_PATTERNS:
+            if pattern.match(hostname):
+                raise ValueError(
+                    f"禁止访问内网地址: {hostname}。"
+                    "AI 服务的 base_url 只能使用公网地址或 localhost:11434（Ollama 本地服务）。"
+                )
+
+        # 阻止非常见端口（降低扫描面）
+        if port not in _ALLOWED_AI_PORTS:
+            raise ValueError(f"不允许访问端口 {port}，仅允许: {_ALLOWED_AI_PORTS}")
+
+        return url
+    except Exception as e:
+        if "禁止" in str(e) or "不允许" in str(e):
+            raise
+        raise ValueError(f"无效的 AI 服务 URL: {url}")
 
 
 def _init_semaphore():
@@ -39,6 +80,8 @@ class AIService:
     ) -> str:
         """调用 Ollama 本地模型"""
         _init_semaphore()
+        # P1 修复：SSRF 防护
+        _validate_ai_url(base_url)
         async with _ai_semaphore:
             url = f"{base_url}/api/generate"
             payload = {
@@ -62,6 +105,8 @@ class AIService:
     ) -> str:
         """调用 OpenAI 兼容 API（含 DeepSeek/智谱/通义等）"""
         _init_semaphore()
+        # P1 修复：SSRF 防护
+        _validate_ai_url(base_url)
         async with _ai_semaphore:
             url = f"{base_url.rstrip('/')}/chat/completions"
             headers = {
