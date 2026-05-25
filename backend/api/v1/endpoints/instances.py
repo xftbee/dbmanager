@@ -64,6 +64,18 @@ async def get_instances_with_databases(
     return await InstanceService.get_instances_with_databases(db)
 
 
+def _check_instance_ownership(instance, current_user: User):
+    """
+    P0 修复：IDOR 所有权校验
+    - admin 可操作所有实例
+    - 普通用户只能操作自己创建的实例
+    """
+    if current_user.role == "admin":
+        return
+    if instance.created_by != current_user.id:
+        raise HTTPException(status_code=403, detail="您没有权限操作此实例")
+
+
 @router.get("/{instance_id}", response_model=InstanceResponse)
 async def get_instance(
     instance_id: int,
@@ -73,6 +85,7 @@ async def get_instance(
     instance = await InstanceService.get_instance(db, instance_id)
     if not instance:
         raise HTTPException(status_code=404, detail="实例不存在")
+    _check_instance_ownership(instance, current_user)
     return instance
 
 
@@ -83,10 +96,12 @@ async def update_instance(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    instance = await InstanceService.update_instance(db, instance_id, body)
+    instance = await InstanceService.get_instance(db, instance_id)
     if not instance:
         raise HTTPException(status_code=404, detail="实例不存在")
-    return instance
+    _check_instance_ownership(instance, current_user)
+    updated = await InstanceService.update_instance(db, instance_id, body)
+    return updated
 
 
 @router.delete("/{instance_id}")
@@ -95,9 +110,11 @@ async def delete_instance(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    success = await InstanceService.delete_instance(db, instance_id)
-    if not success:
+    instance = await InstanceService.get_instance(db, instance_id)
+    if not instance:
         raise HTTPException(status_code=404, detail="实例不存在")
+    _check_instance_ownership(instance, current_user)
+    await InstanceService.delete_instance(db, instance_id)
     return {"message": "删除成功"}
 
 
@@ -111,6 +128,7 @@ async def test_instance(
     instance = await InstanceService.get_instance(db, instance_id)
     if not instance:
         raise HTTPException(status_code=404, detail="实例不存在")
+    _check_instance_ownership(instance, current_user)
     
     password = InstanceService.get_decrypted_password(instance)
     Executor = get_executor(instance.db_type)

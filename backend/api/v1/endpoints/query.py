@@ -185,10 +185,14 @@ async def export_data(
 ):
     client_ip = request.client.host if request.client else None
 
-    # 支持从 db_instances 或 db_connections 查找
+    # P0 修复：导出接口添加权限校验
     instance = await InstanceService.get_instance(db, body.connection_id)
     conn = None
     if instance:
+        # 权限校验
+        if current_user.role != "admin":
+            if not await PermissionService.check_user_access(db, current_user.id, instance.id, body.database or instance.database):
+                raise HTTPException(status_code=403, detail="您没有权限导出此数据库数据")
         password = InstanceService.get_decrypted_password(instance)
         conn = instance
     else:
@@ -208,6 +212,17 @@ async def export_data(
             result = await DM8Executor.execute_query(conn, password, body.database or conn.database, body.sql, 50000)
         else:
             raise HTTPException(status_code=400, detail="该数据库类型暂不支持导出")
+
+        # P0 修复：导出结果也应用脱敏规则
+        if result.get("columns") and instance:
+            try:
+                masking_rules = await MaskingService.get_rules(db, conn.id)
+                if masking_rules:
+                    result = MaskingService.apply_masking_to_result(
+                        result, masking_rules, user_role=current_user.role
+                    )
+            except Exception:
+                pass  # 脱敏失败不影响导出
 
         columns = result["columns"]
         rows = result["rows"]

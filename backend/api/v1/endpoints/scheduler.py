@@ -28,13 +28,26 @@ async def create_task(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """创建定时任务"""
+    """创建定时任务（P0 修复：SQL 内容经过高危检测，高危 SQL 不得创建定时任务）"""
     if current_user.role != "admin":
         raise HTTPException(status_code=403, detail="仅管理员可创建定时任务")
     required = ["name", "sql_content", "instance_id", "database_name", "cron_expression"]
     for field in required:
         if not body.get(field):
             raise HTTPException(status_code=400, detail=f"缺少字段: {field}")
+
+    # P0 修复：定时任务 SQL 必须通过高危检测
+    from services.workflow_service import analyze_sql, needs_approval
+    sql_analysis = analyze_sql(body["sql_content"])
+    if needs_approval(sql_analysis["risk_level"]):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"定时任务中包含高危 SQL（{sql_analysis['sql_type']}，风险等级 {sql_analysis['risk_level']}），"
+                "禁止创建此类定时任务，请通过工单审批流程执行高危操作。"
+            )
+        )
+
     task = await SchedulerService.create_task(db, body, current_user.id)
     return _task_to_dict(task)
 
@@ -46,9 +59,23 @@ async def update_task(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """更新定时任务"""
+    """更新定时任务（P0 修复：同样拦截高危 SQL）"""
     if current_user.role != "admin":
         raise HTTPException(status_code=403, detail="仅管理员可更新定时任务")
+
+    # 如果更新了 sql_content，重新检测
+    if body.get("sql_content"):
+        from services.workflow_service import analyze_sql, needs_approval
+        sql_analysis = analyze_sql(body["sql_content"])
+        if needs_approval(sql_analysis["risk_level"]):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"定时任务中包含高危 SQL（{sql_analysis['sql_type']}，风险等级 {sql_analysis['risk_level']}），"
+                    "禁止在定时任务中使用高危 SQL。"
+                )
+            )
+
     task = await SchedulerService.update_task(db, task_id, body)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")

@@ -1,6 +1,9 @@
 from pydantic_settings import BaseSettings
 from typing import List
 import secrets
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 class Settings(BaseSettings):
@@ -10,6 +13,8 @@ class Settings(BaseSettings):
     DEBUG: bool = False
 
     # Security
+    # P0 修复：SECRET_KEY 必须从环境变量读取固定值
+    # 开发时默认随机生成（重启后所有 JWT 失效），生产必须在 .env 中设置固定值
     SECRET_KEY: str = secrets.token_urlsafe(32)
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24  # 24 hours
@@ -19,6 +24,7 @@ class Settings(BaseSettings):
     DATABASE_URL: str = "mysql+aiomysql://root:@127.0.0.1:3306/dbmanager?charset=utf8mb4"
 
     # Encryption key for storing DB credentials
+    # P0 修复：生产环境必须通过 .env 设置，否则每次重启密钥变化导致已加密密码无法解密
     ENCRYPTION_KEY: str = ""
 
     # CORS
@@ -39,3 +45,25 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+# P0 启动检查：密钥配置警告
+def _warn_insecure_defaults():
+    import os
+    env_file = os.path.join(os.path.dirname(__file__), "..", ".env")
+    has_env = os.path.exists(env_file)
+
+    if not has_env or not os.environ.get("SECRET_KEY"):
+        logger.warning(
+            "⚠️  [SECURITY] SECRET_KEY 未从环境变量读取，使用随机临时密钥。"
+            "重启服务后所有 JWT token 将失效！生产环境请在 .env 中设置固定 SECRET_KEY。"
+        )
+    if not settings.ENCRYPTION_KEY:
+        logger.warning(
+            "⚠️  [SECURITY] ENCRYPTION_KEY 未设置，将从 SECRET_KEY 派生。"
+            "若 SECRET_KEY 变化，已存储的数据库密码将无法解密！"
+            "生产环境请在 .env 中设置固定 ENCRYPTION_KEY（使用 Fernet.generate_key() 生成）。"
+        )
+
+
+_warn_insecure_defaults()
+

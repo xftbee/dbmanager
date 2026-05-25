@@ -94,8 +94,20 @@ async def restore_backup(
     """从备份文件恢复数据库（仅管理员）"""
     if current_user.role != "admin":
         raise HTTPException(status_code=403, detail="只有管理员可以执行恢复操作")
+
+    # P0 修复：路径遍历防护，file_path 必须在 BACKUP_DIR 内
+    from services.backup_service import BACKUP_DIR
+    from pathlib import Path
+    try:
+        resolved = Path(req.file_path).resolve()
+        backup_root = Path(BACKUP_DIR).resolve()
+        if not str(resolved).startswith(str(backup_root)):
+            raise HTTPException(status_code=400, detail="非法文件路径，禁止访问备份目录之外的文件")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="无效的文件路径")
+
     result = await BackupService.restore_backup(
-        req.instance_id, req.file_path, req.target_database
+        req.instance_id, str(resolved), req.target_database
     )
     if result["status"] == "failed":
         raise HTTPException(status_code=400, detail=result["error"])

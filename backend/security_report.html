@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>DBManager 安全审查报告</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; background: #f5f5f7; color: #1d1d1f; line-height: 1.6; }
+  .container { max-width: 1100px; margin: 0 auto; padding: 40px 24px; }
+  h1 { font-size: 28px; font-weight: 600; margin-bottom: 8px; }
+  .subtitle { font-size: 14px; color: #86868b; margin-bottom: 32px; }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 36px; }
+  .stat-card { padding: 20px; border-radius: 12px; }
+  .stat-card.critical { background: #fef2f2; border: 1px solid #fecaca; }
+  .stat-card.high { background: #fffbeb; border: 1px solid #fde68a; }
+  .stat-card.medium { background: #fff7ed; border: 1px solid #fed7aa; }
+  .stat-card.low { background: #f0fdf4; border: 1px solid #bbf7d0; }
+  .stat-label { font-size: 12px; font-weight: 500; text-transform: uppercase; letter-spacing: 0.5px; }
+  .stat-card.critical .stat-label { color: #b91c1c; }
+  .stat-card.high .stat-label { color: #b45309; }
+  .stat-card.medium .stat-label { color: #c2410c; }
+  .stat-card.low .stat-label { color: #15803d; }
+  .stat-num { font-size: 36px; font-weight: 700; margin-top: 4px; }
+  .stat-card.critical .stat-num { color: #dc2626; }
+  .stat-card.high .stat-num { color: #d97706; }
+  .stat-card.medium .stat-num { color: #ea580c; }
+  .stat-card.low .stat-num { color: #16a34a; }
+  .section { background: white; border-radius: 16px; padding: 28px; margin-bottom: 20px; box-shadow: 0 1px 3px rgba(0,0,0,0.06); }
+  .section h2 { font-size: 20px; font-weight: 600; margin-bottom: 20px; padding-bottom: 12px; border-bottom: 1px solid #f0f0f0; }
+  .section h3 { font-size: 16px; font-weight: 600; margin: 20px 0 10px; }
+  .priority-badge { display: inline-block; padding: 2px 10px; border-radius: 20px; font-size: 11px; font-weight: 600; }
+  .p0 { background: #fef2f2; color: #b91c1c; }
+  .p1 { background: #fffbeb; color: #b45309; }
+  .p2 { background: #fff7ed; color: #c2410c; }
+  .p3 { background: #f0fdf4; color: #15803d; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; padding: 10px 12px; background: #f9fafb; font-weight: 600; font-size: 12px; color: #6b7280; text-transform: uppercase; letter-spacing: 0.5px; }
+  td { padding: 10px 12px; border-top: 1px solid #f3f4f6; vertical-align: top; }
+  tr:hover td { background: #fafafa; }
+  .code { font-family: 'SF Mono', 'Fira Code', monospace; background: #f3f4f6; padding: 2px 6px; border-radius: 4px; font-size: 12px; }
+  .file-path { font-family: 'SF Mono', monospace; font-size: 12px; color: #6b7280; }
+  .summary-box { padding: 16px 20px; border-radius: 10px; margin-bottom: 16px; }
+  .summary-box.danger { background: #fef2f2; border-left: 4px solid #dc2626; }
+  .summary-box.warning { background: #fffbeb; border-left: 4px solid #d97706; }
+  .summary-box.info { background: #eff6ff; border-left: 4px solid #2563eb; }
+  .summary-box p { margin: 4px 0; font-size: 13px; }
+  .issue-card { border: 1px solid #f3f4f6; border-radius: 10px; padding: 16px 20px; margin-bottom: 12px; }
+  .issue-card h4 { font-size: 14px; font-weight: 600; margin-bottom: 6px; display: flex; align-items: center; gap: 8px; }
+  .issue-card .desc { font-size: 13px; color: #4b5563; margin-bottom: 8px; }
+  .issue-card .fix { font-size: 12px; color: #059669; background: #ecfdf5; padding: 6px 10px; border-radius: 6px; }
+  .issue-card pre { background: #1f2937; color: #e5e7eb; padding: 12px; border-radius: 8px; font-size: 12px; overflow-x: auto; margin: 8px 0; }
+  .toc { background: white; border-radius: 16px; padding: 24px 28px; margin-bottom: 20px; box-shadow: 0 1px 3px rgba(0,0,0,0.06); }
+  .toc h2 { margin-bottom: 12px; }
+  .toc a { color: #2563eb; text-decoration: none; font-size: 13px; }
+  .toc a:hover { text-decoration: underline; }
+  .toc ol { padding-left: 20px; }
+  .toc li { margin: 4px 0; }
+  .footer { text-align: center; font-size: 12px; color: #86868b; margin-top: 40px; padding: 20px; }
+</style>
+</head>
+<body>
+<div class="container">
+
+<h1>DBManager 安全审查报告</h1>
+<p class="subtitle">审查日期：2026-05-24 | 审查范围：后端全量代码 + 前端关键文件 | 审查人：AI Security Auditor</p>
+
+<div class="stats">
+  <div class="stat-card critical">
+    <div class="stat-label">Critical / 严重</div>
+    <div class="stat-num">8</div>
+  </div>
+  <div class="stat-card high">
+    <div class="stat-label">High / 高危</div>
+    <div class="stat-num">11</div>
+  </div>
+  <div class="stat-card medium">
+    <div class="stat-label">Medium / 中危</div>
+    <div class="stat-num">12</div>
+  </div>
+  <div class="stat-card low">
+    <div class="stat-label">Low / 低危</div>
+    <div class="stat-num">6</div>
+  </div>
+</div>
+
+<div class="summary-box danger">
+  <p><strong>核心结论：</strong>发现 8 个严重漏洞和 11 个高危漏洞。最紧急的问题是：<strong>sensitive_data.py 端点完全无认证</strong>、<strong>backup_service.py 存在 17 处 shell 命令注入</strong>、<strong>实例管理存在 IDOR 越权访问</strong>。建议在上线前优先修复 P0 级问题。</p>
+</div>
+
+<div class="toc">
+  <h2>目录</h2>
+  <ol>
+    <li><a href="#p0">P0 - 立即修复（8 个严重漏洞）</a></li>
+    <li><a href="#p1">P1 - 尽快修复（11 个高危漏洞）</a></li>
+    <li><a href="#p2">P2 - 计划修复（12 个中危漏洞）</a></li>
+    <li><a href="#p3">P3 - 建议优化（6 个低危项）</a></li>
+    <li><a href="#fix">修复优先级路线图</a></li>
+  </ol>
+</div>
+
+<!-- P0 -->
+<div class="section" id="p0">
+  <h2><span class="priority-badge p0">P0</span> 立即修复 — 严重漏洞</h2>
+
+  <div class="issue-card">
+    <h4>1. sensitive_data.py 端点完全无身份认证</h4>
+    <p class="file-path">backend/api/v1/endpoints/sensitive_data.py:37-82, 85-146</p>
+    <p class="desc">
+      <code>/discover</code> 和 <code>/generate-rules</code> 两个端点均没有 <code>Depends(get_current_user)</code> 认证守卫。
+      任何未登录用户都可以：枚举数据库实例敏感字段、解密数据库密码、创建/修改脱敏规则。
+    </p>
+    <pre>@router.post("/discover")
+async def discover_sensitive_data(req: DiscoverRequest):
+    # 没有 current_user: User = Depends(get_current_user) ！！！
+    password = InstanceService.get_decrypted_password(instance)  # 未认证即可解密</pre>
+    <div class="fix">修复：所有端点添加 Depends(get_current_user)，generate-rules 限制为 admin</div>
+  </div>
+
+  <div class="issue-card">
+    <h4>2. backup_service.py — 17 处 OS 命令注入</h4>
+    <p class="file-path">backend/services/backup_service.py:155-390（多处）</p>
+    <p class="desc">
+      所有备份/恢复方法均使用 <code>subprocess.run(cmd, shell=True)</code>，将用户可控的 instance.host、password、database_name 直接拼接到命令字符串。
+      攻击者通过创建实例时注入恶意 host（如 <code>127.0.0.1; rm -rf /</code>），在备份时触发任意命令执行。
+    </p>
+    <pre>cmd = f"mysqldump --host={instance.host} --port={instance.port} --password={password} ..."
+result = subprocess.run(cmd, shell=True, capture_output=True, timeout=3600)</pre>
+    <div class="fix">修复：全部改为 subprocess.run([...], shell=False)，使用参数列表传递；密码通过环境变量传递</div>
+  </div>
+
+  <div class="issue-card">
+    <h4>3. 实例管理 IDOR — 任意用户可操作所有实例</h4>
+    <p class="file-path">backend/api/v1/endpoints/instances.py:68, 80, 92, 105, 194, 215</p>
+    <p class="desc">
+      所有针对特定实例的 GET/PUT/DELETE/TEST 操作都没有验证当前用户是否有权限访问该实例。
+      攻击者通过枚举 instance_id 即可查看、修改、删除任意数据库实例，并获取解密后的数据库密码。
+    </p>
+    <pre>@router.get("/{instance_id}")
+async def get_instance(instance_id: int, current_user=Depends(get_current_user), ...):
+    instance = await InstanceService.get_instance(db, instance_id)
+    return instance  # 任何登录用户都能查看，无权限检查</pre>
+    <div class="fix">修复：Service 层添加 ownership/permission 校验，或通过 PermissionService.check_user_access 检查</div>
+  </div>
+
+  <div class="issue-card">
+    <h4>4. JWT 密钥随机生成 — 重启后所有 Token 失效 + 加密数据丢失</h4>
+    <p class="file-path">backend/core/config.py:13 | backend/core/encryption.py:7-20</p>
+    <p class="desc">
+      <code>SECRET_KEY</code> 使用 <code>secrets.token_urlsafe(32)</code> 随机生成，每次重启后所有 JWT 失效、所有加密的数据库密码无法解密。
+      <code>ENCRYPTION_KEY</code> 默认为空，从 SECRET_KEY 派生时同样受影响。encryption.py 中还有 fallback 生成新随机密钥的逻辑，导致静默数据丢失。
+    </p>
+    <pre>SECRET_KEY: str = secrets.token_urlsafe(32)  # 每次重启随机，生产不可用
+ENCRYPTION_KEY: str = ""  # 为空时从 SECRET_KEY 派生，重启后所有加密数据丢失</pre>
+    <div class="fix">修复：SECRET_KEY 和 ENCRYPTION_KEY 必须从 .env 环境变量读取固定值；移除 encryption.py 中的随机密钥 fallback</div>
+  </div>
+
+  <div class="issue-card">
+    <h4>5. SQL 审批机制可被轻松绕过</h4>
+    <p class="file-path">backend/services/workflow_service.py:10-19 | backend/api/v1/endpoints/query.py:80-90</p>
+    <p class="desc">
+      <code>analyze_sql</code> 仅用正则匹配 SQL 开头关键字。可通过前导注释、多语句（分号）、子查询等方式绕过。
+      且多语句默认未禁用，<code>SELECT 1; DROP TABLE users</code> 审批通过但实际执行了 DROP。
+    </p>
+    <pre>DANGEROUS_PATTERNS = [
+    (re.compile(r'^\s*DROP\s+', re.IGNORECASE), ...),  # 只匹配开头，注释/分号可绕过
+]
+# 绕过：/* comment */ DROP TABLE users;  或  SELECT 1; DROP DATABASE prod;</pre>
+    <div class="fix">修复：解析前去除注释，禁止多语句，使用 sqlparse 做语法树分析</div>
+  </div>
+
+  <div class="issue-card">
+    <h4>6. 备份恢复路径遍历 — 任意文件读取/写入</h4>
+    <p class="file-path">backend/services/backup_service.py:278-310, 439-445</p>
+    <p class="desc">
+      <code>restore_backup</code> 接受用户传入的 file_path，仅检查 <code>os.path.exists</code>，未验证是否在备份目录内。
+      <code>delete_backup_file</code> 使用 <code>BACKUP_DIR in file_path</code> 检查，可通过 <code>/tmp/dbmanager_backups/../../etc/passwd</code> 绕过。
+    </p>
+    <pre># 路径遍历绕过
+file_path = "/tmp/dbmanager_backups/../../etc/shadow"  # 包含 BACKUP_DIR 但指向任意文件
+if os.path.exists(file_path) and BACKUP_DIR in file_path:  # 检查被绕过</pre>
+    <div class="fix">修复：使用 os.path.realpath() 解析后验证 startswith(BACKUP_DIR)；恢复时改用 ID 引用</div>
+  </div>
+
+  <div class="issue-card">
+    <h4>7. 导出接口无权限校验且不脱敏</h4>
+    <p class="file-path">backend/api/v1/endpoints/query.py:177-261</p>
+    <p class="desc">
+      <code>/query/export</code> 端点没有调用 PermissionService 检查用户权限，也没有调用 MaskingService 进行数据脱敏。
+      任何登录用户都可以导出任意连接/实例的明文数据（最多 50000 行）。
+    </p>
+    <div class="fix">修复：添加权限校验 + 调用脱敏服务 + 降低默认行数限制</div>
+  </div>
+
+  <div class="issue-card">
+    <h4>8. 定时任务绕过 SQL 审批 — 可设置定时危险操作</h4>
+    <p class="file-path">backend/api/v1/endpoints/scheduler.py:25-38 | scheduler_service.py:218-300</p>
+    <p class="desc">
+      管理员创建定时任务时，sql_content 直接保存，执行时无任何风险分析或审批流程。
+      管理员账户被入侵后，可设置 <code>DROP DATABASE</code> 的定时任务，完全绕过审计链。
+    </p>
+    <div class="fix">修复：创建时调用 analyze_sql() 检测，HIGH/CRITICAL 需关联已审批工单；限制仅允许 SELECT 类型</div>
+  </div>
+</div>
+
+<!-- P1 -->
+<div class="section" id="p1">
+  <h2><span class="priority-badge p1">P1</span> 尽快修复 — 高危漏洞</h2>
+
+  <table>
+    <thead><tr><th style="width:36px">#</th><th>问题</th><th>文件</th><th>风险</th></tr></thead>
+    <tbody>
+      <tr>
+        <td>1</td>
+        <td><strong>Refresh token 当 access token 使用</strong><br><code>decode_token</code> 未验证 JWT type 字段，refresh token（7天有效）可直接调用所有接口</td>
+        <td class="file-path">core/security.py:52-78</td>
+        <td><span class="priority-badge p1">HIGH</span></td>
+      </tr>
+      <tr>
+        <td>2</td>
+        <td><strong>登录接口无频率限制</strong><br>无 rate limiting，可被暴力破解。无登录失败审计日志，无账户锁定机制</td>
+        <td class="file-path">api/v1/endpoints/auth.py:15-46</td>
+        <td><span class="priority-badge p1">HIGH</span></td>
+      </tr>
+      <tr>
+        <td>3</td>
+        <td><strong>/instances/with-databases 泄露全部实例</strong><br>硬编码 "admin" 角色获取所有实例，任何已认证用户都能看到全部数据库实例</td>
+        <td class="file-path">instances.py:58-64</td>
+        <td><span class="priority-badge p1">HIGH</span></td>
+      </tr>
+      <tr>
+        <td>4</td>
+        <td><strong>AI 接口 SSRF — 用户可指定任意 base_url</strong><br>config 参数中 base_url 无白名单校验，可指向内网地址（169.254.169.254 获取云元数据）</td>
+        <td class="file-path">services/ai_service.py:57-81</td>
+        <td><span class="priority-badge p1">HIGH</span></td>
+      </tr>
+      <tr>
+        <td>5</td>
+        <td><strong>AI prompt injection</strong><br>用户输入的 message/history/schema_info 直接嵌入系统提示词，可覆盖系统指令</td>
+        <td class="file-path">services/ai_service.py:86-173</td>
+        <td><span class="priority-badge p1">HIGH</span></td>
+      </tr>
+      <tr>
+        <td>6</td>
+        <td><strong>Redis/MongoDB 任意命令执行</strong><br>execute_command 直接执行用户输入的任意命令，且不经过 WorkflowService 分析</td>
+        <td class="file-path">services/db_executor.py:300-322, 239-256</td>
+        <td><span class="priority-badge p1">HIGH</span></td>
+      </tr>
+      <tr>
+        <td>7</td>
+        <td><strong>权限/工单审批自审批漏洞</strong><br>管理员可审批自己的权限申请和 SQL 工单，绕过职责分离原则</td>
+        <td class="file-path">permissions.py:88-104, workflow.py:78-97</td>
+        <td><span class="priority-badge p1">HIGH</span></td>
+      </tr>
+      <tr>
+        <td>8</td>
+        <td><strong>数据脱敏多重绕过</strong><br>列别名绕过、旧 connection 模式不走脱敏、导出不脱敏、脱敏失败静默返回明文</td>
+        <td class="file-path">services/masking_service.py:115-206</td>
+        <td><span class="priority-badge p1">HIGH</span></td>
+      </tr>
+      <tr>
+        <td>9</td>
+        <td><strong>查询超时完全未实现</strong><br>config.py 定义了 QUERY_TIMEOUT_SECONDS=30，但所有 execute_query 中完全未使用</td>
+        <td class="file-path">services/db_executor.py:31-69</td>
+        <td><span class="priority-badge p1">HIGH</span></td>
+      </tr>
+      <tr>
+        <td>10</td>
+        <td><strong>密码在命令行中明文泄露</strong><br>mysqldump --password=xxx 等命令，同机器用户可 ps aux 看到</td>
+        <td class="file-path">services/backup_service.py:155+</td>
+        <td><span class="priority-badge p1">HIGH</span></td>
+      </tr>
+      <tr>
+        <td>11</td>
+        <td><strong>AI schema 获取 SQL 注入</strong><br>f"DESCRIBE `{table}`" 中 table 来自 SHOW TABLES，恶意表名可注入</td>
+        <td class="file-path">api/v1/endpoints/ai.py:145-174</td>
+        <td><span class="priority-badge p1">HIGH</span></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- P2 -->
+<div class="section" id="p2">
+  <h2><span class="priority-badge p2">P2</span> 计划修复 — 中危漏洞</h2>
+
+  <table>
+    <thead><tr><th style="width:36px">#</th><th>问题</th><th>文件</th><th>风险</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td>Access token 有效期 24h 过长（建议 15-60 分钟）</td><td class="file-path">core/config.py:15</td><td><span class="priority-badge p2">MED</span></td></tr>
+      <tr><td>2</td><td>PBKDF2 迭代次数 260k 低于 OWASP 建议的 600k</td><td class="file-path">core/security.py:19</td><td><span class="priority-badge p2">MED</span></td></tr>
+      <tr><td>3</td><td>默认数据库 root 无密码连接</td><td class="file-path">core/config.py:19</td><td><span class="priority-badge p2">MED</span></td></tr>
+      <tr><td>4</td><td>登录失败未记录审计日志，无账户锁定</td><td class="file-path">api/v1/endpoints/auth.py:23-25</td><td><span class="priority-badge p2">MED</span></td></tr>
+      <tr><td>5</td><td>Refresh token 轮换未废止旧 token（无黑名单）</td><td class="file-path">api/v1/endpoints/auth.py:67-85</td><td><span class="priority-badge p2">MED</span></td></tr>
+      <tr><td>6</td><td>密码创建/修改无复杂度验证</td><td class="file-path">schemas/user.py:7-9</td><td><span class="priority-badge p2">MED</span></td></tr>
+      <tr><td>7</td><td>默认管理员凭据硬编码（Admin@123456），登录页直接展示</td><td class="file-path">services/user_service.py:88-100</td><td><span class="priority-badge p2">MED</span></td></tr>
+      <tr><td>8</td><td>实例操作错误信息泄露数据库连接细节</td><td class="file-path">instances.py:136, 189</td><td><span class="priority-badge p2">MED</span></td></tr>
+      <tr><td>9</td><td>CORS allow_methods/allow_headers 使用通配符</td><td class="file-path">main.py:64-70</td><td><span class="priority-badge p2">MED</span></td></tr>
+      <tr><td>10</td><td>前端 localStorage 存储 token（XSS 可窃取）</td><td class="file-path">stores/auth.ts:17-19</td><td><span class="priority-badge p2">MED</span></td></tr>
+      <tr><td>11</td><td>前端 token 刷新存在竞态条件和无限重试</td><td class="file-path">api/http.ts:16-39</td><td><span class="priority-badge p2">MED</span></td></tr>
+      <tr><td>12</td><td>定时任务执行历史接口缺少 admin 权限检查</td><td class="file-path">scheduler.py:103-112</td><td><span class="priority-badge p2">MED</span></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- P3 -->
+<div class="section" id="p3">
+  <h2><span class="priority-badge p3">P3</span> 建议优化 — 低危项</h2>
+
+  <table>
+    <thead><tr><th style="width:36px">#</th><th>问题</th><th>文件</th></thead>
+    <tbody>
+      <tr><td>1</td><td>JWT 缺少 aud/iss 声明</td><td class="file-path">core/security.py:41,48</td></tr>
+      <tr><td>2</td><td>使用已弃用的 datetime.utcnow()</td><td class="file-path">core/security.py:38,40,47</td></tr>
+      <tr><td>3</td><td>API 文档（Swagger）公开暴露，含完整 API 结构</td><td class="file-path">main.py:59-60</td></tr>
+      <tr><td>4</td><td>健康检查端点暴露应用版本号</td><td class="file-path">main.py:75-77</td></tr>
+      <tr><td>5</td><td>缺少 CSRF 防护框架（当前架构风险较低）</td><td class="file-path">全局</td></tr>
+      <tr><td>6</td><td>备份文件 MD5 校验仅覆盖前 1MB</td><td class="file-path">backup_service.py:123</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- 修复路线图 -->
+<div class="section" id="fix">
+  <h2>修复优先级路线图</h2>
+
+  <div class="summary-box danger">
+    <p><strong>第一阶段（1-2天）— P0 紧急修复：</strong></p>
+    <p>1. sensitive_data.py 所有端点添加认证</p>
+    <p>2. backup_service.py 全部改为 shell=False + 参数列表</p>
+    <p>3. instances.py/instance_service.py 添加 ownership 校验</p>
+    <p>4. SECRET_KEY / ENCRYPTION_KEY 改为 .env 环境变量读取</p>
+    <p>5. SQL 审批增加注释清理 + 多语句检测 + 禁止分号</p>
+    <p>6. 备份恢复路径 realpath 校验</p>
+    <p>7. 导出接口添加权限检查 + 脱敏</p>
+    <p>8. 定时任务 SQL 风险检测</p>
+  </div>
+
+  <div class="summary-box warning">
+    <p><strong>第二阶段（3-5天）— P1 高危修复：</strong></p>
+    <p>1. get_current_user 验证 JWT type 字段</p>
+    <p>2. 集成 slowapi 登录限流（5次/分钟/IP）</p>
+    <p>3. AI base_url 白名单校验（禁止内网地址）</p>
+    <p>4. Redis/MongoDB 命令白名单</p>
+    <p>5. 审批接口添加自审批检查</p>
+    <p>6. 统一所有查询路径的脱敏逻辑</p>
+    <p>7. 实现 SQL 查询超时（SET SESSION max_execution_time）</p>
+  </div>
+
+  <div class="summary-box info">
+    <p><strong>第三阶段（1周+）— P2/P3 完善：</strong></p>
+    <p>1. 缩短 access token 至 30 分钟，完善 refresh 机制</p>
+    <p>2. 提升密码迭代次数，添加复杂度校验</p>
+    <p>3. 首次登录强制修改默认密码</p>
+    <p>4. token 改为 httpOnly Cookie 存储</p>
+    <p>5. 生产环境关闭 Swagger 文档</p>
+  </div>
+</div>
+
+<div class="footer">
+  <p>DBManager Security Audit Report | Generated by AI Security Auditor | 2026-05-24</p>
+  <p>共发现 37 个安全问题：8 Critical / 11 High / 12 Medium / 6 Low</p>
+</div>
+
+</div>
+</body>
+</html>

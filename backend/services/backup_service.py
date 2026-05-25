@@ -7,6 +7,8 @@
   - Redis                                         → redis-cli BGSAVE + RDB 拷贝
   - ClickHouse                                    → clickhouse-client SELECT INTO OUTFILE
   - DM8                                           → dexp（达梦导出工具）
+
+P0 安全修复：消除所有 shell=True，改用参数列表，防止 OS 命令注入
 """
 import os
 import asyncio
@@ -15,6 +17,7 @@ import hashlib
 import logging
 import shutil
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Optional, List, Dict, Any
 
 from apscheduler.triggers.cron import CronTrigger
@@ -45,6 +48,33 @@ def _get_password(instance: DBInstance) -> str:
         return InstanceService.get_decrypted_password(instance) or ""
     except Exception:
         return instance.password_encrypted or ""
+
+
+def _safe_path(filepath: str) -> str:
+    """确认 filepath 在 BACKUP_DIR 内，否则抛出异常（防路径遍历）"""
+    resolved = Path(filepath).resolve()
+    backup_root = Path(BACKUP_DIR).resolve()
+    if not str(resolved).startswith(str(backup_root)):
+        raise ValueError(f"非法文件路径: {filepath}")
+    return str(resolved)
+
+
+def _run_pipe(cmd1: list, cmd2: list, timeout: int = 3600, env=None) -> subprocess.CompletedProcess:
+    """
+    安全执行管道命令：cmd1 | cmd2
+    两端都用参数列表，不经过 shell 解析。
+    """
+    p1 = subprocess.Popen(cmd1, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    p2 = subprocess.Popen(cmd2, stdin=p1.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    p1.stdout.close()  # 让 p1 在 p2 读完后收到 SIGPIPE
+    try:
+        stdout, stderr = p2.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        p1.kill()
+        p2.kill()
+        raise
+    p1.wait()
+    return subprocess.CompletedProcess(cmd2, p2.returncode, stdout, stderr)
 
 
 class BackupService:
@@ -91,13 +121,17 @@ class BackupService:
             db_type = instance.db_type.lower()
 
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            db_label = (database_name or "all").replace("/", "_").replace("\\", "_")
+            # 对文件名内的特殊字符做清理
+            safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in (instance.name or "inst"))
+            db_label = "all" if not database_name else "".join(
+                c if c.isalnum() or c in "-_" else "_" for c in database_name
+            )
             ext = ".sql.gz" if db_type not in {"mongodb", "redis", "clickhouse", "dm8"} else (
                 ".tar.gz" if db_type == "mongodb" else
                 ".rdb"    if db_type == "redis"   else
                 ".sql.gz"
             )
-            filename = f"backup_{instance.name}_{db_label}_{ts}{ext}"
+            filename = f"backup_{safe_name}_{db_label}_{ts}{ext}"
             filepath = os.path.join(BACKUP_DIR, filename)
 
             try:
@@ -146,26 +180,33 @@ class BackupService:
                 return {"status": "failed", "error": str(e)}
 
     # ─────────────────────────────────────────────────────────
-    # 各数据库类型备份实现
+    # 各数据库类型备份实现（全部使用参数列表，无 shell=True）
     # ─────────────────────────────────────────────────────────
 
     @staticmethod
     async def _backup_mysql(instance, password, database_name, filepath):
         """MySQL / TiDB / OceanBase / StarRocks / Doris"""
-        cmd = (
-            f"mysqldump "
-            f"--host={instance.host} --port={instance.port} "
-            f"--user={instance.username} --password={password} "
-            f"--single-transaction --quick --routines --triggers --events "
-        )
+        dump_cmd = [
+            "mysqldump",
+            f"--host={instance.host}",
+            f"--port={instance.port}",
+            f"--user={instance.username}",
+            f"--password={password}",
+            "--single-transaction", "--quick", "--routines", "--triggers", "--events",
+        ]
         if database_name:
-            cmd += f"--databases {database_name}"
+            dump_cmd += ["--databases", database_name]
         else:
-            cmd += "--all-databases"
-        cmd += f" 2>/dev/null | gzip > {filepath}"
-        result = subprocess.run(cmd, shell=True, capture_output=True, timeout=3600)
-        if result.returncode != 0:
-            raise Exception(result.stderr.decode() or "mysqldump failed")
+            dump_cmd.append("--all-databases")
+
+        gzip_cmd = ["gzip"]
+
+        result = _run_pipe(dump_cmd, gzip_cmd, timeout=3600)
+        if result.returncode not in (0, 1):  # mysqldump 警告时可能返回 1
+            raise Exception(result.stderr.decode(errors="replace") or "mysqldump failed")
+
+        with open(filepath, "wb") as f:
+            f.write(result.stdout)
 
     @staticmethod
     async def _backup_pg(instance, password, database_name, filepath):
@@ -173,59 +214,74 @@ class BackupService:
         env = os.environ.copy()
         env["PGPASSWORD"] = password
         db = database_name or "postgres"
-        # pg_dump 单库；无法简单全库，多库需逐库 dump
-        cmd = (
-            f"pg_dump "
-            f"-h {instance.host} -p {instance.port} "
-            f"-U {instance.username} -d {db} "
-            f"--no-password -Fp 2>/dev/null | gzip > {filepath}"
-        )
-        result = subprocess.run(cmd, shell=True, capture_output=True, timeout=3600, env=env)
+
+        dump_cmd = [
+            "pg_dump",
+            "-h", str(instance.host),
+            "-p", str(instance.port),
+            "-U", str(instance.username),
+            "-d", db,
+            "--no-password", "-Fp",
+        ]
+        gzip_cmd = ["gzip"]
+
+        result = _run_pipe(dump_cmd, gzip_cmd, timeout=3600, env=env)
         if result.returncode != 0:
-            raise Exception(result.stderr.decode() or "pg_dump failed")
+            raise Exception(result.stderr.decode(errors="replace") or "pg_dump failed")
+
+        with open(filepath, "wb") as f:
+            f.write(result.stdout)
 
     @staticmethod
     async def _backup_mongo(instance, password, database_name, filepath):
         """MongoDB — mongodump → tar.gz"""
         dump_dir = filepath.replace(".tar.gz", "_dump")
         os.makedirs(dump_dir, exist_ok=True)
-        auth_str = f"--username {instance.username} --password {password} --authenticationDatabase admin" if instance.username else ""
-        db_str = f"--db {database_name}" if database_name else ""
-        cmd = (
-            f"mongodump "
-            f"--host {instance.host} --port {instance.port} "
-            f"{auth_str} {db_str} "
-            f"--out {dump_dir} 2>/dev/null"
-        )
-        result = subprocess.run(cmd, shell=True, capture_output=True, timeout=3600)
+
+        dump_cmd = [
+            "mongodump",
+            "--host", str(instance.host),
+            "--port", str(instance.port),
+            "--out", dump_dir,
+        ]
+        if instance.username:
+            dump_cmd += ["--username", instance.username, "--password", password,
+                         "--authenticationDatabase", "admin"]
+        if database_name:
+            dump_cmd += ["--db", database_name]
+
+        result = subprocess.run(dump_cmd, capture_output=True, timeout=3600)
         if result.returncode != 0:
-            raise Exception(result.stderr.decode() or "mongodump failed")
-        # 打包
-        tar_cmd = f"tar -czf {filepath} -C {dump_dir} . 2>/dev/null"
-        subprocess.run(tar_cmd, shell=True, check=True, timeout=300)
+            raise Exception(result.stderr.decode(errors="replace") or "mongodump failed")
+
+        # 打包（参数列表）
+        tar_result = subprocess.run(
+            ["tar", "-czf", filepath, "-C", dump_dir, "."],
+            capture_output=True, timeout=300
+        )
         shutil.rmtree(dump_dir, ignore_errors=True)
+        if tar_result.returncode != 0:
+            raise Exception("tar 打包失败")
 
     @staticmethod
     async def _backup_redis(instance, password, filepath):
         """Redis — BGSAVE + 拷贝 RDB 文件"""
-        auth_str = f"-a {password}" if password else ""
+        cli_base = ["redis-cli", "-h", str(instance.host), "-p", str(instance.port)]
+        if password:
+            cli_base += ["-a", password, "--no-auth-warning"]
+
         # 触发 BGSAVE
-        bgsave_cmd = (
-            f"redis-cli -h {instance.host} -p {instance.port} {auth_str} BGSAVE"
-        )
-        subprocess.run(bgsave_cmd, shell=True, capture_output=True, timeout=30)
+        subprocess.run(cli_base + ["BGSAVE"], capture_output=True, timeout=30)
+
         # 等待完成（最多 30s）
         for _ in range(30):
             await asyncio.sleep(1)
-            check_cmd = f"redis-cli -h {instance.host} -p {instance.port} {auth_str} LASTSAVE"
-            r = subprocess.run(check_cmd, shell=True, capture_output=True, timeout=10)
+            r = subprocess.run(cli_base + ["LASTSAVE"], capture_output=True, timeout=10)
             if r.returncode == 0:
                 break
+
         # 获取 RDB 文件路径
-        config_cmd = (
-            f"redis-cli -h {instance.host} -p {instance.port} {auth_str} CONFIG GET dir"
-        )
-        r = subprocess.run(config_cmd, shell=True, capture_output=True, timeout=10)
+        r = subprocess.run(cli_base + ["CONFIG", "GET", "dir"], capture_output=True, timeout=10)
         lines = r.stdout.decode().strip().split("\n")
         rdb_dir = lines[1].strip() if len(lines) >= 2 else "/var/lib/redis"
         rdb_file = os.path.join(rdb_dir, "dump.rdb")
@@ -235,44 +291,56 @@ class BackupService:
 
     @staticmethod
     async def _backup_clickhouse(instance, password, database_name, filepath):
-        """ClickHouse — clickhouse-client 导出建表 + 数据"""
-        auth_str = f"--password {password}" if password else ""
+        """ClickHouse — clickhouse-client 导出"""
         db = database_name or "default"
-        # 导出为 SQL 格式
-        cmd = (
-            f"clickhouse-client "
-            f"--host {instance.host} --port 9000 "
-            f"--user {instance.username or 'default'} {auth_str} "
-            f"--query 'SHOW CREATE TABLE {db}.*' 2>/dev/null | gzip > {filepath}"
-        )
-        result = subprocess.run(cmd, shell=True, capture_output=True, timeout=3600)
+        cli_cmd = [
+            "clickhouse-client",
+            "--host", str(instance.host),
+            "--port", "9000",
+            "--user", str(instance.username or "default"),
+            "--query", f"SHOW CREATE TABLE {db}.*",
+        ]
+        if password:
+            cli_cmd += ["--password", password]
+
+        gzip_cmd = ["gzip"]
+        result = _run_pipe(cli_cmd, gzip_cmd, timeout=3600)
         if result.returncode != 0:
-            # ClickHouse backup 工具不一定存在，直接导出数据
-            raise Exception(result.stderr.decode() or "clickhouse-client failed")
+            raise Exception(result.stderr.decode(errors="replace") or "clickhouse-client failed")
+
+        with open(filepath, "wb") as f:
+            f.write(result.stdout)
 
     @staticmethod
     async def _backup_dm8(instance, password, database_name, filepath):
         """DM8 — dexp 导出工具"""
         db = database_name or instance.database or "DAMENG"
-        cmd = (
-            f"dexp "
-            f"USERID={instance.username}/{password}@{instance.host}:{instance.port} "
-            f"DIRECTORY={BACKUP_DIR} "
-            f"FILE={os.path.basename(filepath)} "
-            f"LOG={os.path.basename(filepath)}.log 2>/dev/null"
+        # dexp 使用 key=value 格式参数，不能拆分，但可以不经过 shell 解析
+        result = subprocess.run(
+            [
+                "dexp",
+                f"USERID={instance.username}/{password}@{instance.host}:{instance.port}",
+                f"DIRECTORY={BACKUP_DIR}",
+                f"FILE={os.path.basename(filepath)}",
+                f"LOG={os.path.basename(filepath)}.log",
+            ],
+            capture_output=True,
+            timeout=3600,
         )
-        result = subprocess.run(cmd, shell=True, capture_output=True, timeout=3600)
         if result.returncode != 0:
-            raise Exception(result.stderr.decode() or "dexp failed")
+            raise Exception(result.stderr.decode(errors="replace") or "dexp failed")
+
         # dexp 输出为 .dmp，压缩它
         dmp_file = filepath.replace(".sql.gz", ".dmp")
         if os.path.exists(dmp_file):
-            compress_cmd = f"gzip -c {dmp_file} > {filepath}"
-            subprocess.run(compress_cmd, shell=True, check=True, timeout=300)
+            with open(dmp_file, "rb") as src, open(filepath, "wb") as dst:
+                import gzip
+                with gzip.GzipFile(fileobj=dst, mode="wb") as gz:
+                    shutil.copyfileobj(src, gz)
             os.remove(dmp_file)
 
     # ─────────────────────────────────────────────────────────
-    # 恢复
+    # 恢复（全部使用参数列表 + 路径遍历防护）
     # ─────────────────────────────────────────────────────────
 
     @staticmethod
@@ -281,8 +349,15 @@ class BackupService:
         file_path: str,
         target_database: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if not os.path.exists(file_path):
+        # P0 修复：路径遍历防护
+        try:
+            safe_fp = _safe_path(file_path)
+        except ValueError as e:
+            return {"status": "failed", "error": str(e)}
+
+        if not os.path.exists(safe_fp):
             return {"status": "failed", "error": "备份文件不存在"}
+
         from db.database import AsyncSessionLocal
         async with AsyncSessionLocal() as db:
             instance = await db.get(DBInstance, instance_id)
@@ -292,17 +367,17 @@ class BackupService:
             db_type = instance.db_type.lower()
             try:
                 if db_type in MYSQL_FAMILY:
-                    await BackupService._restore_mysql(instance, password, file_path, target_database)
+                    await BackupService._restore_mysql(instance, password, safe_fp, target_database)
                 elif db_type in PG_FAMILY:
-                    await BackupService._restore_pg(instance, password, file_path, target_database)
+                    await BackupService._restore_pg(instance, password, safe_fp, target_database)
                 elif db_type == "mongodb":
-                    await BackupService._restore_mongo(instance, password, file_path, target_database)
+                    await BackupService._restore_mongo(instance, password, safe_fp, target_database)
                 elif db_type == "redis":
                     return {"status": "failed", "error": "Redis 恢复请手动拷贝 RDB 文件并重启服务"}
                 elif db_type == "clickhouse":
-                    await BackupService._restore_clickhouse(instance, password, file_path, target_database)
+                    await BackupService._restore_clickhouse(instance, password, safe_fp, target_database)
                 elif db_type == "dm8":
-                    await BackupService._restore_dm8(instance, password, file_path, target_database)
+                    await BackupService._restore_dm8(instance, password, safe_fp, target_database)
                 else:
                     return {"status": "failed", "error": f"暂不支持恢复该数据库类型: {db_type}"}
                 return {"status": "success", "message": "恢复成功"}
@@ -311,84 +386,169 @@ class BackupService:
 
     @staticmethod
     async def _restore_mysql(instance, password, file_path, target_database):
-        decompress = f"gunzip -c {file_path}" if file_path.endswith(".gz") else f"cat {file_path}"
-        db_str = target_database or ""
-        cmd = (
-            f"{decompress} | mysql "
-            f"--host={instance.host} --port={instance.port} "
-            f"--user={instance.username} --password={password} "
-            f"{db_str} 2>/dev/null"
-        )
-        result = subprocess.run(cmd, shell=True, capture_output=True, timeout=3600)
-        if result.returncode != 0:
-            raise Exception(result.stderr.decode() or "mysql restore failed")
+        # 先解压到临时文件，再导入（避免嵌套管道）
+        import tempfile, gzip as gz_mod
+        with tempfile.NamedTemporaryFile(suffix=".sql", delete=False) as tmp:
+            tmp_path = tmp.name
+
+        try:
+            if file_path.endswith(".gz"):
+                with gz_mod.open(file_path, "rb") as src, open(tmp_path, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+            else:
+                shutil.copy2(file_path, tmp_path)
+
+            mysql_cmd = [
+                "mysql",
+                f"--host={instance.host}",
+                f"--port={instance.port}",
+                f"--user={instance.username}",
+                f"--password={password}",
+            ]
+            if target_database:
+                mysql_cmd.append(target_database)
+
+            with open(tmp_path, "rb") as f:
+                result = subprocess.run(mysql_cmd, stdin=f, capture_output=True, timeout=3600)
+            if result.returncode != 0:
+                raise Exception(result.stderr.decode(errors="replace") or "mysql restore failed")
+        finally:
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
 
     @staticmethod
     async def _restore_pg(instance, password, file_path, target_database):
+        import tempfile, gzip as gz_mod
         env = os.environ.copy()
         env["PGPASSWORD"] = password
         db = target_database or "postgres"
-        decompress = f"gunzip -c {file_path}" if file_path.endswith(".gz") else f"cat {file_path}"
-        cmd = (
-            f"{decompress} | psql "
-            f"-h {instance.host} -p {instance.port} "
-            f"-U {instance.username} -d {db} "
-            f"--no-password 2>/dev/null"
-        )
-        result = subprocess.run(cmd, shell=True, capture_output=True, timeout=3600, env=env)
-        if result.returncode != 0:
-            raise Exception(result.stderr.decode() or "pg restore failed")
+
+        with tempfile.NamedTemporaryFile(suffix=".sql", delete=False) as tmp:
+            tmp_path = tmp.name
+
+        try:
+            if file_path.endswith(".gz"):
+                with gz_mod.open(file_path, "rb") as src, open(tmp_path, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+            else:
+                shutil.copy2(file_path, tmp_path)
+
+            psql_cmd = [
+                "psql",
+                "-h", str(instance.host),
+                "-p", str(instance.port),
+                "-U", str(instance.username),
+                "-d", db,
+                "--no-password",
+            ]
+            with open(tmp_path, "rb") as f:
+                result = subprocess.run(psql_cmd, stdin=f, capture_output=True, timeout=3600, env=env)
+            if result.returncode != 0:
+                raise Exception(result.stderr.decode(errors="replace") or "pg restore failed")
+        finally:
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
 
     @staticmethod
     async def _restore_mongo(instance, password, file_path, target_database):
         restore_dir = file_path.replace(".tar.gz", "_restore")
         os.makedirs(restore_dir, exist_ok=True)
-        subprocess.run(f"tar -xzf {file_path} -C {restore_dir}", shell=True, check=True, timeout=300)
-        auth_str = f"--username {instance.username} --password {password} --authenticationDatabase admin" if instance.username else ""
-        db_str = f"--db {target_database}" if target_database else ""
-        cmd = (
-            f"mongorestore "
-            f"--host {instance.host} --port {instance.port} "
-            f"{auth_str} {db_str} "
-            f"--dir {restore_dir} 2>/dev/null"
+
+        tar_result = subprocess.run(
+            ["tar", "-xzf", file_path, "-C", restore_dir],
+            capture_output=True, timeout=300
         )
-        result = subprocess.run(cmd, shell=True, capture_output=True, timeout=3600)
+        if tar_result.returncode != 0:
+            raise Exception("tar 解包失败")
+
+        restore_cmd = [
+            "mongorestore",
+            "--host", str(instance.host),
+            "--port", str(instance.port),
+            "--dir", restore_dir,
+        ]
+        if instance.username:
+            restore_cmd += ["--username", instance.username, "--password", password,
+                            "--authenticationDatabase", "admin"]
+        if target_database:
+            restore_cmd += ["--db", target_database]
+
+        result = subprocess.run(restore_cmd, capture_output=True, timeout=3600)
         shutil.rmtree(restore_dir, ignore_errors=True)
         if result.returncode != 0:
-            raise Exception(result.stderr.decode() or "mongorestore failed")
+            raise Exception(result.stderr.decode(errors="replace") or "mongorestore failed")
 
     @staticmethod
     async def _restore_clickhouse(instance, password, file_path, target_database):
-        auth_str = f"--password {password}" if password else ""
-        decompress = f"gunzip -c {file_path}" if file_path.endswith(".gz") else f"cat {file_path}"
+        import tempfile, gzip as gz_mod
         db = target_database or "default"
-        cmd = (
-            f"{decompress} | clickhouse-client "
-            f"--host {instance.host} --port 9000 "
-            f"--user {instance.username or 'default'} {auth_str} "
-            f"--database {db} 2>/dev/null"
-        )
-        result = subprocess.run(cmd, shell=True, capture_output=True, timeout=3600)
-        if result.returncode != 0:
-            raise Exception(result.stderr.decode() or "clickhouse restore failed")
+
+        with tempfile.NamedTemporaryFile(suffix=".sql", delete=False) as tmp:
+            tmp_path = tmp.name
+
+        try:
+            if file_path.endswith(".gz"):
+                with gz_mod.open(file_path, "rb") as src, open(tmp_path, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+            else:
+                shutil.copy2(file_path, tmp_path)
+
+            cli_cmd = [
+                "clickhouse-client",
+                "--host", str(instance.host),
+                "--port", "9000",
+                "--user", str(instance.username or "default"),
+                "--database", db,
+            ]
+            if password:
+                cli_cmd += ["--password", password]
+
+            with open(tmp_path, "rb") as f:
+                result = subprocess.run(cli_cmd, stdin=f, capture_output=True, timeout=3600)
+            if result.returncode != 0:
+                raise Exception(result.stderr.decode(errors="replace") or "clickhouse restore failed")
+        finally:
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
 
     @staticmethod
     async def _restore_dm8(instance, password, file_path, target_database):
-        # 先解压
-        dmp_file = file_path.replace(".sql.gz", ".dmp")
-        if file_path.endswith(".gz"):
-            subprocess.run(f"gunzip -c {file_path} > {dmp_file}", shell=True, check=True, timeout=300)
-        else:
-            dmp_file = file_path
-        cmd = (
-            f"dimp "
-            f"USERID={instance.username}/{password}@{instance.host}:{instance.port} "
-            f"FILE={dmp_file} "
-            f"LOG={dmp_file}.log 2>/dev/null"
-        )
-        result = subprocess.run(cmd, shell=True, capture_output=True, timeout=3600)
-        if result.returncode != 0:
-            raise Exception(result.stderr.decode() or "dimp failed")
+        import tempfile, gzip as gz_mod
+
+        # 先解压 .sql.gz → .dmp
+        with tempfile.NamedTemporaryFile(suffix=".dmp", delete=False) as tmp:
+            dmp_path = tmp.name
+
+        try:
+            if file_path.endswith(".gz"):
+                with gz_mod.open(file_path, "rb") as src, open(dmp_path, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+            else:
+                shutil.copy2(file_path, dmp_path)
+
+            result = subprocess.run(
+                [
+                    "dimp",
+                    f"USERID={instance.username}/{password}@{instance.host}:{instance.port}",
+                    f"FILE={dmp_path}",
+                    f"LOG={dmp_path}.log",
+                ],
+                capture_output=True,
+                timeout=3600,
+            )
+            if result.returncode != 0:
+                raise Exception(result.stderr.decode(errors="replace") or "dimp failed")
+        finally:
+            try:
+                os.remove(dmp_path)
+            except Exception:
+                pass
 
     # ─────────────────────────────────────────────────────────
     # 查询与文件管理
@@ -436,12 +596,18 @@ class BackupService:
 
     @staticmethod
     async def delete_backup_file(file_path: str) -> bool:
+        """P0 修复：使用 Path.resolve().is_relative_to 严格验证路径"""
         try:
-            if os.path.exists(file_path) and BACKUP_DIR in file_path:
-                os.remove(file_path)
+            resolved = Path(file_path).resolve()
+            backup_root = Path(BACKUP_DIR).resolve()
+            if not str(resolved).startswith(str(backup_root)):
+                logger.warning(f"拒绝删除非备份目录文件: {file_path}")
+                return False
+            if resolved.exists():
+                resolved.unlink()
                 return True
-        except Exception:
-            pass
+        except Exception as e:
+            logger.error(f"删除备份文件失败: {e}")
         return False
 
     # ─────────────────────────────────────────────────────────

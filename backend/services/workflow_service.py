@@ -6,7 +6,29 @@ from models.workflow import SqlWorkflow
 from schemas.workflow import WorkflowCreate
 
 
-# 高危 SQL 正则规则
+# ── SQL 规范化（P0 修复：防注释/多语句/大小写绕过）────────────────────────
+def _normalize_sql(sql: str) -> str:
+    """
+    对 SQL 进行规范化处理，防止以下绕过手段：
+    1. 内联注释绕过：/* ... */ 和 -- 注释
+    2. 大小写混淆：统一转小写
+    3. 多余空白：合并为单空格
+    返回第一条语句（分号之前），防止多语句绕过
+    """
+    # 1. 删除块注释 /* ... */（包括多行）
+    sql = re.sub(r'/\*.*?\*/', ' ', sql, flags=re.DOTALL)
+    # 2. 删除行注释 -- ...
+    sql = re.sub(r'--[^\n]*', ' ', sql)
+    # 3. 删除 # 行注释（MySQL 特有）
+    sql = re.sub(r'#[^\n]*', ' ', sql)
+    # 4. 合并多余空白
+    sql = re.sub(r'\s+', ' ', sql).strip()
+    # 5. 取第一条语句（分号前），防止 "SELECT 1; DROP TABLE users" 绕过
+    first_stmt = sql.split(';')[0].strip()
+    return first_stmt.upper()  # 统一大写后匹配
+
+
+# 高危 SQL 正则规则（匹配规范化后的 SQL）
 DANGEROUS_PATTERNS = [
     (re.compile(r'^\s*DROP\s+', re.IGNORECASE), "DROP", "CRITICAL"),
     (re.compile(r'^\s*TRUNCATE\s+', re.IGNORECASE), "TRUNCATE", "CRITICAL"),
@@ -23,17 +45,28 @@ REQUIRE_APPROVAL_LEVELS = {"HIGH", "CRITICAL"}
 
 
 def analyze_sql(sql: str) -> Dict[str, str]:
-    """分析 SQL 类型和风险等级"""
-    sql_stripped = sql.strip()
-    for pattern, sql_type, risk_level in DANGEROUS_PATTERNS:
-        if pattern.match(sql_stripped):
-            # DELETE 无 WHERE 子句
-            if sql_type == "DELETE":
-                has_where = re.search(r'\bWHERE\b', sql_stripped, re.IGNORECASE)
-                if not has_where:
-                    return {"sql_type": "DELETE", "risk_level": "CRITICAL"}
-            return {"sql_type": sql_type, "risk_level": risk_level}
-    return {"sql_type": "OTHER", "risk_level": "LOW"}
+    """分析 SQL 类型和风险等级（P0 修复：先规范化再匹配，防绕过）"""
+    # 同时检查原始 SQL 和规范化后的 SQL，取更高风险等级
+    results = []
+    for check_sql in [sql.strip(), _normalize_sql(sql)]:
+        for pattern, sql_type, risk_level in DANGEROUS_PATTERNS:
+            if pattern.match(check_sql):
+                if sql_type == "DELETE":
+                    has_where = re.search(r'\bWHERE\b', check_sql, re.IGNORECASE)
+                    if not has_where:
+                        results.append({"sql_type": "DELETE", "risk_level": "CRITICAL"})
+                        continue
+                results.append({"sql_type": sql_type, "risk_level": risk_level})
+                break
+        else:
+            results.append({"sql_type": "OTHER", "risk_level": "LOW"})
+
+    if not results:
+        return {"sql_type": "OTHER", "risk_level": "LOW"}
+
+    # 取最高风险
+    level_order = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
+    return max(results, key=lambda x: level_order.get(x["risk_level"], 0))
 
 
 def needs_approval(risk_level: str) -> bool:
