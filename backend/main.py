@@ -13,6 +13,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from contextlib import asynccontextmanager
 from api.v1.router import api_router
+from api.v1.endpoints import metrics as metrics_endpoint
 from core.config import settings
 from db.database import init_db, AsyncSessionLocal
 from core.logger import logger
@@ -73,6 +74,8 @@ app.add_middleware(
 )
 
 app.include_router(api_router)
+# AIOps：Prometheus 指标导出，必须挂在根路径 /metrics（不带 /api/v1 前缀）
+app.include_router(metrics_endpoint.router)
 
 
 # ── 全局异常处理（不泄露内部细节） ──────────────────────────────────────

@@ -116,18 +116,19 @@ curl -s 'http://127.0.0.1:8428/api/v1/query?query=dbm_test_metric'
 
 ---
 
-### Step 2 · 实现导出器与 `/metrics` 端点（MySQL）
+### Step 2 · 实现导出器与 `/metrics` 端点（MySQL）✅ 已完成（2026-10-31）
 
-**目标**：浏览器/curl 访问 `/metrics?target=1` 返回规范 Prometheus 文本。
+**目标**：`GET /metrics?target=<instance_id>` 返回规范 Prometheus 文本。
 
 **产出文件**
 | 文件 | 内容 |
 |---|---|
-| `backend/services/metrics_exporter.py` | 取数 + 渲染。核心函数 `async def render_metrics(instance_id: int) -> str` |
+| `backend/services/metrics_exporter.py` | `MetricsExporter.render(instance, password, instance_id, scrape_timeout, disk_ttl) -> str`；内部 `_collect_mysql` 一次连接批量查询 |
 | `backend/api/v1/endpoints/metrics.py` | `GET /metrics`，query 参数 `target`；**不走 JWT，走固定 Token + IP 白名单** |
-| `backend/core/config.py` | 新增 `METRICS_TOKEN`、`METRICS_ALLOWED_IPS` |
-| `backend/.env` | 写入 `METRICS_TOKEN=<随机串>` |
-| `backend/api/v1/router.py` | 注册 metrics 路由（**注意：不要挂在 `/api/v1` 前缀下**，VM 抓取路径是 `/metrics`） |
+| `backend/core/config.py` | 新增 `METRICS_TOKEN` / `METRICS_ALLOWED_IPS` / `METRICS_DISK_CACHE_TTL` / `METRICS_SCRAPE_TIMEOUT` / `VM_BASE_URL` / `VM_QUERY_TIMEOUT` |
+| `backend/.env` | 写入 `METRICS_TOKEN`（与 scrape.yml 的 credentials 一致） |
+| `main.py` | `app.include_router(metrics_endpoint.router)` —— **单独注册，不经过 `/api/v1` 前缀** |
+| `core/encryption.py` | 修复：`decrypt_password("")` 直接返回 `""`，不再抛 `InvalidToken` |
 
 **关键约束**
 - 输出 Content-Type：`text/plain; version=0.0.4; charset=utf-8`
@@ -135,45 +136,54 @@ curl -s 'http://127.0.0.1:8428/api/v1/query?query=dbm_test_metric'
 - 单次采集整体超时 5s，磁盘类重查询单独 30s 缓存（Redis 或进程内 TTL）
 - 响应中**只允许出现指标名与数值**，禁止泄露表名、SQL、实例密码等任何业务信息
 
-**验收**
-```bash
-curl -s -H "Authorization: Bearer $METRICS_TOKEN" \
-  'http://127.0.0.1:8000/metrics?target=1' | head -30
+**实际输出的 14 个指标**
+`dbm_up` / `dbm_scrape_duration_seconds` / `dbm_exporter_errors_total` / `dbm_uptime_seconds` / `dbm_connections_current` / `dbm_connections_running` / `dbm_connections_max_used` / `dbm_connections_limit` / `dbm_questions_total` / `dbm_slow_queries_total` / `dbm_lock_waits_current` / `dbm_innodb_buffer_pool_hit_ratio` / `dbm_open_tables` / `dbm_disk_used_bytes`
 
-# 应看到：
-# HELP dbm_up 实例连通性
-# TYPE dbm_up gauge
-# dbm_up{instance_id="1",instance_name="localmysql",db_type="mysql"} 1
-```
-✅ 通过标准：至少出现 `dbm_up`、`dbm_connections_current`、`dbm_questions_total`、`dbm_slow_queries_total` 四个指标
+**实现要点**
+- `SHOW GLOBAL STATUS` 一次取全量后在 Python 侧过滤，避免多次往返
+- 磁盘用量扫 `information_schema.TABLES` 较重，缓存 300s（`METRICS_DISK_CACHE_TTL`）
+- `SHOW SLAVE STATUS` 在非从库上必报错，失败后缓存 300s 不再重试
+- `dbm_exporter_errors_total` 用进程内字典累计（重启归零，符合 counter 语义）
+- 采集失败一律输出 `dbm_up 0`，**绝不抛 500**
 
-**提交**：`feat(aiops): Step 2 - 实现 multi-target metrics exporter`
+#### 新发现 1：curl 访问 8000 被沙箱网络拦截（影响后续所有联调）
+
+| 现象 | 根因 | 规避方式 |
+|---|---|---|
+| Bash 里 `curl 127.0.0.1:8000` 返回 `upstream connect failed` 或 `HTTP 502`，但后端日志显示请求确实到达 | 命令执行沙箱的代理无法回连本地业务端口 | **改用 VM(8428) 侧验证**：查 `dbm_*` 与 `/api/v1/targets` 即可证明端点正常；8428 未被拦 |
+
+#### 新发现 2：实例密码密文由历史密钥加密
+
+- `db_instances.id=1` 的 `password_encrypted` 非空但当前 `ENCRYPTION_KEY` 解不开
+- 不影响采集：`metrics.py` catch 后按空密码继续，本地 root 无密码可正常连接
+- 彻底修复：在实例编辑页重新保存一次密码即可用当前密钥重新加密
+
+✅ **已通过**
 
 ---
 
-### Step 3 · 打通采集链路
+### Step 3 · 打通采集链路 ✅ 已完成（2026-10-31）
 
-**目标**：VM 中出现 `dbm_*` 指标，且每 15s 有新数据点。
-
-**操作**
-1. 确认 `scrape.yml` 中 token 与后端 `.env` 一致
-2. `brew services restart victoriametrics`
-3. 观察 VM 抓取状态
-
-**验收**
-```bash
-# 抓取目标健康（up=1 表示成功）
-curl -s 'http://127.0.0.1:8428/api/v1/query?query=up{job="dbmanager"}'
-
-# 业务指标
-curl -s 'http://127.0.0.1:8428/api/v1/query?query=dbm_up'
-
-# 连续两次间隔 20s 查询，时间戳应变化
-curl -s 'http://127.0.0.1:8428/api/v1/query?query=dbm_questions_total'
+**验收结果**
 ```
-✅ 通过标准：`up{job="dbmanager"} == 1` 且 `dbm_up == 1`
+job=dbmanager        health=up
+job=victoriametrics  health=up
 
-**排障**：若 `up==0`，看 `curl -s 'http://127.0.0.1:8428/targets'` 的错误信息
+VM 中 dbm_* 指标名共 14 个
+
+dbm_up                              1
+dbm_connections_current             2
+dbm_connections_limit             151
+dbm_questions_total             23215   （持续增长，证明采集在跑）
+dbm_slow_queries_total              0
+dbm_innodb_buffer_pool_hit_ratio  0.9695
+dbm_disk_used_bytes          985612288  （≈940MB）
+dbm_scrape_duration_seconds      0.0066  （6.6ms）
+dbm_exporter_errors_total           0
+```
+✅ `up{job="dbmanager"}==1` 且 `dbm_up==1`，数据全部合理
+
+**排障经验**：若 `up==0`，先看 `curl -s 'http://127.0.0.1:8428/api/v1/targets'` 的 `lastError`，再查后端日志确认 `/metrics` 是否被调用。
 
 ---
 

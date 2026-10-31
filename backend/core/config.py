@@ -46,6 +46,18 @@ class Settings(BaseSettings):
     AI_CONCURRENCY_LIMIT: int = 5  # AI 请求最大并发数
     AI_REQUEST_TIMEOUT: int = 60   # AI 请求超时（秒）
 
+    # AIOps · Prometheus 指标导出
+    # /metrics 端点不走 JWT（由 vmagent/VM 抓取），改用固定 Token + IP 白名单双重保护
+    # 生产环境必须在 .env 中设置随机 METRICS_TOKEN，且只允许抓取器所在 IP
+    METRICS_TOKEN: str = ""
+    METRICS_ALLOWED_IPS: List[str] = ["127.0.0.1", "::1"]
+    METRICS_DISK_CACHE_TTL: int = 300   # 磁盘用量查询缓存（秒），避免频繁扫 information_schema
+    METRICS_SCRAPE_TIMEOUT: int = 5     # 单次采集超时（秒）
+
+    # VictoriaMetrics 地址（趋势查询 / 告警评估使用）
+    VM_BASE_URL: str = "http://127.0.0.1:8428"
+    VM_QUERY_TIMEOUT: int = 10
+
     class Config:
         env_file = ".env"
         case_sensitive = True

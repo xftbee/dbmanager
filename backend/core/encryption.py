@@ -26,5 +26,9 @@ def encrypt_password(password: str) -> str:
 
 
 def decrypt_password(encrypted: str) -> str:
+    # 空密文（如实例创建时密码留空）直接返回空字符串，
+    # 否则 Fernet 会抛 InvalidToken，导致调用方误以为是密钥不一致。
+    if not encrypted:
+        return ""
     f = _get_fernet()
     return f.decrypt(encrypted.encode()).decode()
