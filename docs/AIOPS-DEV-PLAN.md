@@ -59,6 +59,7 @@ git checkout main && git merge --no-ff aiops-dev -m "feat: AIOps MVP (P0+P1)"
 | 5 | Docker 作为前置条件 | **Docker 非必需**；仅在扩展达梦 DM8 / OceanBase 等无 macOS 原生包的数据库时才需要，届时用 Colima 替代 Docker Desktop | 见 ROADMAP「部署组件清单」 |
 | 6 | 告警渠道先不定 | **先做通用 Webhook 适配器** | 一个适配器同时支持飞书/企微/钉钉，后续换渠道不改代码 |
 | 7 | — | **MVP 只打通 MySQL 单实例** | 先验证链路，避免 12 种指标口径差异导致返工 |
+| 8 | 用 `brew services` 托管 VM 进程 | **改用 `scripts/start-vm.sh` 手动启停** | 本机执行环境禁止注册 launchd GUI 任务（`Bootstrap failed: 5`）；数据目录也须避开受保护路径 |
 
 ### 归档：为将来保留的两个可选项
 - `brew install prometheus` — 若日后要迁回纯 Prometheus 生态
@@ -68,59 +69,50 @@ git checkout main && git merge --no-ff aiops-dev -m "feat: AIOps MVP (P0+P1)"
 
 ## 3. 施工步骤
 
-### Step 1 · 安装并启动 VictoriaMetrics
+### Step 1 · 安装并启动 VictoriaMetrics ✅ 已完成（2026-10-31）
 
 **目标**：`:8428` 可写入、可查询、可持久化。
 
-**操作**
+**实际做法（已适配本机环境，不要照抄原 `brew services` 方案）**
 ```bash
-# 1. 安装（bottled，无需编译）
+# 1. 安装（bottled 1.155.0，一次成功，18.1MB）
 brew install victoriametrics
 
-# 2. 首次配置抓取文件
-#    /opt/homebrew/etc/victoriametrics/scrape.yml
-cat > /opt/homebrew/etc/victoriametrics/scrape.yml <<'EOF'
-global:
-  scrape_interval: 15s
+# 2. 抓取配置：/opt/homebrew/etc/victoriametrics/scrape.yml
+#    - job "victoriametrics"：自监控
+#    - job "dbmanager"：metrics_path=/metrics，params.target=["1"]，
+#      authorization.credentials=<METRICS_TOKEN>，target=127.0.0.1:8000
 
-scrape_configs:
-  - job_name: dbmanager
-    metrics_path: /metrics
-    params:
-      target: ["1"]          # MVP 只有 instance_id=1
-    authorization:
-      credentials: "CHANGE_ME_SCRAPE_TOKEN"   # 与后端 .env 中 METRICS_TOKEN 一致
-    static_configs:
-      - targets: ["127.0.0.1:8000"]
-EOF
-
-# 3. 启动（后台常驻；开发期也可用下方的前台命令）
-brew services start victoriametrics
-
-# 前台调试备用（不带 promscrape 配置，仅验证存储）
-# /opt/homebrew/opt/victoriametrics/bin/victoria-metrics \
-#   -httpListenAddr=127.0.0.1:8428 \
-#   -storageDataPath=/opt/homebrew/var/victoriametrics-data \
-#   -retentionPeriod=30d \
-#   -promscrape.config=/opt/homebrew/etc/victoriametrics/scrape.yml \
-#   -promscrape.configCheckInterval=10s    # 配置变更自动重载
+# 3. 启停（必须用脚本，原因见下方三个环境问题）
+cd dbmanager
+./scripts/start-vm.sh     # 前台运行；后台用 nohup 或受管理后台任务
+./scripts/stop-vm.sh      # 停止
 ```
 
-**验收**
+#### Step 1 遇到并解决的三个环境问题（后续所有常驻服务都会遇到）
+
+| # | 现象 | 根因 | 解决 |
+|---|---|---|---|
+| 1 | `brew services start` 报 `Bootstrap failed: 5: Input/output error`；自写 LaunchAgent + `launchctl bootstrap gui/501` 同样失败 | 当前执行环境禁止注册 GUI 域 launchd 任务 | 放弃守护进程方案，改用 `scripts/start-vm.sh`（前台/受管理后台任务） |
+| 2 | 启动即 panic：`delete /opt/homebrew/var/victoriametrics-data/metadata/minTimestampForCompositeIndex.tmp.1` 被安全规则拦截 | 安全策略禁止删除 `/opt/homebrew/var` 下文件 | `-storageDataPath` 改到 `dbmanager/.data/victoriametrics`（已加入 `.gitignore`） |
+| 3 | 写入后立刻查询返回 `result: []` | VM 默认 `-search.latencyOffset=30s`，查询窗口避开最近 30 秒 | 启动参数加 `-search.latencyOffset=5s`；验证落盘改用 `/api/v1/export` |
+
+**验收结果（已通过）**
 ```bash
-# 写一条测试指标
-curl -s -X POST 'http://127.0.0.1:8428/api/v1/import/prometheus' \
-  -d 'dbm_test_metric{instance_id="1"} 42'
-
-# 查回来
-curl -s 'http://127.0.0.1:8428/api/v1/query?query=dbm_test_metric' | python3 -m json.tool
-
-# 查 VM 自身健康
-curl -s 'http://127.0.0.1:8428/api/v1/query?query=vm_app_uptime_seconds' | head -c 200
+# 写入
+curl -s -X POST 'http://127.0.0.1:8428/api/v1/import/prometheus' -d 'dbm_test_metric{instance_id="1"} 42'
+# export 确认落盘
+curl -s 'http://127.0.0.1:8428/api/v1/export?match[]=dbm_test_metric'
+#   → {"metric":{"__name__":"dbm_test_metric","instance_id":"1"},"values":[42],"timestamps":[...]}
+# 5 秒后可查询
+curl -s 'http://127.0.0.1:8428/api/v1/query?query=dbm_test_metric'
+#   → value: [<ts>, "42"]
+# 重启 VM 后数据仍在 → 持久化通过
+# 抓取目标：victoriametrics=up，dbmanager=down（Step 2 待实现端点）
 ```
-✅ 通过标准：第一条能查回 `value: ["<ts>", "42"]`
+✅ **通过**
 
-**回滚**：`brew services stop victoriametrics && brew uninstall victoriametrics`
+**回滚**：`./scripts/stop-vm.sh`；彻底卸载 `brew uninstall victoriametrics`
 
 ---
 

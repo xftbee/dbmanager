@@ -26,3 +26,6 @@ env/
 *.log
 *.sqlite3
 .DS_Store
+
+# AIOps 本地数据（VictoriaMetrics 存储目录等）
+.data/
