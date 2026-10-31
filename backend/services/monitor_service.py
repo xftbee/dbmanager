@@ -729,9 +729,6 @@ class MonitorService:
                 connect_timeout=5, charset='utf8mb4'
             )
             async with connection.cursor(aiomysql.DictCursor) as cursor:
-                # 全局状态
-                await cursor.execute("SHOW GLOBAL STATUS WHERE Variable_name IN (%s)")
-                # 使用参数化但 values 要直接拼接，改为手动构造
                 await cursor.execute("""
                     SHOW GLOBAL STATUS WHERE Variable_name IN (
                         'Threads_connected', 'Threads_running', 'Threads_cached',

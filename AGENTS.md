@@ -9,75 +9,161 @@
 
 | 指标 | 数值 |
 |------|------|
-| 技术栈 | Vue 3 + TypeScript + Tailwind CSS v4 / FastAPI + SQLAlchemy 2.0 + MySQL |
+| 技术栈 | Vue 3 + TypeScript + Tailwind CSS v4 / FastAPI + SQLAlchemy 2.0 (async) + MySQL |
 | Python | 3.9.6（系统） |
 | Node | 22.16.0（系统） |
-| 后端 API 路由 | 125 条（21 个 endpoint 模块） |
-| ORM 模型 | 22 个（14 个模型文件） |
+| 后端 API 路由 | 125 条（20 个 endpoint 模块） |
 | Service 服务 | 30 个文件 |
+| ORM 模型 | 22 张表（14 个模型文件） |
+| Pydantic Schema | 11 个文件 |
 | 前端页面 | 40 个 Vue 组件 |
 | 前端 API 层 | 13 个 TypeScript 文件 |
-| 数据库表 | 22 张（元数据库 MySQL） |
+| Pinia Store | 4 个 |
 | 支持数据库类型 | 12 种 |
 | 知识库文档 | 66+ 篇（14 种数据库） |
 | 后端端口 | 8000 |
 | 前端端口 | 5173（开发） |
-| API 文档 | http://localhost:8000/api/docs |
-| ReDoc | http://localhost:8000/api/redoc |
+| API 文档 | http://localhost:8000/api/docs（仅 DEBUG 模式） |
 
 ---
 
 ## 目录
 
 1. [快速启动](#快速启动)
-2. [项目结构](#项目结构)
-3. [Agent 协作指南](#agent-协作指南)
-4. [代码规范与约定](#代码规范与约定)
-5. [支持的数据库类型](#支持的数据库类型)
-6. [功能模块详解](#功能模块详解)
-7. [数据库表结构](#数据库表结构)
-8. [API 端点列表](#api-端点列表)
-9. [前端页面路由](#前端页面路由)
-10. [默认账号](#默认账号)
-11. [部署说明](#部署说明)
-12. [已知问题与踩坑记录](#已知问题与踩坑记录)
+2. [架构总览](#架构总览)
+3. [项目结构](#项目结构)
+4. [Agent 协作指南](#agent-协作指南)
+5. [代码规范与约定](#代码规范与约定)
+6. [支持的数据库类型](#支持的数据库类型)
+7. [功能模块详解](#功能模块详解)
+8. [数据库表结构](#数据库表结构)
+9. [API 端点列表](#api-端点列表)
+10. [前端页面路由](#前端页面路由)
+11. [安全体系](#安全体系)
+12. [默认账号](#默认账号)
+13. [部署说明](#部署说明)
+14. [踩坑记录](#踩坑记录)
 
 ---
 
 ## 快速启动
+
+### 环境准备
+
+```bash
+# 1. 创建元数据库
+mysql -u root -p -e "CREATE DATABASE dbmanager DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+
+# 2. 导入建表脚本（可选，后端启动时 init_db 会自动建表）
+mysql -u root -p dbmanager < dbmanager/backend/init_db.sql
+
+# 3. 创建 .env 文件（重要！固定密钥，否则每次重启密码解密失败）
+cp dbmanager/backend/.env.example dbmanager/backend/.env
+# 编辑 .env，设置 SECRET_KEY 和 ENCRYPTION_KEY
+```
 
 ### 后端（端口 8000）
 
 ```bash
 cd dbmanager/backend
 source venv/bin/activate
+pip install -r requirements.txt
 uvicorn main:app --host 0.0.0.0 --port 8000
 ```
 
-> **重要**：后端启动必须从 `dbmanager/backend/` 目录运行（`main.py` 会自动注入该目录到 `sys.path`）。
+> **重要**：`main.py` 使用 `Path(__file__).resolve().parent` 动态注入 `sys.path`，可以从任意目录启动。但推荐从 `backend/` 目录运行。
 
 ### 前端（开发模式，端口 5173）
 
 ```bash
 cd dbmanager/frontend
+npm install
 npm run dev -- --port 5173
 ```
 
-### 初始化数据库
+### 生产启动
 
 ```bash
-# 1. 创建数据库
-mysql -u root -p -e "CREATE DATABASE dbmanager DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
-
-# 2. 导入建表脚本
-mysql -u root -p dbmanager < dbmanager/backend/init_db.sql
+cd dbmanager/backend
+bash start_prod.sh   # 多 Worker 模式
+cd ../frontend
+npm run build        # 构建到 dist/
 ```
 
 ### 健康检查
 
 ```bash
 curl http://localhost:8000/api/health
-# 返回: {"status":"ok","version":"1.0.0"}
+# {"status":"ok","version":"1.0.0"}
+```
+
+---
+
+## 架构总览
+
+```
+┌──────────────────────────────────────────────────────────┐
+│                    前端 (Vue 3 + TS)                      │
+│                                                           │
+│  WorkspaceLayout (主框架 + 导航栏)                         │
+│      │                                                    │
+│  views/ (40 页面)  ←→  stores/ (4 Pinia)  ←→  api/ (13) │
+│      │                          │                  │      │
+│  components/ (5 组件)    auth.ts (JWT)      http.ts (Axios)│
+└──────────────────────────┬───────────────────────────────┘
+                           │ HTTP (Axios, Bearer Token)
+                           │ interceptor 已解包 response.data
+┌──────────────────────────▼───────────────────────────────┐
+│                    后端 (FastAPI)                          │
+│                                                           │
+│  main.py                                                  │
+│  ├── lifespan: init_db → admin → knowledge → scheduler    │
+│  ├── middleware: GZip + CORS + Security Headers           │
+│  ├── exception_handler: 生产环境隐藏内部错误               │
+│  └── GET /api/health                                      │
+│                                                           │
+│  api/v1/router.py (prefix=/api/v1)                        │
+│      │                                                    │
+│  api/v1/endpoints/ (20 模块, 125 路由)                     │
+│      │                                                    │
+│  services/ (30 服务, 核心业务逻辑)                         │
+│      │                                                    │
+│  models/ (14 文件, 22 张 ORM 表)                           │
+│      │                                                    │
+│  db/database.py (SQLAlchemy 2.0 async, aiomysql)          │
+│                                                           │
+│  横切关注点:                                               │
+│  ├── core/config.py       Pydantic Settings + .env        │
+│  ├── core/security.py     JWT + 密码哈希 + 黑名单 + 限流   │
+│  ├── core/encryption.py   Fernet 对称加密（数据库密码）     │
+│  └── core/logger.py       Loguru 日志                      │
+│                                                           │
+│  schemas/ (11 Pydantic 请求/响应模型)                      │
+└──────────────────────────────────────────────────────────┘
+```
+
+### 后端分层架构
+
+```
+endpoints/    → HTTP 层（参数校验、调用 service、返回响应）
+   ↓
+services/     → 业务逻辑层（事务编排、跨模型协调、外部调用）
+   ↓
+models/       → 数据层（ORM 模型定义，SQLAlchemy 2.0 async）
+   ↓
+db/           → 基础设施层（async engine、session factory、连接池）
+```
+
+### 请求生命周期
+
+```
+HTTP Request
+  → GZipMiddleware → CORSMiddleware → security_headers_middleware
+  → api_router 路由匹配
+  → endpoint 函数（Depends 注入 db session + current_user）
+  → service 业务逻辑
+  → ORM 操作 → 数据库
+  ← JSON Response
 ```
 
 ---
@@ -86,159 +172,210 @@ curl http://localhost:8000/api/health
 
 ```
 dbmanager/
-├── AGENTS.md                      # 本文件（Agent 上下文）
-├── README.md                      # 项目说明
-├── docker-compose.yml             # Docker 部署
+├── AGENTS.md                    # 本文件
+├── README.md
+├── docker-compose.yml           # Docker 部署
 ├── .gitignore
 │
 ├── backend/
-│   ├── main.py                    # FastAPI 入口（含 sys.path 注入）
-│   ├── requirements.txt           # Python 依赖
-│   ├── init_db.sql                # 完整建表脚本（22 张表）
-│   ├── Dockerfile                 # 后端 Docker 镜像
-│   ├── .env.example               # 环境变量模板
+│   ├── main.py                  # ★ FastAPI 入口（sys.path 注入 + lifespan + 中间件）
+│   ├── requirements.txt         # Python 依赖（版本已锁定）
+│   ├── init_db.sql              # 完整建表脚本（22 张表）
+│   ├── start_prod.sh            # 生产启动脚本（多 Worker）
+│   ├── Dockerfile               # 后端 Docker
+│   ├── .env                     # 环境变量（不提交 git）
+│   ├── .env.example             # 环境变量模板
 │   │
-│   ├── api/v1/                    # API 路由层
-│   │   ├── router.py              # 路由注册（21 个模块）
-│   │   └── endpoints/             # 21 个 endpoint 文件
-│   │       ├── auth.py            # 认证（3 路由）
-│   │       ├── users.py           # 用户管理（7 路由）
-│   │       ├── instances.py       # 实例管理（10 路由）
-│   │       ├── connections.py     # 连接管理旧版（10 路由）
-│   │       ├── query.py           # SQL 查询（8 路由）
-│   │       ├── audit.py           # SQL 审计（3 路由）
-│   │       ├── permissions.py     # 权限管理（6 路由）
-│   │       ├── monitor.py         # 数据库监控（8 路由）
-│   │       ├── dashboard.py       # 监控大盘（3 路由）
-│   │       ├── knowledge.py       # 知识库（8 路由）
-│   │       ├── ops.py             # 运维管理（19 路由）
-│   │       ├── workflow.py        # SQL 工单（6 路由）
-│   │       ├── masking.py         # 数据脱敏（5 路由）
-│   │       ├── tablespace.py      # 表空间分析（2 路由）
-│   │       ├── lock.py            # 锁分析（2 路由）
-│   │       ├── scheduler.py       # 定时任务（7 路由）
-│   │       ├── ai.py              # AI SQL 助手（4 路由）
-│   │       ├── sensitive_data.py  # 敏感数据发现（2 路由）
-│   │       ├── backup.py          # 备份恢复（12 路由）
-│   │       └── alert.py           # 告警管理（占位路由）
+│   ├── api/v1/                  # API 路由层
+│   │   ├── router.py            # ★ 路由注册中心（20 个模块）
+│   │   └── endpoints/           # 20 个 endpoint 文件
+│   │       ├── auth.py          # 认证（3 路由）
+│   │       ├── users.py         # 用户管理（7 路由）
+│   │       ├── instances.py     # 实例管理（10 路由）
+│   │       ├── connections.py   # 连接管理旧版（10 路由，兼容保留）
+│   │       ├── query.py         # SQL 查询 + 收藏 + 导入导出（8 路由）
+│   │       ├── audit.py         # SQL 审计日志（3 路由）
+│   │       ├── permissions.py   # 权限管理（6 路由）
+│   │       ├── monitor.py       # 数据库监控（8 路由）
+│   │       ├── dashboard.py     # 监控大盘 ECharts（3 路由）
+│   │       ├── knowledge.py     # 知识库（8 路由）
+│   │       ├── ops.py           # 运维管理 DDL/归档/Binlog/复制/诊断（19 路由）
+│   │       ├── workflow.py      # SQL 工单审批（6 路由）
+│   │       ├── masking.py       # 数据脱敏（5 路由）
+│   │       ├── tablespace.py    # 表空间分析（2 路由）
+│   │       ├── lock.py          # 锁分析（2 路由）
+│   │       ├── scheduler.py     # 定时任务（7 路由）
+│   │       ├── ai.py            # AI SQL 助手（4 路由）
+│   │       ├── sensitive_data.py # 敏感数据发现（2 路由）
+│   │       ├── backup.py        # 备份恢复（12 路由）
+│   │       └── alert.py         # 告警管理（预留）
 │   │
-│   ├── models/                    # SQLAlchemy ORM（22 个模型）
-│   │   ├── user.py                # User
-│   │   ├── instance.py            # DbInstance, InstanceDatabase, InstanceTable
-│   │   ├── connection.py          # DbConnection
-│   │   ├── audit_log.py           # AuditLog
-│   │   ├── query_favorite.py      # QueryFavorite
-│   │   ├── slow_query.py          # SlowQuery
-│   │   ├── workflow.py            # SqlWorkflow
-│   │   ├── masking_rule.py        # MaskingRule
-│   │   ├── scheduled_task.py      # ScheduledTask, TaskExecution
-│   │   ├── alert.py               # AlertRule, AlertChannel, AlertHistory
-│   │   ├── backup.py              # BackupTask, ScheduledBackup
-│   │   ├── knowledge.py           # KbCategory, KbSection, KbArticle
-│   │   └── permission.py          # InstancePermission, UserInstanceAccess
-│   │
-│   ├── schemas/                   # Pydantic 请求/响应模型
-│   │   ├── user.py, instance.py, connection.py, query.py
-│   │   ├── audit.py, monitor.py, ops.py, dashboard.py
-│   │   ├── masking.py, workflow.py, permission.py
-│   │
-│   ├── services/                  # 业务逻辑层（30 个服务）
-│   │   ├── user_service.py        # 用户服务
-│   │   ├── instance_service.py    # 实例服务（含密码加密/解密）
-│   │   ├── connection_service.py  # 连接服务
-│   │   ├── knowledge_service.py   # 知识库服务
-│   │   ├── knowledge_seed_*.py    # 知识库种子数据（6 个数据库类型）
-│   │   ├── db_executor.py         # 多数据库执行器
-│   │   ├── scheduler_service.py   # APScheduler 定时任务
-│   │   ├── backup_service.py      # 备份恢复
-│   │   ├── masking_service.py     # 数据脱敏
-│   │   ├── sensitive_data_discovery.py  # 敏感数据扫描
-│   │   ├── ai_service.py          # AI SQL 生成
-│   │   ├── explain_service.py     # 执行计划分析
-│   │   ├── monitoring_service.py  # 监控数据采集
-│   │   ├── lock_service.py        # 锁分析
-│   │   ├── tablespace_service.py  # 表空间分析
-│   │   ├── ddl_service.py         # DDL 工具
-│   │   ├── archive_service.py     # 数据归档
-│   │   ├── binlog_service.py      # Binlog 解析
+│   ├── services/                # ★ 业务逻辑层（30 个文件）
+│   │   ├── db_executor.py       # ★ 多数据库执行器（MySQL/PG/MongoDB/Redis/CK/DM8）
+│   │   ├── user_service.py     # 用户服务
+│   │   ├── instance_service.py  # 实例管理（含密码加密/解密）
+│   │   ├── connection_service.py # 连接服务
+│   │   ├── monitor_service.py   # 监控数据采集（连接数/线程/缓冲池/慢查询/锁）
+│   │   ├── dashboard_service.py # 监控大盘聚合数据
+│   │   ├── knowledge_service.py # 知识库管理
+│   │   ├── knowledge_seed_mysql.py    # MySQL 知识种子（10 篇）
+│   │   ├── knowledge_seed_pg.py       # PostgreSQL 知识种子（7 篇）
+│   │   ├── knowledge_seed_mongo.py    # MongoDB 知识种子（14 篇）
+│   │   ├── knowledge_seed_oracle.py   # Oracle 知识种子（4 篇）
+│   │   ├── knowledge_seed_sqlserver.py # SQL Server 知识种子（4 篇）
+│   │   ├── knowledge_seed_others.py   # 其他 8 种数据库（各 4 篇）
+│   │   ├── ai_service.py       # AI SQL 生成（Ollama/OpenAI 兼容 + SSRF 防护）
+│   │   ├── explain_service.py  # 执行计划分析
+│   │   ├── workflow_service.py # 工单审批 + SQL 高危检测
+│   │   ├── masking_service.py  # 数据脱敏（内置规则 + 自定义正则 + ReDoS 防护）
+│   │   ├── scheduler_service.py # APScheduler 定时任务调度
+│   │   ├── backup_service.py   # 备份恢复（多数据库 + 路径遍历防护）
+│   │   ├── lock_service.py     # InnoDB 锁分析
+│   │   ├── tablespace_service.py # 表空间分析
+│   │   ├── ddl_service.py      # DDL 工具
+│   │   ├── archive_service.py  # 数据归档
+│   │   ├── binlog_service.py   # Binlog 解析
 │   │   ├── replication_service.py # 主从复制
-│   │   ├── workflow_service.py    # 工单审批
-│   │   ├── permission_service.py  # 权限管理
-│   │   ├── alert_service.py       # 告警服务
-│   │   ├── mysql_diagnostics.py   # MySQL 诊断
+│   │   ├── permission_service.py # 权限管理（禁止自审批）
+│   │   ├── sensitive_data_discovery.py # 敏感数据扫描
+│   │   ├── audit_service.py    # 审计日志
+│   │   ├── favorite_service.py # 收藏夹
+│   │   ├── mysql_diagnostics.py # MySQL 诊断
+│   │   ├── alert_service.py    # 告警服务
 │   │   └── ...
 │   │
-│   ├── core/                      # 核心配置
-│   │   ├── config.py              # Pydantic Settings
-│   │   ├── security.py            # JWT Token 生成/验证
-│   │   ├── encryption.py          # AES 密码加密/解密
-│   │   └── logger.py              # Loguru 日志配置
+│   ├── models/                  # SQLAlchemy ORM（14 文件, 22 张表）
+│   │   ├── user.py             # User
+│   │   ├── instance.py         # DbInstance, InstanceDatabase, InstanceTable
+│   │   ├── connection.py       # DbConnection
+│   │   ├── audit_log.py        # AuditLog
+│   │   ├── query_favorite.py   # QueryFavorite
+│   │   ├── slow_query.py       # SlowQuery
+│   │   ├── workflow.py         # SqlWorkflow
+│   │   ├── masking_rule.py     # MaskingRule
+│   │   ├── scheduled_task.py   # ScheduledTask, TaskExecution
+│   │   ├── alert.py            # AlertRule, AlertChannel, AlertHistory
+│   │   ├── backup.py           # BackupTask, ScheduledBackup
+│   │   ├── knowledge.py        # KbCategory, KbSection, KbArticle
+│   │   └── permission.py       # InstancePermission, UserInstanceAccess
+│   │
+│   ├── schemas/                 # Pydantic 请求/响应模型（11 文件）
+│   │   ├── user.py             # UserCreate/Update/Response/Token/LoginRequest
+│   │   ├── instance.py         # InstanceCreate/Update/Response
+│   │   ├── connection.py       # ConnectionCreate/Update/Response/TestResult
+│   │   ├── query.py            # QueryRequest/Response
+│   │   ├── monitor.py          # MonitorOverview/Process/Session/SlowQuery/...
+│   │   ├── ops.py              # DDL/Binlog/Replication/Diagnostics schemas
+│   │   ├── dashboard.py        # DashboardStats
+│   │   ├── masking.py          # MaskingRuleCreate/Update/Response
+│   │   ├── workflow.py         # WorkflowCreate/Update/Response
+│   │   ├── permission.py       # PermissionApply/Approve/Response
+│   │   └── audit.py            # AuditLogResponse
+│   │
+│   ├── core/                    # 核心基础设施
+│   │   ├── config.py           # ★ Pydantic Settings（.env + 默认值 + 启动检查）
+│   │   ├── security.py         # ★ JWT 生成/验证 + 密码哈希 + Token 黑名单 + 登录限流
+│   │   ├── encryption.py       # Fernet 对称加密（数据库密码加密存储）
+│   │   └── logger.py           # Loguru 日志配置
 │   │
 │   ├── db/
-│   │   └── database.py            # SQLAlchemy async engine + session
+│   │   └── database.py         # ★ SQLAlchemy async engine（连接池 20+30）+ session + init_db
 │   │
-│   └── venv/                      # Python 虚拟环境
+│   └── logs/                    # 运行日志目录
 │
 ├── frontend/
 │   ├── src/
-│   │   ├── main.ts                # Vue 入口
-│   │   ├── App.vue                # 根组件
-│   │   ├── index.css              # Tailwind CSS 入口
+│   │   ├── main.ts             # Vue 3 入口（Pinia + Router + FontAwesome）
+│   │   ├── App.vue             # 根组件（<router-view />）
+│   │   ├── index.css           # ★ Tailwind CSS v4 入口（@import "tailwindcss"）
 │   │   │
-│   │   ├── router/index.ts        # Vue Router（24 条路由）
+│   │   ├── router/
+│   │   │   └── index.ts        # ★ Vue Router（22 条路由 + beforeEach 守卫）
 │   │   │
-│   │   ├── stores/                # Pinia 状态管理
-│   │   │   ├── auth.ts            # 认证状态（JWT）
-│   │   │   ├── connections.ts     # 连接/实例状态
-│   │   │   ├── instances.ts       # 实例列表
-│   │   │   └── tabs.ts            # 标签页管理
+│   │   ├── stores/             # Pinia 状态管理
+│   │   │   ├── auth.ts         # 认证（login/logout/loadFromStorage + isLoggedIn）
+│   │   │   ├── connections.ts  # 连接列表状态
+│   │   │   ├── instances.ts    # 实例列表状态
+│   │   │   └── tabs.ts         # 查询标签页管理
 │   │   │
-│   │   ├── api/                   # Axios API 封装（13 个文件）
-│   │   │   ├── http.ts            # Axios 实例 + interceptor
-│   │   │   ├── index.ts           # 聚合导出
-│   │   │   ├── instance.ts        # 实例 API
-│   │   │   ├── dashboard.ts       # 监控大盘 API
-│   │   │   ├── ops.ts             # 运维 API（17 个函数）
-│   │   │   ├── tablespace.ts      # 表空间 API
-│   │   │   ├── monitor.ts         # 监控 API（7 个函数）
-│   │   │   ├── workflow.ts        # 工单 API
-│   │   │   ├── knowledge.ts       # 知识库 API
-│   │   │   ├── backup.ts          # 备份 API
-│   │   │   ├── alert.ts           # 告警 API
-│   │   │   ├── explain.ts         # 执行计划 API
-│   │   │   └── sensitiveData.ts   # 敏感数据 API
+│   │   ├── api/                # ★ API 请求层（13 文件）
+│   │   │   ├── http.ts         # ★ Axios 实例（baseURL=/api/v1, interceptor 解包 response.data）
+│   │   │   ├── index.ts        # 聚合导出（auth、connection、query、audit、user）
+│   │   │   ├── instance.ts     # 实例 CRUD + 测试 + 元数据加载
+│   │   │   ├── ops.ts          # 运维 API（DDL/归档/Binlog/复制/诊断/锁/表空间）
+│   │   │   ├── monitor.ts      # 监控 API（概览/进程/会话/慢查询/锁/死锁/诊断）
+│   │   │   ├── dashboard.ts    # 大盘实时数据
+│   │   │   ├── tablespace.ts   # 表空间分析
+│   │   │   ├── workflow.ts     # 工单审批
+│   │   │   ├── knowledge.ts    # 知识库
+│   │   │   ├── backup.ts       # 备份恢复
+│   │   │   ├── alert.ts        # 告警
+│   │   │   ├── explain.ts      # 执行计划
+│   │   │   └── sensitiveData.ts # 敏感数据发现
 │   │   │
-│   │   ├── views/                 # 页面组件（40 个 .vue 文件）
-│   │   │   ├── auth/LoginView.vue
-│   │   │   ├── workspace/WorkspaceLayout.vue    # 主布局（含导航栏）
-│   │   │   ├── query/QueryView.vue, ExplainView.vue, FavoritesSidebar.vue, SaveFavoriteModal.vue
-│   │   │   ├── connections/InstancesView.vue, ConnectionsView.vue, InstanceFormModal.vue, ConnectionFormModal.vue
-│   │   │   ├── data-browser/DataBrowserView.vue, DataEditModal.vue
-│   │   │   ├── import-export/ImportView.vue, ExportView.vue, ImportExportView.vue
-│   │   │   ├── audit/AuditView.vue
-│   │   │   ├── users/UsersView.vue, PermissionsView.vue, ApplyPermissionModal.vue
-│   │   │   ├── monitor/MonitorView.vue, DashboardView.vue
-│   │   │   ├── ops/OpsLayout.vue, DDLView.vue, ArchiveView.vue, BinlogView.vue
-│   │   │   │       ReplicationView.vue, TablespaceView.vue, LockAnalysisView.vue
-│   │   │   │       BackupView.vue, DiagnosticsView.vue, AlertView.vue
-│   │   │   ├── knowledge/KnowledgeView.vue
-│   │   │   ├── workflow/WorkflowView.vue, WorkflowDetail.vue
-│   │   │   ├── masking/MaskingRulesView.vue, SensitiveDataDiscoveryView.vue
-│   │   │   ├── scheduler/SchedulerView.vue
-│   │   │   ├── ai/AIAssistantView.vue, SQLOptimizerView.vue
-│   │   │   └── common/ConfirmModal.vue
+│   │   ├── views/              # 页面组件（40 个 .vue, 13 子目录）
+│   │   │   ├── workspace/WorkspaceLayout.vue   # ★ 主布局（导航栏 + <router-view />）
+│   │   │   ├── auth/LoginView.vue              # 登录页
+│   │   │   ├── query/                          # SQL 查询（核心功能）
+│   │   │   │   ├── QueryView.vue               # ★ 查询编辑器（Monaco + 多标签 + 高危拦截）
+│   │   │   │   ├── ExplainView.vue             # 执行计划可视化
+│   │   │   │   ├── FavoritesSidebar.vue        # 收藏夹侧边栏
+│   │   │   │   └── SaveFavoriteModal.vue       # 保存收藏弹窗
+│   │   │   ├── connections/                     # 实例/连接管理
+│   │   │   │   ├── InstancesView.vue           # 实例列表（12 种数据库）
+│   │   │   │   ├── InstanceFormModal.vue       # 实例表单弹窗
+│   │   │   │   ├── ConnectionsView.vue         # 连接管理（旧版兼容）
+│   │   │   │   └── ConnectionFormModal.vue     # 连接表单弹窗
+│   │   │   ├── data-browser/                    # 数据浏览
+│   │   │   │   ├── DataBrowserView.vue         # 数据/结构/索引三视图 + 行级编辑
+│   │   │   │   └── DataEditModal.vue           # 数据编辑弹窗
+│   │   │   ├── import-export/                   # 导入导出
+│   │   │   │   ├── ImportView.vue              # CSV/JSON 导入
+│   │   │   │   ├── ExportView.vue              # CSV/JSON 导出
+│   │   │   │   └── ImportExportView.vue        # 兼容旧链接
+│   │   │   ├── monitor/                         # 监控
+│   │   │   │   ├── MonitorView.vue             # 数据库实时监控（进程/会话/慢查询/锁）
+│   │   │   │   └── DashboardView.vue           # 监控大盘（ECharts 实时折线图）
+│   │   │   ├── ops/                             # 运维管理（10 个页面）
+│   │   │   │   ├── OpsLayout.vue               # 运维布局容器（Tab 切换）
+│   │   │   │   ├── DDLView.vue                 # DDL 工具
+│   │   │   │   ├── ArchiveView.vue             # 数据归档
+│   │   │   │   ├── BinlogView.vue              # Binlog 解析
+│   │   │   │   ├── ReplicationView.vue         # 主从复制
+│   │   │   │   ├── TablespaceView.vue          # 表空间分析
+│   │   │   │   ├── LockAnalysisView.vue        # 锁分析
+│   │   │   │   ├── BackupView.vue              # 备份恢复
+│   │   │   │   ├── DiagnosticsView.vue         # 智能诊断
+│   │   │   │   └── AlertView.vue               # 告警管理
+│   │   │   ├── ai/                              # AI 功能
+│   │   │   │   ├── AIAssistantView.vue         # AI SQL 助手（多轮对话）
+│   │   │   │   └── SQLOptimizerView.vue        # SQL 优化器（AI + EXPLAIN）
+│   │   │   ├── workflow/                        # 工单审批
+│   │   │   │   ├── WorkflowView.vue            # 工单列表
+│   │   │   │   └── WorkflowDetail.vue          # 工单详情
+│   │   │   ├── masking/                         # 数据脱敏
+│   │   │   │   ├── MaskingRulesView.vue        # 脱敏规则
+│   │   │   │   └── SensitiveDataDiscoveryView.vue # 敏感数据发现
+│   │   │   ├── scheduler/SchedulerView.vue     # 定时任务
+│   │   │   ├── knowledge/KnowledgeView.vue     # 数据库知识库
+│   │   │   ├── audit/AuditView.vue             # SQL 审计日志
+│   │   │   ├── users/                           # 用户权限
+│   │   │   │   ├── UsersView.vue               # 用户管理
+│   │   │   │   ├── PermissionsView.vue         # 权限管理
+│   │   │   │   └── ApplyPermissionModal.vue    # 权限申请弹窗
+│   │   │   └── common/ConfirmModal.vue         # 通用确认弹窗
 │   │   │
-│   │   ├── components/            # 可复用组件
-│   │   │   ├── editor/MonacoSQLEditor.vue   # Monaco SQL 编辑器
-│   │   │   ├── data/QueryResultTable.vue     # 查询结果表格
-│   │   │   ├── layout/ConnectionSidebar.vue  # 连接侧边栏
-│   │   │   └── common/                        # 通用组件
+│   │   ├── components/         # 可复用组件
+│   │   │   ├── editor/MonacoSQLEditor.vue      # Monaco SQL 编辑器（语法高亮 + 补全）
+│   │   │   ├── data/QueryResultTable.vue       # 查询结果表格
+│   │   │   └── layout/ConnectionSidebar.vue    # 连接侧边栏
 │   │   │
-│   │   ├── composables/           # Vue Composables
-│   │   ├── types/index.ts         # TypeScript 类型定义
-│   │   └── utils/                 # 工具函数
+│   │   └── types/index.ts     # TypeScript 类型定义
 │   │
-│   └── package.json
+│   ├── vite.config.ts
+│   ├── tsconfig.json
+│   ├── package.json
+│   └── Dockerfile
 │
 └── .git/
 ```
@@ -254,60 +391,71 @@ dbmanager/
 #### 1. 后端开发规则
 
 - **入口文件**：`backend/main.py`，使用 `uvicorn main:app` 启动
-- **工作目录**：必须从 `dbmanager/backend/` 目录运行（`main.py` 自动注入 `sys.path`）
-- **导入方式**：使用绝对导入 `from api.v1.endpoints.xxx import ...`，`main.py` 已通过 `sys.path.insert` 确保 `backend/` 在搜索路径中
-- **包结构**：`api/`、`services/`、`models/`、`schemas/`、`core/`、`db/` 均为 Python 包（含 `__init__.py`）
-- **密码加密/解密**：使用 `InstanceService.get_decrypted_password(instance)` 获取实例密码，不要直接读取 `instance.password`
-- **数据库依赖注入**：使用 `get_db()` 获取 async session，使用 `get_current_user()` 获取当前用户
-- **新增 API**：在 `api/v1/endpoints/` 下创建文件，然后在 `api/v1/router.py` 中注册
+- **sys.path 注入**：`main.py` 第 6-8 行动态将 `backend/` 加入 `sys.path`，可以从任意目录启动
+- **导入方式**：endpoints 中使用绝对导入 `from services.xxx import ...`，router.py 使用相对导入 `from .endpoints import xxx`
+- **密码解密**：使用 `InstanceService.get_decrypted_password(instance)` 获取实例密码，**不要**直接读取 `instance.password`
+- **依赖注入**：
+  - `db: AsyncSession = Depends(get_db)` 获取数据库 session
+  - `current_user = Depends(get_current_user)` 获取当前用户
+  - `current_admin = Depends(get_current_admin)` 获取管理员用户
+- **新增 API 流程**：`endpoints/xxx.py` → `router.py` 注册 → `schemas/xxx.py` 定义请求/响应模型 → `services/xxx_service.py` 编写逻辑
+- **新增 ORM 模型**：在 `models/xxx.py` 中定义，继承 `db.database.Base`，同时在 `init_db.sql` 中添加建表语句
 
 #### 2. 前端开发规则
 
-- **UI 框架**：Tailwind CSS v4（不要使用 Element Plus 或其他 UI 库）
-- **CSS 入口**：使用 `@import "tailwindcss"` 而非旧版 `@tailwind` directives
-- **状态管理**：Pinia（`stores/auth.ts` 等）
-- **HTTP 请求**：Axios（`api/http.ts`），interceptor 已将 `response.data` 解包
-  - **重要**：API 文件中返回的是 `axios response`，视图层直接使用 `res` 而非 `res.data`
-  - 例如：`const res = await opsApi.getDDL(instance_id)` → `res` 已经是数据对象
-- **JWT Token**：前端使用 `jwtDecode`（jwt-decode 4.x 命名导出：`import { jwtDecode } from 'jwt-decode'`）
-- **路由守卫**：`router/index.ts` 中的 `beforeEach` 检查 `auth.isLoggedIn`
+- **UI 框架**：Tailwind CSS v4（**禁止**使用 Element Plus）
+- **CSS 入口**：`@import "tailwindcss"`（v4 语法，不用旧版 `@tailwind` directives）
+- **HTTP 请求**：`api/http.ts` 封装 Axios，**interceptor 已自动解包 `response.data`**
+  - API 文件返回的是**已解包的数据**（即后端 JSON 对象），视图层直接用 `res`，**不要**再用 `res.data`
+  - **反面教材**：`.then((res: any) => res.data)` 会导致取到 `undefined`
+- **JWT Token**：`jwt-decode` 4.x 命名导出 `import { jwtDecode } from 'jwt-decode'`
+- **路由守卫**：`router/index.ts` 的 `beforeEach` 检查 `auth.isLoggedIn`
 - **导航栏**：`WorkspaceLayout.vue` 使用 `<Teleport to="body">` 解决 `overflow-hidden` 裁切问题
-- **新增页面**：在 `views/` 下创建组件，在 `router/index.ts` 注册路由
+- **新增页面**：`views/xxx/XxxView.vue` + `router/index.ts` 注册 + `api/xxx.ts`（如需后端接口）
 
 #### 3. 多数据库执行器（db_executor.py）
 
-- `MySQLExecutor`：使用 aiomysql，支持 MySQL/TiDB/OceanBase/StarRocks/Doris
-- `PostgreSQLExecutor`：使用 asyncpg，支持 PostgreSQL/Greenplum/openGauss
-- `MongoDBExecutor`：使用 motor
-- `RedisExecutor`：使用 aioredis
-- `ClickHouseExecutor`：使用 aiohttp HTTP 协议（FORMAT JSONCompact）
-- `DM8Executor`：使用 dmPython（可选依赖，未安装返回友好错误）
+| 执行器 | 驱动 | 适用数据库 |
+|--------|------|-----------|
+| `MySQLExecutor` | aiomysql | MySQL, TiDB, OceanBase, StarRocks, Doris |
+| `PostgreSQLExecutor` | asyncpg | PostgreSQL, Greenplum, openGauss |
+| `MongoDBExecutor` | motor | MongoDB |
+| `RedisExecutor` | redis-py | Redis |
+| `ClickHouseExecutor` | aiohttp | ClickHouse（HTTP 协议, FORMAT JSONCompact） |
+| `DM8Executor` | dmPython | 达梦 DM8（可选依赖） |
 
-#### 4. 测试规则
+#### 4. 安全规则（重要）
 
-- 后端测试脚本：`backend/run_api_test.py`（50 个用例覆盖 24 个模块）
-- 测试前确保后端服务运行于 `localhost:8000`
-- 默认账号 `admin/Admin@123456` 获取 JWT Token
-- 部分模块（运维/备份/锁分析等）需要真实数据库实例，测试环境可能失败
+- **认证**：所有 API 都需要 JWT Bearer Token（除 `/auth/login` 和 `/api/health`）
+- **IDOR 防护**：非 admin 用户操作实例时，必须校验 `instance.created_by == current_user.id`
+- **SQL 审批**：高危 SQL（DROP/TRUNCATE/DELETE 全表/ALTER）必须走工单审批
+- **自审批防护**：工单审批和权限审批中，禁止 `applicant_id == current_user.id`
+- **Redis 危险命令**：`query.py` 中会过滤 FLUSHDB/FLUSHALL/CONFIG/EVAL 等命令
+- **SSRF 防护**：`ai_service.py` 中校验 AI 接口 URL，禁止内网地址
+- **登录限流**：基于 IP 的 5 次/5 分钟限流，超限锁定 15 分钟
+- **密码复杂度**：至少 8 位 + 大小写 + 数字 + 特殊字符
+- **错误脱敏**：生产环境隐藏内部错误详情，统一返回 "服务器内部错误"
 
 #### 5. Git 提交规范
 
 - 远程仓库：`git@gitee.com:xftmfbee/dbmanager.git`（main 分支）
-- 提交前确保后端可正常启动（`python -m py_compile main.py` 验证语法）
-- 前端确保 `npm run build` 无 TypeScript 错误
+- 提交前验证：`python -m py_compile main.py`（后端语法）+ `npm run build`（前端编译）
+- 提交格式：`feat:` / `fix:` / `refactor:` / `docs:` + 简要描述
 
 ### 常见修改场景
 
 | 场景 | 涉及文件 |
 |------|---------|
-| 新增 API 端点 | `api/v1/endpoints/xxx.py` + `api/v1/router.py` + `schemas/xxx.py` |
+| 新增 API 端点 | `endpoints/xxx.py` + `router.py` + `schemas/xxx.py` + `services/xxx_service.py` |
 | 新增前端页面 | `views/xxx/XxxView.vue` + `router/index.ts` + `api/xxx.ts` |
-| 新增数据库表 | `models/xxx.py` + `init_db.sql`（手动同步） |
-| 新增知识库文档 | `services/knowledge_seed_xxx.py`（直接 SQL INSERT） |
-| 新增 ORM 模型 | `models/xxx.py`（继承 `Base`） |
-| 新增定时任务功能 | `services/scheduler_service.py`（APScheduler） |
-| 新增数据脱敏规则 | `schemas/masking.py` + `services/masking_service.py` |
-| 新增监控指标 | `services/monitor_service.py` + `schemas/monitor.py` |
+| 新增数据库表 | `models/xxx.py`（继承 Base）+ `init_db.sql` |
+| 新增知识库文档 | `services/knowledge_seed_xxx.py`（SQL INSERT） |
+| 新增脱敏规则 | `schemas/masking.py` + `services/masking_service.py` |
+| 新增监控指标 | `services/monitor_service.py` + `schemas/monitor.py` + `endpoints/monitor.py` |
+| 新增定时任务 | `services/scheduler_service.py`（APScheduler） |
+| 修改连接池参数 | `db/database.py`（create_async_engine 参数） |
+| 修改 CORS 域名 | `.env` 中 `BACKEND_CORS_ORIGINS` |
+| 修改 AI 接口 | `services/ai_service.py`（URL/并发/超时/SSRF） |
 
 ---
 
@@ -317,14 +465,14 @@ dbmanager/
 
 | 规范 | 说明 |
 |------|------|
-| 密码哈希 | `hashlib.pbkdf2_hmac`（不用 passlib/bcrypt，Python 3.9 不兼容） |
+| 密码哈希 | `hashlib.pbkdf2_hmac('sha256', ..., 260000)` — **不用** passlib/bcrypt（Python 3.9 不兼容） |
+| 密码加密存储 | `core/encryption.py` — Fernet 对称加密，密钥从 `settings.ENCRYPTION_KEY` |
 | Pydantic v2 | `Optional[Any]` 替代 `Optional[Union[...]]`，`pattern=` 替代 `regex=` |
-| SQLAlchemy 2.0 | 使用 `select()` 替代旧版 `Query`，async session |
+| SQLAlchemy 2.0 | 使用 `select()` 替代旧版 `Query`，`async session` |
 | 异步 ORM | 对象转 Pydantic 前先 `await db.refresh(obj)` |
-| JWT | `python-jose[cryptography]`，Token 必须包含 `sub` 字段（用户ID） |
-| 邮箱校验 | `pydantic[email]`，默认管理员邮箱 `admin@dbmanager.com` |
+| JWT | `python-jose[cryptography]`，Token **必须包含 `sub` 字段**（用户 ID）+ `type` 字段（access/refresh） |
 | 日志 | `loguru`，日志目录 `backend/logs/` |
-| 密码加密存储 | `core/encryption.py`，AES 加密，密钥从 `settings.ENCRYPTION_KEY` 读取 |
+| 依赖版本 | `requirements.txt` 中所有版本已锁定（无 `>=`），pymysql 必须 `<2.0` |
 
 ### 前端（TypeScript + Vue 3）
 
@@ -332,33 +480,31 @@ dbmanager/
 |------|------|
 | Tailwind CSS v4 | `@import "tailwindcss"` 替代旧 directives |
 | JWT 解码 | `import { jwtDecode } from 'jwt-decode'`（4.x 命名导出） |
-| API 层 | Axios interceptor 已解包 `response.data`，视图直接用 `res` |
+| API 层 | ** interceptor 已解包**，视图直接用 `res`，**不要** `res.data` |
 | 图标 | `lucide-vue-next` |
 | 图表 | `echarts` + `vue-echarts` |
-| 编辑器 | `@monaco-editor/react` → 实际使用 `@guolao/vue-monaco-editor` |
-| 路由模式 | `createWebHistory()`（HTML5 History 模式） |
+| 编辑器 | `@guolao/vue-monaco-editor` |
+| 路由模式 | `createWebHistory()`（HTML5 History） |
+| 状态管理 | Pinia（`stores/auth.ts` 为核心） |
 
-### 关键字段名（容易混淆）
+### 易混淆字段
 
 | 位置 | 正确字段 | 错误字段 |
 |------|---------|---------|
-| orders 表（美容美发） | `paid_amount`, `order_status` | ~~actual_amount~~, ~~status~~ |
-| appointments 表 | `appointment_date` | ~~scheduled_at~~ |
-| 系统配置表 | `system_configs`（键 `config_key`） | ~~system_settings~~ |
-| order_items 表 | `item_id` | ~~service_id~~ |
-| ORM 模型类 | `DbInstance`（导入为 `DBInstance`） | ~~DBInstance~~ 直接使用 |
+| ORM 模型类 | `DbInstance` | 直接用 `DBInstance` |
 | User 模型状态 | `deleted_at`（TIMESTAMP）+ `status`（字符串） | ~~is_deleted~~, ~~is_active~~ |
+| User 模型属性 | `is_active`（计算属性，非数据库列） | 数据库中无此列 |
 
 ---
 
 ## 支持的数据库类型
 
-| 数据库 | 连接协议 | 默认端口 | 备注 |
-|--------|----------|---------|------|
+| 数据库 | 驱动 | 默认端口 | 备注 |
+|--------|------|---------|------|
 | MySQL | aiomysql | 3306 | 5.7 / 8.0 / 9.0 |
-| PostgreSQL | asyncpg | 5432 | 标准连接 |
+| PostgreSQL | asyncpg | 5432 | |
 | MongoDB | motor | 27017 | 副本集 / 分片集群 |
-| Redis | aioredis | 6379 | 单机 / 集群 |
+| Redis | redis-py | 6379 | 单机 / 集群 |
 | TiDB | aiomysql | 4000 | 复用 MySQL 驱动 |
 | OceanBase | aiomysql | 2881 | 复用 MySQL 驱动 |
 | openGauss | asyncpg | 5432 | 复用 PG 驱动 |
@@ -366,100 +512,109 @@ dbmanager/
 | StarRocks | aiomysql | 9030 | 复用 MySQL 驱动 |
 | Doris | aiomysql | 9030 | 复用 MySQL 驱动 |
 | Greenplum | asyncpg | 5432 | 复用 PG 驱动 |
-| 达梦 DM8 | dmPython | 5236 | 需安装 dmPython，未安装返回友好错误 |
+| 达梦 DM8 | dmPython | 5236 | 可选依赖，未安装返回友好错误 |
 
 ---
 
 ## 功能模块详解
 
-### 1. 认证与用户管理
+### 1. 认证与安全
 
-- **JWT 登录认证**：HS256 Token，access_token 有效期 24h（可配置）
-- **用户角色**：`admin`（管理员）/ `user`（普通用户）/ `readonly`（只读用户）
-- **密码哈希**：hashlib.pbkdf2_hmac（兼容 Python 3.9）
-- **用户 CRUD**：管理员可创建、编辑、删除、重置密码
+- JWT 认证：HS256 签名，access_token（24h）+ refresh_token（7d）
+- Token 黑名单：登出时加入，防止 Token 被复用
+- Token Rotation：刷新时旧 refresh_token 立即失效
+- 登录限流：5 次/5 分钟，超限锁定 15 分钟
+- 密码策略：PBKDF2-SHA256（260000 次迭代），复杂度校验
+- 用户角色：`admin`（管理员）/ `user`（普通用户）/ `readonly`（只读）
 
 ### 2. 实例管理
 
 路由：`/instances`
 
-- 添加 / 编辑 / 删除数据库实例（12 种数据库类型）
-- 测试连接（在线状态检测）
-- 一键加载元数据（自动同步库名、表名）
-- 每个实例可设置默认返回记录数限制（默认 200 条）
-- 实例信息：主机 / 端口 / 用户名 / 密码（AES 加密存储）/ 标签 / 描述
+- 12 种数据库类型，CRUD + 连接测试 + 元数据加载
+- 密码 Fernet 加密存储，运行时解密
+- 每个实例可设置默认返回记录数限制（默认 200）
+- IDOR 防护：非 admin 只能操作自己创建的实例
 
 ### 3. SQL 查询编辑器
 
 路由：`/query`
 
-- Monaco Editor 集成（语法高亮 / 智能补全）
-- 多标签页支持
-- 实例 + 数据库切换
-- 查询结果分页展示
-- 高危 SQL 拦截（EXPLAIN 预估影响行数超阈值 -> 强制走工单审批）
+- Monaco Editor（语法高亮 / 智能补全 / 多标签页）
+- 高危 SQL 拦截（EXPLAIN 预估影响行数 > 阈值 → 强制走工单）
 - SQL 收藏夹（后端持久化 + 侧边栏）
+- 查询结果分页 + 导出 CSV/JSON
+- Redis 危险命令过滤（FLUSHDB/FLUSHALL/CONFIG/EVAL 等）
+- 错误信息脱敏（生产环境隐藏 SQL 详情和数据库错误）
 
-### 4. 数据可视化浏览
+### 4. 数据浏览
 
 路由：`/data-browser`
 
-- 数据视图（表格展示）+ 结构视图（字段/类型/约束）+ 索引视图
+- 三视图：数据（表格）/ 结构（字段信息）/ 索引
 - 行级在线编辑（INSERT / UPDATE / DELETE，主键检测）
 
-### 5. 数据导入导出
+### 5. 导入导出
 
 路由：`/import`、`/export`
 
-- 支持格式：CSV、JSON
+- CSV / JSON 格式
 - 导出：自定义分隔符、编码、字段选择
-- 导入：预览前 N 行、列映射、错误报告
+- 导入：预览前 N 行、列映射
+- 导入表名/数据库名正则校验，文件大小 10MB 限制
 
-### 6. SQL 工单审批流
+### 6. SQL 工单审批
 
 路由：`/workflow`
 
-- 高危 SQL 自动识别（DROP / TRUNCATE / DELETE 全表 / ALTER 等）
-- 提交审批 -> 审批人审核 -> 执行 / 拒绝
-- 工单状态跟踪（pending / approved / rejected / executed）
+- 高危 SQL 自动识别（DROP / TRUNCATE / DELETE 全表 / ALTER）
+- SQL 规范化检测（去注释/大小写），绕过审批防护
+- 禁止自审批（applicant_id == current_user.id 拒绝）
+- 状态流转：pending → approved → executed / rejected
 
 ### 7. 数据脱敏
 
-路由：`/masking`
+路由：`/masking`、`/sensitive-data`
 
 - 内置规则：手机号 / 邮箱 / 身份证 / 银行卡 / 自定义正则
 - 查询结果自动脱敏
-- 敏感数据发现（自动扫描库中疑似敏感字段）
+- 敏感数据发现（扫描库中疑似敏感字段）
+- ReDoS 防护（嵌套量词检测 + 输入长度限制）
 
-### 8. 监控大盘
+### 8. 监控体系
 
-路由：`/monitor`、`/monitor-dashboard`
-
-- ECharts 实时折线图：QPS / 连接数 / 缓冲池命中率 / 锁等待
-- 告警规则配置（阈值告警）
-- 告警历史查询
+| 页面 | 路由 | 说明 |
+|------|------|------|
+| 数据库监控 | `/monitor` | 实时进程/会话/慢查询/锁/死锁/MySQL 诊断 |
+| 监控大盘 | `/monitor-dashboard` | ECharts 实时 QPS/连接数/缓冲池/锁等待 |
+| 智能诊断 | `/diagnostics` | MySQL 性能一键诊断 + 问题分类建议 |
+| 表空间 | `/ops` (Tab) | Top-N 大表/碎片率/优化建议 |
+| 锁分析 | `/ops` (Tab) | InnoDB 锁等待链/死锁检测/KILL 会话 |
 
 ### 9. 运维管理（OpsLayout）
 
-路由：`/ops`（多 Tab）
+路由：`/ops`（多 Tab 容器）
 
-| Tab | 功能 |
+| Tab | 说明 |
 |-----|------|
-| DDL 工具 | 在线 DDL 执行（ALTER TABLE / CREATE INDEX） |
-| 归档 | 数据归档（按条件迁移历史数据） |
-| Binlog 解析 | MySQL Binlog 实时解析（pymysqlreplication） |
-| 主从复制 | 主从状态查看 / 延迟监控 |
-| 表空间分析 | Top-N 大表 / 碎片率 / 优化建议 |
-| 锁分析 | InnoDB 锁等待链 / 死锁检测 / KILL 会话 |
+| DDL 工具 | 在线 DDL 执行 |
+| 归档 | 按条件归档历史数据 |
+| Binlog 解析 | MySQL Binlog 实时解析 |
+| 主从复制 | 主从状态 + 延迟监控 |
+| 表空间 | Top-N 大表 + 碎片率 |
+| 锁分析 | 锁等待链 + 死锁 + KILL |
+| 备份 | 备份恢复（独立页面 `/backup`） |
+| 诊断 | MySQL 诊断（独立页面 `/diagnostics`） |
+| 告警 | 告警规则配置 + 历史查询 |
 
 ### 10. 备份恢复
 
 路由：`/backup`
 
-- 手动备份（全库 / 单库）
-- 备份历史 + 备份文件管理
-- 定时备份（Cron + APScheduler + 自动清理）
-- 多数据库支持：MySQL/PG/MongoDB/Redis/ClickHouse/DM8
+- 手动备份（全库 / 单库）+ 恢复
+- 定时备份（Cron + 自动清理）
+- 多数据库：MySQL / PG / MongoDB / Redis / ClickHouse / DM8
+- 路径遍历防护 + 命令注入防护（全部 `subprocess.run([...])` 列表参数）
 
 ### 11. 任务调度
 
@@ -467,7 +622,8 @@ dbmanager/
 
 - APScheduler 后端驱动
 - Cron 表达式定时 SQL 任务
-- 任务执行历史（成功/失败/耗时/影响行数）
+- 执行历史（成功/失败/耗时/影响行数）
+- 高危 SQL 拦截（定时任务也需通过审批）
 
 ### 12. AI SQL 助手
 
@@ -475,64 +631,53 @@ dbmanager/
 
 - 多轮对话生成 SQL
 - 支持 Ollama 本地模型 + OpenAI 兼容 API
-- SQL 执行计划可视化（EXPLAIN 树形 + 颜色标注）
-- AI 自动分析（索引建议 / SQL 改写）
+- SSRF 防护（禁止内网地址，端口白名单）
+- 并发控制（Semaphore 限制，默认 5 并发）
+- 请求超时（默认 60s）+ 前端 AbortController 90s 超时
+- SQL 执行计划可视化 + AI 自动分析（索引建议 / SQL 改写）
 
-### 13. SQL 审计日志
-
-路由：`/audit`
-
-- 所有 SQL 执行记录 + 统计卡片 + 多条件过滤
-
-### 14. 权限管理
-
-路由：`/permissions`
-
-- 用户申请（实例 + 多选数据库）
-- 管理员审批工作流
-- 权限撤销
-
-### 15. 数据库知识库
+### 13. 知识库
 
 路由：`/knowledge`
 
-- **66+ 篇内置文档**，覆盖 14 种数据库
+- 66+ 篇内置文档，覆盖 14 种数据库
 - 4 大分类：安装部署 / 日常管理 / SQL 参考 / 监控巡检
 - 全文搜索
 
 | 数据库 | 文档数 | 说明 |
 |--------|--------|------|
-| MySQL | 10 篇 | 5.7/8.0/9.0 安装、MGR、主从GTID、版本差异、Prometheus监控 |
-| PostgreSQL | 7 篇 | 安装/管理/SQL/监控 + 高可用/复制/常用插件 |
+| MySQL | 10 篇 | 5.7/8.0/9.0 安装、MGR、主从 GTID、版本差异、Prometheus |
+| PostgreSQL | 7 篇 | 安装/管理/SQL/监控 + 高可用/复制/插件 |
 | MongoDB | 14 篇 | 安装/管理/SQL/监控全覆盖 |
-| Redis | 4 篇 | |
-| ClickHouse | 4 篇 | |
-| TiDB | 4 篇 | |
-| OceanBase | 4 篇 | |
-| openGauss | 4 篇 | |
+| Redis | 4 篇 | 安装/管理/SQL/监控 |
 | Oracle | 4 篇 | 含 RAC/DataGuard/RMAN/PDB |
 | SQL Server | 4 篇 | |
-| StarRocks | 4 篇 | |
-| Doris | 4 篇 | |
-| Greenplum | 4 篇 | |
-| 达梦 DM8 | 4 篇 | |
+| ClickHouse/TiDB/OceanBase/openGauss/StarRocks/Doris/Greenplum/DM8 | 各 4 篇 | |
 
-### 16. 智能诊断
+### 14. 权限管理
 
-路由：`/diagnostics`
+路由：`/permissions`
 
-- MySQL 性能一键诊断
-- 问题分类建议（连接数 / 锁 / 缓存 / 慢查询）
+- 用户申请（选择实例 + 多选数据库）
+- 管理员审批（禁止自审批）
+- 权限撤销
+
+### 15. 审计日志
+
+路由：`/audit`
+
+- 所有 SQL 执行记录
+- 统计卡片 + 多条件过滤 + 分页
 
 ---
 
 ## 数据库表结构
 
-共 **22 张表**，详细建表语句见 `backend/init_db.sql`。
+共 **22 张表**，元数据库 MySQL。详细建表语句见 `backend/init_db.sql`。
 
 | 表名 | ORM 模型 | 说明 |
 |------|---------|------|
-| `users` | User | 用户（admin/user/readonly 角色） |
+| `users` | User | 用户（admin/user/readonly） |
 | `db_instances` | DbInstance | 数据库实例（12 种类型） |
 | `instance_databases` | InstanceDatabase | 实例中的数据库 |
 | `instance_tables` | InstanceTable | 数据库中的表（元数据缓存） |
@@ -545,55 +690,55 @@ dbmanager/
 | `scheduled_tasks` | ScheduledTask | 定时任务 |
 | `task_executions` | TaskExecution | 任务执行历史 |
 | `alert_rules` | AlertRule | 告警规则 |
-| `alert_channels` | AlertChannel | 告警渠道配置 |
-| `alert_history` | AlertHistory | 告警触发历史 |
-| `backup_tasks` | BackupTask | 备份任务记录 |
+| `alert_channels` | AlertChannel | 告警渠道 |
+| `alert_history` | AlertHistory | 告警历史 |
+| `backup_tasks` | BackupTask | 备份任务 |
 | `scheduled_backups` | ScheduledBackup | 定时备份计划 |
 | `kb_categories` | KbCategory | 知识库分类（14 种数据库） |
 | `kb_sections` | KbSection | 知识库章节（安装/管理/SQL/监控） |
 | `kb_articles` | KbArticle | 知识库文章（66+ 篇） |
-| `instance_permissions` | InstancePermission | 权限申请记录 |
-| `user_instance_access` | UserInstanceAccess | 用户有效访问权限 |
+| `instance_permissions` | InstancePermission | 权限申请 |
+| `user_instance_access` | UserInstanceAccess | 用户有效权限 |
 
 ---
 
 ## API 端点列表
 
-后端共 **125 条路由**（21 个模块），统一前缀 `/api/v1`。
+后端共 **125 条路由**（20 个模块 + 1 个健康检查），统一前缀 `/api/v1`。
 
-| 模块 | 前缀 | 端点数 | 说明 |
+| 模块 | 前缀 | 路由数 | 说明 |
 |------|------|--------|------|
-| 认证 | `/auth` | 3 | 登录 / 刷新 Token / 获取当前用户 |
-| 用户 | `/users` | 7 | 用户 CRUD + 角色管理 |
-| 实例 | `/instances` | 10 | 实例 CRUD / 测试连接 / 加载元数据 |
-| 连接（旧版） | `/connections` | 10 | 兼容旧版连接管理 |
-| 查询 | `/query` | 8 | 执行 SQL / 历史 / 收藏 |
-| 审计 | `/audit` | 3 | 日志列表 / 统计 |
-| 监控 | `/monitor` | 8 | 实时指标 / 告警配置 |
-| 仪表盘 | `/dashboard` | 3 | 概览统计 |
-| 运维 | `/ops` | 19 | DDL/归档/Binlog/主从/表空间/锁分析 |
-| 备份 | `/backup` | 12 | 备份 CRUD + 定时备份 + 恢复 |
-| 工单 | `/workflow` | 6 | 工单提交 / 审批 / 执行 |
-| 脱敏 | `/masking` | 5 | 规则管理 + 敏感数据发现 |
-| 权限 | `/permissions` | 6 | 申请 / 审批 / 撤销 |
-| 任务调度 | `/scheduler` | 7 | 定时任务 CRUD + 历史 |
-| AI 助手 | `/ai` | 4 | 对话 / SQL 生成 / 优化 |
-| 知识库 | `/knowledge` | 8 | 分类/文章/搜索/详情 |
-| 表空间 | `/tablespace` | 2 | 表空间分析 |
-| 锁分析 | `/lock` | 2 | 锁等待链 / 死锁 |
-| 敏感数据 | `/sensitive-data` | 2 | 敏感数据扫描 |
-| 告警 | `/alert` | - | 占位路由 |
-| 健康检查 | `/health`（根级） | 1 | 服务状态检查 |
+| auth | `/auth` | 3 | 登录 / 登出 / 刷新 Token |
+| users | `/users` | 7 | 用户 CRUD + 角色管理 |
+| instances | `/instances` | 10 | 实例 CRUD / 测试连接 / 加载元数据 |
+| connections | `/connections` | 10 | 连接管理（旧版兼容） |
+| query | `/query` | 8 | 执行 SQL / 历史 / 收藏 / 导入导出 |
+| audit | `/audit` | 3 | 日志列表 / 统计 |
+| permissions | `/permissions` | 6 | 申请 / 审批 / 撤销 |
+| monitor | `/monitor` | 8 | 概览 / 进程 / 会话 / 慢查询 / 事务 / 锁 / 死锁 / 诊断 |
+| dashboard | `/dashboard` | 3 | 监控大盘聚合数据 |
+| ops | `/ops` | 19 | DDL / 归档 / Binlog / 复制 / 诊断 |
+| workflow | `/workflow` | 6 | 工单提交 / 审批 / 执行 |
+| masking | `/masking` | 5 | 规则管理 + 应用脱敏 |
+| tablespace | `/tablespace` | 2 | 表空间分析 |
+| lock | `/lock` | 2 | 锁等待链 / 死锁 |
+| scheduler | `/scheduler` | 7 | 定时任务 CRUD / 执行 / 历史 |
+| ai | `/ai` | 4 | 对话 / SQL 生成 / 优化 |
+| knowledge | `/knowledge` | 8 | 分类 / 文章 / 搜索 / 详情 |
+| sensitive_data | `/sensitive-data` | 2 | 敏感数据扫描 |
+| backup | `/backup` | 12 | 备份 CRUD + 定时备份 + 恢复 |
+| alert | `/alert` | 0 | 告警管理（预留） |
+| **health** | `/api/health` | **1** | **健康检查（根级，无 /v1 前缀）** |
 
 ---
 
 ## 前端页面路由
 
-共 **24 条路由**，默认首页 `/query`。
+共 **22 条路由**，默认首页 `/query`。
 
 | 路径 | 页面 | 说明 |
 |------|------|------|
-| `/login` | LoginView | 登录页 |
+| `/login` | LoginView | 登录页（公开） |
 | `/query` | QueryView | SQL 查询编辑器（默认首页） |
 | `/instances` | InstancesView | 实例管理 |
 | `/connections` | ConnectionsView | 连接管理（旧版兼容） |
@@ -601,11 +746,11 @@ dbmanager/
 | `/export` | ExportView | 数据导出 |
 | `/import` | ImportView | 数据导入 |
 | `/audit` | AuditView | SQL 审计日志 |
-| `/permissions` | PermissionsView | 权限申请与审批 |
+| `/permissions` | PermissionsView | 权限管理 |
 | `/users` | UsersView | 用户管理 |
-| `/monitor` | MonitorView | 监控指标 |
+| `/monitor` | MonitorView | 数据库实时监控 |
 | `/monitor-dashboard` | DashboardView | 监控大盘（ECharts） |
-| `/ops` | OpsLayout | 运维管理（6 个 Tab） |
+| `/ops` | OpsLayout | 运维管理（多 Tab） |
 | `/backup` | BackupView | 备份恢复 |
 | `/diagnostics` | DiagnosticsView | 智能诊断 |
 | `/knowledge` | KnowledgeView | 数据库知识库 |
@@ -616,6 +761,47 @@ dbmanager/
 | `/scheduler` | SchedulerView | 定时任务调度 |
 | `/ai-assistant` | AIAssistantView | AI SQL 助手 |
 | `/sql-optimizer` | SQLOptimizerView | SQL 优化器 |
+
+路由守卫：
+- 未登录访问需认证页面 → 重定向 `/login`
+- 已登录访问 `/login` → 重定向 `/`
+- 未知路径 → 重定向 `/`
+
+---
+
+## 安全体系
+
+### 认证与授权
+
+| 层级 | 机制 | 说明 |
+|------|------|------|
+| 身份认证 | JWT Bearer Token | access（24h）+ refresh（7d）+ 黑名单 |
+| 密码安全 | PBKDF2-SHA256 | 260000 迭代 + 随机 salt + 复杂度校验 |
+| 密钥管理 | `.env` 文件 | SECRET_KEY（JWT）+ ENCRYPTION_KEY（Fernet） |
+| Token 安全 | 类型区分 | refresh token 不能当 access token 用 |
+| 登录防护 | IP 限流 | 5 次/5 分钟，超限锁定 15 分钟 |
+
+### 应用安全
+
+| 防护 | 实现位置 | 说明 |
+|------|---------|------|
+| XSS | CSP 响应头 | `script-src 'self' 'unsafe-inline' 'unsafe-eval'` |
+| Clickjacking | X-Frame-Options | DENY |
+| MIME 嗅探 | X-Content-Type-Options | nosniff |
+| CSRF | SameSite Cookie | FastAPI 默认 + CORS 白名单 |
+| SSRF | ai_service.py | 内网地址检测 + 端口白名单 |
+| SQL 注入 | SQLAlchemy ORM | 参数化查询 |
+| 命令注入 | backup_service.py | `subprocess.run([...])` 列表参数 |
+| 路径遍历 | backup_service.py | `_safe_path()` 校验 |
+| IDOR | instances.py | `created_by` 所有权校验 |
+| 错误泄露 | global_exception_handler | 生产环境隐藏内部错误 |
+| API 暴露 | docs_url/redoc_url | `DEBUG=False` 时关闭文档 |
+
+### 敏感数据保护
+
+- 数据库密码：Fernet 对称加密存储
+- SQL 错误信息：脱敏为 "查询执行失败，请检查 SQL 语法和数据库连接"
+- 服务器信息：`Server` 响应头设为 "DBManager"
 
 ---
 
@@ -632,57 +818,90 @@ dbmanager/
 
 ## 部署说明
 
-### Docker Compose 一键部署
+### 环境变量（`backend/.env`）
+
+```env
+# 必须设置（否则每次重启密钥变化）
+SECRET_KEY=<your-fixed-secret-key>
+ENCRYPTION_KEY=<your-fernet-key>
+
+# 数据库连接
+DATABASE_URL=mysql+aiomysql://root:password@host:3306/dbmanager?charset=utf8mb4
+
+# CORS 允许的域名
+BACKEND_CORS_ORIGINS=["https://your-domain.com"]
+
+# 性能调优
+WORKERS_COUNT=4
+AI_CONCURRENCY_LIMIT=5
+AI_REQUEST_TIMEOUT=60
+
+# 安全
+LOGIN_MAX_ATTEMPTS=5
+LOGIN_WINDOW_SECONDS=300
+LOGIN_LOCKOUT_SECONDS=900
+```
+
+### Docker Compose
 
 ```bash
 cd dbmanager
 docker-compose up -d
 ```
 
-### 环境变量配置（`backend/.env`）
+### 生产启动
 
-```env
-DATABASE_URL=mysql+aiomysql://root:@127.0.0.1:3306/dbmanager
-SECRET_KEY=your-secret-key-here
-ACCESS_TOKEN_EXPIRE_MINUTES=1440
-BACKEND_CORS_ORIGINS=["http://localhost:5173","http://localhost:3000"]
-BACKUP_DIR=/tmp/dbmanager_backups
+```bash
+cd dbmanager/backend
+bash start_prod.sh   # 多 Worker 模式（CPU*2+1）
 ```
 
 ---
 
-## 已知问题与踩坑记录
+## 踩坑记录
 
-### 1. venv 路径硬编码
+### 1. 前端 API 层 `res.data` 双重解包
 
-目录重组后 venv 中的 shebang 路径和 `VIRTUAL_ENV` 环境变量会指向旧路径，导致 `pip`/`uvicorn` 等命令无法工作。
+Axios interceptor（`http.ts` 第 17 行）已将 `response.data` 解包。如果 API 文件再 `.then(res => res.data)` 会导致取到 `undefined`。
 
-**解决**：删除旧 venv，重建 `python3 -m venv venv`，再 `pip install -r requirements.txt`。
+**解决**：API 文件直接返回 `http.get(...)` / `http.post(...)`，视图层用 `res` 而非 `res.data`。
 
-### 2. apscheduler 未在 requirements.txt 中
+### 2. pymysql 版本不兼容
 
-`scheduler_service.py` 依赖 `apscheduler`，但未写入 `requirements.txt`。
+pymysql 2.x 移除了 `reconnect` 参数，但 SQLAlchemy 2.0 的 pymysql dialect 在 `ping()` 时会传此参数，导致 `TypeError`。
 
-**解决**：手动 `pip install apscheduler`，并添加到 `requirements.txt`。
+**解决**：`requirements.txt` 中锁定 `pymysql<2.0`。
 
-### 3. 前端 API 层 res.data 双重解包
+### 3. 密码解密失败（重启后）
 
-Axios interceptor 已将 `response.data` 解包，如果 API 文件再 `.then(res => res.data)` 会导致 `undefined`。
+无 `.env` 文件时 `SECRET_KEY` 每次随机生成，导致 `ENCRYPTION_KEY` 派生值变化，已加密的数据库密码无法解密。
 
-**解决**：API 文件使用 `.then(res => res.data)` 显式解包 axios response，视图层直接使用 `res`。
+**解决**：创建 `.env` 文件，设置固定的 `SECRET_KEY` 和 `ENCRYPTION_KEY`（用 `Fernet.generate_key()` 生成）。
 
-### 4. alert.py 变成目录
+### 4. main.py 中 `app` 未定义
 
-文件名含特殊字符（`<`）会被解释为目录。
+上次安全修复时将 `@app.exception_handler` 和 `@app.middleware` 写在 `app = FastAPI(...)` 之前，导致 `NameError`。
 
-**解决**：删除异常目录，重建为正常文件。
+**解决**：这些装饰器必须在 `app` 定义之后。
 
 ### 5. 导航栏下拉菜单被裁切
 
 `<nav class="overflow-hidden">` 裁切了 `absolute` 定位的下拉菜单。
 
-**解决**：使用 `<Teleport to="body">` + `fixed` 定位 + `getBoundingClientRect()` 动态计算位置。
+**解决**：`<Teleport to="body">` + `fixed` 定位 + `getBoundingClientRect()` 动态计算位置。
+
+### 6. alert.py 变成目录
+
+文件名含特殊字符被解释为目录。
+
+**解决**：删除异常目录，重建为正常文件。
+
+### 7. venv 路径硬编码
+
+目录重组后 venv 中的 shebang 路径和 `VIRTUAL_ENV` 指向旧路径。
+
+**解决**：删除旧 venv，重建 `python3 -m venv venv`，再 `pip install -r requirements.txt`。
 
 ---
 
-*最后更新：2026-05-24*
+*最后更新：2026-05-28*

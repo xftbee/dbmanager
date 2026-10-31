@@ -119,43 +119,43 @@ export interface MonitorOverviewResponse {
 const BASE = '/monitor'
 
 export const monitorApi = {
-  // 监控概览
+  // 监控概览（http interceptor 已解包 response.data，直接返回即可）
   getOverview(instanceId: number) {
-    return http.get(`${BASE}/overview`, { params: { instance_id: instanceId } }).then((res: any) => res.data)
+    return http.get(`${BASE}/overview`, { params: { instance_id: instanceId } })
   },
 
   // 进程列表
   getProcesses(instanceId: number, keyword?: string) {
-    return http.get(`${BASE}/processes`, { params: { instance_id: instanceId, keyword } }).then((res: any) => res.data)
+    return http.get(`${BASE}/processes`, { params: { instance_id: instanceId, keyword } })
   },
 
   // 活跃会话
   getSessions(instanceId: number, keyword?: string, stateFilter?: string) {
-    return http.get(`${BASE}/sessions`, { params: { instance_id: instanceId, keyword, state_filter: stateFilter } }).then((res: any) => res.data)
+    return http.get(`${BASE}/sessions`, { params: { instance_id: instanceId, keyword, state_filter: stateFilter } })
   },
 
   // 慢查询
   getSlowQueries(instanceId: number, minTimeSec: number = 1.0, limit: number = 100) {
-    return http.get(`${BASE}/slow-queries`, { params: { instance_id: instanceId, min_time_sec: minTimeSec, limit } }).then((res: any) => res.data)
+    return http.get(`${BASE}/slow-queries`, { params: { instance_id: instanceId, min_time_sec: minTimeSec, limit } })
   },
 
   // 长事务
   getTransactions(instanceId: number, minDurationSec: number = 10) {
-    return http.get(`${BASE}/transactions`, { params: { instance_id: instanceId, min_duration_sec: minDurationSec } }).then((res: any) => res.data)
+    return http.get(`${BASE}/transactions`, { params: { instance_id: instanceId, min_duration_sec: minDurationSec } })
   },
 
   // 锁信息
   getLocks(instanceId: number) {
-    return http.get(`${BASE}/locks`, { params: { instance_id: instanceId } }).then((res: any) => res.data)
+    return http.get(`${BASE}/locks`, { params: { instance_id: instanceId } })
   },
 
   // 死锁
   getDeadlocks(instanceId: number, limit: number = 5) {
-    return http.get(`${BASE}/deadlocks`, { params: { instance_id: instanceId, limit } }).then((res: any) => res.data)
+    return http.get(`${BASE}/deadlocks`, { params: { instance_id: instanceId, limit } })
   },
 
   // MySQL 参数诊断
   getDiagnostics(instanceId: number) {
-    return http.get(`${BASE}/diagnostics`, { params: { instance_id: instanceId } }).then((res: any) => res.data)
+    return http.get(`${BASE}/diagnostics`, { params: { instance_id: instanceId } })
   },
 }
