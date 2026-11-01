@@ -158,4 +158,29 @@ export const monitorApi = {
   getDiagnostics(instanceId: number) {
     return http.get(`${BASE}/diagnostics`, { params: { instance_id: instanceId } })
   },
+
+  // 指标历史趋势（数据来自 VictoriaMetrics 采集链路）
+  getTrend(instanceId: number, metric: string, range: string) {
+    return http.get(`${BASE}/trend`, { params: { instance_id: instanceId, metric, range } })
+  },
+
+  // VM 采集链路健康状态
+  getVMStatus() {
+    return http.get(`${BASE}/vm-status`)
+  },
+}
+
+export interface TrendPoint {
+  timestamp: number
+  value: number
+}
+
+export interface TrendResponse {
+  instance_id: number
+  metric: string
+  range: string
+  title: string
+  unit: string
+  points: TrendPoint[]
+  degraded: boolean
 }

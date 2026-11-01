@@ -94,6 +94,50 @@
         <Loader2 class="w-6 h-6 text-primary animate-spin" />
       </div>
 
+      <!-- ===================== 指标趋势 ===================== -->
+      <div v-else-if="activeTab === 'trend'">
+        <div class="flex items-center gap-2 mb-3 flex-wrap">
+          <select v-model="trendMetric"
+            class="px-3 py-1.5 text-xs rounded-lg text-gray-300 focus:outline-none appearance-none"
+            style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1)">
+            <option v-for="m in trendMetricOptions" :key="m.key" :value="m.key" style="background: #1a2744">
+              {{ m.label }}
+            </option>
+          </select>
+          <div class="flex rounded-lg overflow-hidden"
+            style="border: 1px solid rgba(255,255,255,0.1)">
+            <button v-for="r in trendRangeOptions" :key="r.key" @click="trendRange = r.key"
+              class="px-3 py-1.5 text-xs transition-all"
+              :class="trendRange === r.key ? 'text-white' : 'text-gray-500 hover:text-gray-300'"
+              :style="trendRange === r.key ? 'background: rgba(30,144,255,0.2)' : 'background: rgba(255,255,255,0.03)'">
+              {{ r.label }}
+            </button>
+          </div>
+          <span v-if="trendData && !trendData.degraded" class="ml-auto text-xs text-gray-600 font-mono">
+            {{ trendData.title }} · 共 {{ trendData.points.length }} 个数据点
+          </span>
+          <span v-else-if="trendData?.degraded"
+            class="ml-auto tag text-[10px]"
+            style="background: rgba(255,193,7,0.1); border: 1px solid rgba(255,193,7,0.25); color: #ffc107">
+            采集服务未连接，暂无趋势数据
+          </span>
+        </div>
+        <div v-if="trendLoading" class="flex items-center justify-center h-80">
+          <Loader2 class="w-5 h-5 text-primary animate-spin" />
+        </div>
+        <div v-else-if="trendData && trendData.points.length"
+          ref="trendChartEl" class="rounded-xl w-full"
+          style="height: 380px; background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.07)" />
+        <div v-else class="rounded-xl flex items-center justify-center"
+          style="height: 380px; background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.07)">
+          <div class="text-center text-gray-700 text-xs">
+            <LineChart class="w-8 h-8 mx-auto mb-2 opacity-20" />
+            <p>暂无趋势数据</p>
+            <p class="text-[11px] mt-1">指标由 VictoriaMetrics 采集（15s 间隔），请确认采集服务已启动</p>
+          </div>
+        </div>
+      </div>
+
       <!-- ===================== 进程列表 ===================== -->
       <div v-else-if="activeTab === 'processes'">
         <div class="flex items-center gap-2 mb-3">
@@ -429,23 +473,23 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, watch } from 'vue'
+import { ref, reactive, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import {
   Activity, RefreshCw, Loader2, Cpu, Users, TrendingDown,
-  Clock, Lock, AlertTriangle, ShieldCheck, Search
+  Clock, Lock, AlertTriangle, ShieldCheck, Search, LineChart
 } from 'lucide-vue-next'
 import { monitorApi } from '../../api/monitor'
 import type {
   ProcessInfo, SessionInfo, TransactionInfo, LockInfo,
   LockWaitInfo, DeadlockInfo, SlowQueryInfo, MonitorStats,
-  MonitorOverviewResponse
+  MonitorOverviewResponse, TrendResponse
 } from '../../api/monitor'
 import { instanceApi } from '../../api/instance'
 
 // State
 const selectedInstanceId = ref<number | null>(null)
 const instances = ref<any[]>([])
-const activeTab = ref('processes')
+const activeTab = ref('trend')
 const loading = ref(false)
 
 const keyword = ref('')
@@ -464,8 +508,18 @@ const locks = ref<LockInfo[]>([])
 const lockWaits = ref<LockWaitInfo[]>([])
 const deadlocks = ref<DeadlockInfo[]>([])
 
+// 趋势 Tab
+let echarts: any = null
+const trendChartEl = ref<HTMLElement | null>(null)
+let trendChart: any = null
+const trendMetric = ref('qps')
+const trendRange = ref('1h')
+const trendData = ref<TrendResponse | null>(null)
+const trendLoading = ref(false)
+
 // Tabs
 const tabs = computed(() => [
+  { key: 'trend', label: '趋势', icon: LineChart, count: undefined },
   { key: 'processes', label: '进程列表', icon: Cpu, count: processes.value.length },
   { key: 'sessions', label: '活跃会话', icon: Users, count: sessions.value.length },
   { key: 'slow-queries', label: '慢查询', icon: TrendingDown, count: slowQueries.value.length },
@@ -572,7 +626,9 @@ const loadTabData = async () => {
   if (!selectedInstanceId.value) return
   const id = selectedInstanceId.value
   try {
-    if (activeTab.value === 'processes') {
+    if (activeTab.value === 'trend') {
+      await loadTrend()
+    } else if (activeTab.value === 'processes') {
       const res: any = await monitorApi.getProcesses(id, keyword.value || undefined)
       processes.value = res?.items ?? []
     } else if (activeTab.value === 'sessions') {
@@ -637,6 +693,87 @@ const loadTransactions = async () => {
   }
 }
 
+// ── 趋势 Tab ──────────────────────────────────────────────
+const trendMetricOptions = [
+  { key: 'qps', label: 'QPS' },
+  { key: 'connections', label: '连接数' },
+  { key: 'threads_running', label: '活跃线程' },
+  { key: 'slow_queries_rate', label: '慢查询速率' },
+  { key: 'buffer_pool_hit_ratio', label: '缓冲池命中率' },
+  { key: 'lock_waits', label: '锁等待' },
+  { key: 'disk_used', label: '磁盘占用' },
+  { key: 'up', label: '连通性' },
+]
+const trendRangeOptions = [
+  { key: '1h', label: '1 小时' },
+  { key: '24h', label: '24 小时' },
+  { key: '7d', label: '7 天' },
+]
+
+const loadTrend = async () => {
+  if (!selectedInstanceId.value) return
+  trendLoading.value = true
+  try {
+    const res: any = await monitorApi.getTrend(
+      selectedInstanceId.value, trendMetric.value, trendRange.value
+    )
+    trendData.value = res as TrendResponse
+    await nextTick()
+    await renderTrendChart()
+  } catch (e) {
+    console.error('加载趋势数据失败', e)
+    trendData.value = null
+  } finally {
+    trendLoading.value = false
+  }
+}
+
+const renderTrendChart = async () => {
+  if (!trendChartEl.value) return
+  if (!echarts) echarts = await import('echarts')
+  if (!trendChart) trendChart = echarts.init(trendChartEl.value)
+
+  const d = trendData.value
+  const pts = d?.points ?? []
+  const xAxis = pts.map(p => new Date(p.timestamp * 1000).toLocaleString('zh-CN', {
+    month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false
+  }))
+  const yAxis = pts.map(p => p.value)
+
+  trendChart.setOption({
+    backgroundColor: 'transparent',
+    grid: { left: 56, right: 24, top: 32, bottom: 48 },
+    tooltip: {
+      trigger: 'axis',
+      backgroundColor: '#1a2744',
+      borderColor: 'rgba(255,255,255,0.1)',
+      textStyle: { color: '#d1d5db', fontSize: 11 },
+      valueFormatter: (v: number) => `${v} ${d?.unit ?? ''}`,
+    },
+    xAxis: {
+      type: 'category', data: xAxis,
+      axisLine: { lineStyle: { color: 'rgba(255,255,255,0.1)' } },
+      axisLabel: { color: '#6b7280', fontSize: 10 },
+    },
+    yAxis: {
+      type: 'value',
+      axisLabel: { color: '#6b7280', fontSize: 10 },
+      splitLine: { lineStyle: { color: 'rgba(255,255,255,0.05)' } },
+    },
+    series: [{
+      name: d?.title ?? '', type: 'line', data: yAxis,
+      smooth: true, symbol: 'none',
+      lineStyle: { color: '#1E90FF', width: 1.5 },
+      areaStyle: {
+        color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+          { offset: 0, color: 'rgba(30,144,255,0.25)' },
+          { offset: 1, color: 'rgba(30,144,255,0.02)' },
+        ]),
+      },
+    }],
+  }, true)
+}
+
 // Debounce
 let debounceTimer: any = null
 const debouncedLoad = () => {
@@ -670,6 +807,9 @@ const formatUptime = (seconds: number) => {
 }
 
 watch(activeTab, loadTabData)
+watch([trendMetric, trendRange], () => {
+  if (activeTab.value === 'trend') loadTrend()
+})
 
 // Lifecycle
 onMounted(async () => {
@@ -677,5 +817,10 @@ onMounted(async () => {
   if (selectedInstanceId.value) {
     await refreshAll()
   }
+})
+
+onUnmounted(() => {
+  trendChart?.dispose?.()
+  trendChart = null
 })
 </script>

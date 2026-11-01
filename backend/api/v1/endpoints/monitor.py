@@ -336,6 +336,87 @@ async def get_overview(
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@router.get("/trend")
+async def get_trend(
+    instance_id: int = Query(..., description="实例ID"),
+    metric: str = Query("qps", description="指标语义名 (qps/connections/threads_running/slow_queries_rate/buffer_pool_hit_ratio/lock_waits/disk_used/up)"),
+    range: str = Query("1h", description="时间范围 (1h/24h/7d)"),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    指标历史趋势（数据来自 VictoriaMetrics，由 /metrics 采集链路写入）
+    返回 [{timestamp: 秒, value: 数值}]，可直接喂给 ECharts 折线图
+    """
+    from services.vm_client import (
+        VMClient, VMClientError, TREND_METRICS, RANGE_PRESETS, build_trend_promql,
+    )
+    import time as _time
+
+    # 实例存在性 + 权限校验（复用现有逻辑，但趋势查询无需连接数据库实例）
+    instance = await InstanceService.get_instance(db, instance_id)
+    if not instance:
+        raise HTTPException(status_code=404, detail="实例不存在")
+    if current_user.role != "admin":
+        if not await PermissionService.check_user_access(db, current_user.id, instance_id):
+            raise HTTPException(status_code=403, detail="您没有权限访问此实例")
+
+    if metric not in TREND_METRICS:
+        raise HTTPException(status_code=400, detail=f"不支持的指标: {metric}，可选: {list(TREND_METRICS)}")
+    if range not in RANGE_PRESETS:
+        raise HTTPException(status_code=400, detail=f"不支持的时间范围: {range}，可选: {list(RANGE_PRESETS)}")
+
+    offset, step = RANGE_PRESETS[range]
+    end = _time.time()
+    start = end - offset
+    promql = build_trend_promql(metric, instance_id)
+
+    try:
+        series = await VMClient.query_range(promql, start=start, end=end, step=step)
+    except VMClientError as e:
+        # VM 不可用时降级为空曲线而不是 500，前端显示"暂无数据"
+        import logging
+        logging.warning(f"趋势查询降级（VM 不可用）: {e}")
+        return {
+            "instance_id": instance_id,
+            "metric": metric,
+            "range": range,
+            "title": TREND_METRICS[metric]["title"],
+            "unit": TREND_METRICS[metric]["unit"],
+            "points": [],
+            "degraded": True,
+        }
+
+    # 多 series 场景（理论上单实例单指标只有一条）合并取第一条
+    points = []
+    if series:
+        for ts, val in series[0].get("values", []):
+            try:
+                points.append({"timestamp": float(ts), "value": float(val)})
+            except (TypeError, ValueError):
+                continue
+
+    return {
+        "instance_id": instance_id,
+        "metric": metric,
+        "range": range,
+        "title": TREND_METRICS[metric]["title"],
+        "unit": TREND_METRICS[metric]["unit"],
+        "points": points,
+        "degraded": False,
+    }
+
+
+@router.get("/vm-status")
+async def get_vm_status(
+    current_user: User = Depends(get_current_user),
+):
+    """VictoriaMetrics 采集链路健康状态（供前端提示）"""
+    from services.vm_client import VMClient
+
+    return {"available": await VMClient.is_available()}
+
+
 @router.get("/diagnostics")
 async def get_diagnostics(
     instance_id: int,

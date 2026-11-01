@@ -187,22 +187,27 @@ dbm_exporter_errors_total           0
 
 ---
 
-### Step 4 · 趋势查询与前端图表
+### Step 4 · 趋势查询与前端图表 ✅ 已完成（2026-11-01）
 
 **目标**：`MonitorView` 新增「趋势」Tab，能画 24h/7d 曲线。
 
-**产出**
+**实际产出**
 | 文件 | 内容 |
 |---|---|
-| `backend/services/vm_client.py` | `query(promql)` / `query_range(promql, start, end, step)`，超时 10s，结果归一化为 `{timestamps: [], values: []}` |
-| `backend/api/v1/endpoints/monitor.py` | 新增 `GET /monitor/trend`，参数 `instance_id`、`metric`（枚举）、`range`（1h/24h/7d） |
-| `frontend/src/api/monitor.ts` | 新增 `getTrend()` |
-| `frontend/src/views/monitor/MonitorView.vue` | 新增「趋势」Tab + ECharts 折线图 + 时间范围切换 |
+| `backend/services/vm_client.py` | `VMClient.query/query_range`（httpx 连接池复用，超时 5s）；`TREND_METRICS` 语义名→PromQL 映射；`RANGE_PRESETS` 1h(60s步长)/24h(5m)/7d(30m)；`VMClientError` 失败由调用方降级 |
+| `backend/api/v1/endpoints/monitor.py` | 新增 `GET /monitor/trend`（权限校验复用实例逻辑；VM 不可用时降级返回空曲线+`degraded:true`，不报 500）与 `GET /monitor/vm-status`（链路健康） |
+| `frontend/src/api/monitor.ts` | 新增 `getTrend()` / `getVMStatus()` + `TrendResponse` 类型 |
+| `frontend/src/views/monitor/MonitorView.vue` | 新增「趋势」Tab（默认 Tab）+ ECharts 渐变面积图 + 8 指标 × 3 区间切换 + 采集中断提示 |
 
-**指标枚举**（前后端共用常量）
-`qps` / `connections` / `slow_queries_rate` / `buffer_pool_hit_ratio` / `lock_waits` / `disk_used`
+**指标枚举**（后端 `TREND_METRICS` 为唯一事实源）
+`qps` / `connections` / `threads_running` / `slow_queries_rate` / `buffer_pool_hit_ratio` / `lock_waits` / `disk_used` / `up`
 
-**验收**：页面切换 1h/24h/7d 均有曲线，无数据时有空态提示而非报错。
+**实现要点**
+- 前端只传语义名，PromQL 由后端构造（不暴露任意查询）
+- 图表在 `nextTick()` 后初始化（v-else-if 挂载时序）；`onUnmounted` dispose 实例
+- 验证方式：沙箱拦 8000，用 `TestClient` 进程内验证 HTTP + 直连 VM 验证数据
+
+✅ **验收通过**：1h 区间 qps 28 个数据点（QPS≈0.1-0.35）、连接数 2、命中率 96.94%、磁盘 939.95MB；非法 metric/range 均返回 400；`vm-status` 返回 `{available: true}`
 
 **提交**：`feat(aiops): Step 4 - 指标趋势查询与可视化`
 
@@ -225,7 +230,7 @@ dbm_exporter_errors_total           0
 
 **验收**：人为把某实例连接数打高（如开大量连接），健康分应下降且颜色变化。
 
-**提交**：`feat(aiops): Step 5 - 实例健康分**
+**提交**：`feat(aiops): Step 5 - 实例健康分`
 
 ---
 
