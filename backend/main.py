@@ -42,9 +42,23 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"⚠️ 调度器启动失败（不影响主服务）: {e}")
 
+    # 启动告警规则评估器（每 30s 一轮）
+    try:
+        from services.rule_evaluator import RuleEvaluator
+        from db.database import AsyncSessionLocal as EvalSessionFactory
+        if RuleEvaluator.start(EvalSessionFactory):
+            logger.info("✅ 告警规则评估器已启动（每 30s）")
+    except Exception as e:
+        logger.warning(f"⚠️ 告警评估器启动失败（不影响主服务）: {e}")
+
     yield
 
-    # 停止调度器
+    # 停止告警评估器与调度器
+    try:
+        from services.rule_evaluator import RuleEvaluator
+        RuleEvaluator.stop()
+    except Exception:
+        pass
     try:
         from services.scheduler_service import SchedulerService
         SchedulerService.stop()

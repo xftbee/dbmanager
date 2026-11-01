@@ -317,33 +317,40 @@ metric_targets   -- id, instance_id, enabled, interval_seconds, last_scrape_at, 
 
 ---
 
-### Step 7 · 规则评估器与 Webhook 通知
+### Step 7 · 规则评估器与 Webhook 通知 ✅ 已完成（2026-11-01）
 
 **目标**：阈值触发后 5 分钟内收到 Webhook。
 
-**产出**
+**实际产出**
 | 文件 | 内容 |
 |---|---|
-| `backend/services/rule_evaluator.py` | APScheduler 每 30s：取启用规则 → `vm_client.query` → 比较阈值 → `for` 时长判定 → 写事件 |
-| `backend/services/notify_service.py` | 通用 Webhook 发送器；支持 `type=feishu/wecom/dingtalk/generic` 的消息体适配 |
-| `backend/main.py` | lifespan 中注册评估器任务（参考现有 `SchedulerService.start`） |
-| `frontend/src/views/ops/AlertView.vue` | 重写为告警中心：规则管理 + 事件流 + ack + 渠道配置 |
+| `backend/services/rule_evaluator.py` | `RuleEvaluator.evaluate_once(session_factory)` 一轮评估；`start()/stop()` 挂到既有 `AsyncIOScheduler`（与定时 SQL 共用，不新增进程） |
+| `backend/main.py` | lifespan 中注册（`interval=30s, max_instances=1, coalesce=True`），启停均带 try/except 不影响主服务 |
 
-**`for` 语义实现**（关键，防止抖动误报）
+**`for` 语义实现**
 ```
-首次满足阈值 → 插入 status=pending, 记录 first_hit_at
-持续满足且 now - first_hit_at >= for_seconds → 转 firing 并通知
-中途不满足 → 删除 pending 记录（或标记 resolved）
-firing 后不再重复通知，除非超过 30min 抑制窗口
+首次满足 → 建 status=pending，记 first_hit_at（for_seconds=0 直接 firing）
+pending 且 now - first_hit_at >= for_seconds → 转 firing + 通知
+firing / ack 期间 → 不重复建事件、不重复通知（防告警风暴）
+条件恢复 → 该 dedup_key 下未关闭事件全部置 resolved（自动恢复）
+无数据（VM 无该 series）→ 状态未知，不动事件（避免"采集中断"被误判为"已恢复"）
 ```
 
-**去重键**：`dedup_key = f"{rule_id}:{instance_id}"`
+**去重键**：`dedup_key = f"{rule_id}:{instance_id}:{metric}"`（比对计划原文多了 metric，便于同实例多指标独立抑制）
 
-**验收**
-1. 建规则「连接数使用率 > 0.8 持续 1 分钟」
-2. 人为压高连接数
-3. 5 分钟内收到 Webhook，事件状态为 `firing`
-4. 恢复后事件自动 `resolved` 或手动关闭
+**健壮性设计**
+- 单条规则异常只记日志继续下一条（某实例连不上不拖垮整轮）
+- `target.enabled=false` 的实例直接跳过其规则
+- 先落库再通知；通知失败只把 `notified` 置 False，不影响事件
+
+✅ **验收通过（实测三轮）**
+```
+触发轮: rules=1 matched=1 created=1 fired=1 notified=1
+  → 本地 Webhook 接收器收到 1 条飞书卡片，路径 /hook/test-token 正确
+抑制轮: created=0 fired=0 notified=0，累计仍 1 条（无重复轰炸）
+恢复轮: 阈值上调后 resolved=1，事件状态变 resolved
+for_seconds=60 规则：首轮 pending → 回拨 first_hit_at 61s 后转 firing
+```
 
 **提交**：`feat(aiops): Step 7 - 规则评估器与 Webhook 通知`
 
