@@ -294,71 +294,6 @@ CREATE TABLE `task_executions` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='任务执行记录';
 
 -- ----------------------------
--- Table: alert_rules (告警规则)
--- ----------------------------
-DROP TABLE IF EXISTS `alert_rules`;
-CREATE TABLE `alert_rules` (
-  `id` INT AUTO_INCREMENT PRIMARY KEY,
-  `name` VARCHAR(100) NOT NULL COMMENT '规则名称',
-  `instance_id` INT NOT NULL COMMENT '实例ID',
-  `metric` VARCHAR(50) NOT NULL COMMENT '监控指标: 连接数使用率/慢查询数/锁等待/磁盘使用率',
-  `operator` VARCHAR(10) NOT NULL COMMENT '操作符: gt/lt/eq/gte/lte',
-  `threshold` VARCHAR(50) NOT NULL COMMENT '阈值',
-  `severity` VARCHAR(20) DEFAULT 'warning' COMMENT '严重程度: critical/warning/info',
-  `enabled` INT DEFAULT 1 COMMENT '是否启用: 0=禁用, 1=启用',
-  `channels` VARCHAR(200) DEFAULT '' COMMENT '告警渠道: email,feishu,webhook',
-  `cooldown_minutes` INT DEFAULT 30 COMMENT '告警冷却时间(分钟)',
-  `created_by` INT COMMENT '创建人ID',
-  `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
-  `updated_at` DATETIME DEFAULT NULL ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
-  INDEX `idx_instance_id` (`instance_id`),
-  INDEX `idx_enabled` (`enabled`),
-  CONSTRAINT `fk_alert_rules_instance` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`) ON DELETE CASCADE,
-  CONSTRAINT `fk_alert_rules_user` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='告警规则';
-
--- ----------------------------
--- Table: alert_channels (告警渠道配置)
--- ----------------------------
-DROP TABLE IF EXISTS `alert_channels`;
-CREATE TABLE `alert_channels` (
-  `id` INT AUTO_INCREMENT PRIMARY KEY,
-  `name` VARCHAR(50) NOT NULL COMMENT '渠道名称',
-  `channel_type` VARCHAR(20) NOT NULL COMMENT '渠道类型: email/feishu/webhook',
-  `config` TEXT NOT NULL COMMENT '配置(JSON): {"webhook_url": "..."} 或 {"emails": ["..."]}',
-  `enabled` INT DEFAULT 1 COMMENT '是否启用: 0=禁用, 1=启用',
-  `created_by` INT COMMENT '创建人ID',
-  `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
-  INDEX `idx_channel_type` (`channel_type`),
-  CONSTRAINT `fk_alert_channels_user` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='告警渠道配置';
-
--- ----------------------------
--- Table: alert_history (告警触发历史)
--- ----------------------------
-DROP TABLE IF EXISTS `alert_history`;
-CREATE TABLE `alert_history` (
-  `id` INT AUTO_INCREMENT PRIMARY KEY,
-  `rule_id` INT NOT NULL COMMENT '规则ID',
-  `rule_name` VARCHAR(100) NOT NULL COMMENT '规则名称',
-  `instance_id` INT NOT NULL COMMENT '实例ID',
-  `metric` VARCHAR(50) NOT NULL COMMENT '监控指标',
-  `current_value` VARCHAR(50) NOT NULL COMMENT '当前值',
-  `threshold` VARCHAR(50) NOT NULL COMMENT '阈值',
-  `severity` VARCHAR(20) NOT NULL COMMENT '严重程度',
-  `message` TEXT COMMENT '告警消息',
-  `status` VARCHAR(20) DEFAULT 'firing' COMMENT '状态: firing/resolved',
-  `fired_at` DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '触发时间',
-  `resolved_at` DATETIME COMMENT '恢复时间',
-  INDEX `idx_rule_id` (`rule_id`),
-  INDEX `idx_instance_id` (`instance_id`),
-  INDEX `idx_status` (`status`),
-  INDEX `idx_fired_at` (`fired_at`),
-  CONSTRAINT `fk_alert_history_rule` FOREIGN KEY (`rule_id`) REFERENCES `alert_rules` (`id`) ON DELETE CASCADE,
-  CONSTRAINT `fk_alert_history_instance` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='告警触发历史';
-
--- ----------------------------
 -- Table: backup_tasks (备份任务)
 -- ----------------------------
 DROP TABLE IF EXISTS `backup_tasks`;
@@ -588,5 +523,178 @@ CREATE TABLE `metric_targets` (
   UNIQUE KEY `uk_target_instance` (`instance_id`),
   CONSTRAINT `fk_metric_target_instance` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='指标采集清单';
+
+-- ============================================================
+-- AIOps 扩展表（2026-11）
+-- 告警中心：alert_rules / alert_events / alert_channels / metric_targets
+-- AI 层：kb_embeddings / ai_conversations / ai_messages /
+--        ai_diagnosis_reports / ai_remediation_actions /
+--        ai_inspection_reports / chatops_users
+-- ============================================================
+
+-- ----------------------------
+-- Table: kb_embeddings (知识库分块向量，RAG 检索)
+-- ----------------------------
+DROP TABLE IF EXISTS `kb_embeddings`;
+CREATE TABLE `kb_embeddings` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `article_id` INT NOT NULL COMMENT '所属文章ID',
+  `category_id` INT COMMENT '分类ID(冗余)',
+  `db_type` VARCHAR(30) COMMENT '数据库类型(冗余，便于过滤)',
+  `chunk_index` INT NOT NULL DEFAULT 0 COMMENT '分块序号',
+  `title` VARCHAR(200) COMMENT '所属文章标题',
+  `content` TEXT NOT NULL COMMENT '分块原文',
+  `embedding` TEXT NOT NULL COMMENT '向量(JSON 浮点数组)',
+  `dim` INT NOT NULL DEFAULT 0 COMMENT '向量维度',
+  `model` VARCHAR(80) COMMENT 'embedding 模型名',
+  `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_kb_emb_article` (`article_id`),
+  INDEX `idx_kb_emb_dbt` (`db_type`),
+  INDEX `idx_kb_emb_art_chunk` (`article_id`, `chunk_index`),
+  INDEX `idx_kb_emb_model` (`model`),
+  CONSTRAINT `fk_kb_emb_article` FOREIGN KEY (`article_id`) REFERENCES `kb_articles` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='知识库分块向量';
+
+-- ----------------------------
+-- Table: ai_conversations (AI 会话)
+-- ----------------------------
+DROP TABLE IF EXISTS `ai_messages`;
+DROP TABLE IF EXISTS `ai_conversations`;
+CREATE TABLE `ai_conversations` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `title` VARCHAR(200) NOT NULL DEFAULT '新会话',
+  `scene` VARCHAR(20) NOT NULL DEFAULT 'sql' COMMENT 'sql/diagnose/chatops/nlsql',
+  `instance_id` INT COMMENT '绑定实例',
+  `created_by` INT COMMENT '创建人',
+  `message_count` INT NOT NULL DEFAULT 0,
+  `summary` TEXT COMMENT '长会话蒸馏摘要',
+  `pinned` TINYINT(1) NOT NULL DEFAULT 0,
+  `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX `idx_ai_conv_scene` (`scene`),
+  INDEX `idx_ai_conv_user` (`created_by`),
+  INDEX `ix_ai_conv_user_scene` (`created_by`, `scene`),
+  CONSTRAINT `fk_ai_conv_user` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='AI 会话';
+
+CREATE TABLE `ai_messages` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `conversation_id` INT NOT NULL,
+  `role` VARCHAR(20) NOT NULL COMMENT 'user/assistant/tool/system',
+  `content` TEXT,
+  `tool_calls` TEXT COMMENT 'JSON: [{name, arguments}]',
+  `tool_name` VARCHAR(80),
+  `tool_args` TEXT,
+  `tool_result` TEXT,
+  `tokens` INT DEFAULT 0,
+  `latency_ms` INT DEFAULT 0,
+  `model` VARCHAR(80),
+  `error` VARCHAR(500),
+  `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_ai_msg_conv` (`conversation_id`),
+  INDEX `idx_ai_msg_created` (`created_at`),
+  CONSTRAINT `fk_ai_msg_conv` FOREIGN KEY (`conversation_id`) REFERENCES `ai_conversations` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='AI 会话消息';
+
+-- ----------------------------
+-- Table: ai_diagnosis_reports (诊断报告)
+-- ----------------------------
+DROP TABLE IF EXISTS `ai_diagnosis_reports`;
+CREATE TABLE `ai_diagnosis_reports` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `instance_id` INT COMMENT '实例ID',
+  `conversation_id` INT COMMENT '来源会话',
+  `question` TEXT NOT NULL COMMENT '用户原始问题',
+  `summary` TEXT COMMENT '一句话结论',
+  `root_causes` TEXT COMMENT 'JSON: [{cause, confidence, evidence[]}]',
+  `evidence` TEXT COMMENT 'JSON: [{source, detail}]',
+  `actions` TEXT COMMENT 'JSON: [{title, action_type, command, risk}]',
+  `timeline` TEXT COMMENT 'JSON: [{ts, event}]',
+  `level` VARCHAR(20) DEFAULT 'info' COMMENT 'critical/warning/info',
+  `confidence` FLOAT DEFAULT 0,
+  `model` VARCHAR(80),
+  `steps` INT DEFAULT 0 COMMENT '工具调用轮数',
+  `tool_calls_count` INT DEFAULT 0,
+  `duration_ms` INT DEFAULT 0,
+  `status` VARCHAR(20) NOT NULL DEFAULT 'completed' COMMENT 'completed/partial/failed',
+  `error` VARCHAR(500),
+  `created_by` INT,
+  `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_ai_diag_instance` (`instance_id`),
+  INDEX `idx_ai_diag_created` (`created_at`),
+  INDEX `ix_ai_diag_instance_time` (`instance_id`, `created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='AI 诊断报告';
+
+-- ----------------------------
+-- Table: ai_remediation_actions (处置动作状态机)
+-- ----------------------------
+DROP TABLE IF EXISTS `ai_remediation_actions`;
+CREATE TABLE `ai_remediation_actions` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `report_id` INT COMMENT '来源诊断报告',
+  `instance_id` INT NOT NULL,
+  `title` VARCHAR(200) NOT NULL,
+  `action_type` VARCHAR(40) NOT NULL COMMENT 'kill_session/create_index/analyze_table/update_param/custom_sql/collect_stats',
+  `risk_level` VARCHAR(20) NOT NULL DEFAULT 'medium' COMMENT 'low/medium/high/critical',
+  `command` TEXT COMMENT '待执行 SQL 或参数片段',
+  `params` TEXT COMMENT 'JSON 结构化参数',
+  `rationale` TEXT COMMENT '执行理由',
+  `status` VARCHAR(30) NOT NULL DEFAULT 'suggested' COMMENT 'suggested/pending_approval/approved/executing/succeeded/failed/rejected/skipped',
+  `workflow_id` INT COMMENT '关联审批工单',
+  `approved_by` INT,
+  `approved_at` DATETIME,
+  `executed_at` DATETIME,
+  `result` TEXT,
+  `error` VARCHAR(500),
+  `created_by` INT,
+  `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_ai_rem_report` (`report_id`),
+  INDEX `idx_ai_rem_instance` (`instance_id`),
+  INDEX `idx_ai_rem_type` (`action_type`),
+  INDEX `idx_ai_rem_status` (`status`),
+  INDEX `idx_ai_rem_wf` (`workflow_id`),
+  INDEX `idx_ai_rem_created` (`created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='AI 处置动作';
+
+-- ----------------------------
+-- Table: ai_inspection_reports (AI 巡检报告)
+-- ----------------------------
+DROP TABLE IF EXISTS `ai_inspection_reports`;
+CREATE TABLE `ai_inspection_reports` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `title` VARCHAR(200) NOT NULL,
+  `trigger_type` VARCHAR(20) NOT NULL DEFAULT 'daily' COMMENT 'daily/manual',
+  `scope` VARCHAR(100) DEFAULT 'all' COMMENT 'all 或 instance:<id>',
+  `instance_id` INT,
+  `period_start` DATETIME,
+  `period_end` DATETIME,
+  `score` FLOAT COMMENT '整体健康分',
+  `level` VARCHAR(20) DEFAULT 'good' COMMENT 'good/warn/critical',
+  `stats` TEXT COMMENT 'JSON 汇总数字',
+  `content` TEXT COMMENT 'Markdown 正文',
+  `status` VARCHAR(20) NOT NULL DEFAULT 'completed',
+  `error` VARCHAR(500),
+  `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_ai_insp_instance` (`instance_id`),
+  INDEX `idx_ai_insp_created` (`created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='AI 巡检报告';
+
+-- ----------------------------
+-- Table: chatops_users (ChatOps 身份绑定)
+-- ----------------------------
+DROP TABLE IF EXISTS `chatops_users`;
+CREATE TABLE `chatops_users` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `platform` VARCHAR(20) NOT NULL DEFAULT 'feishu' COMMENT 'feishu/wecom/dingtalk',
+  `open_id` VARCHAR(120) NOT NULL COMMENT '平台用户 open_id',
+  `display_name` VARCHAR(120),
+  `user_id` INT NOT NULL COMMENT '映射的平台用户',
+  `enabled` TINYINT(1) NOT NULL DEFAULT 1,
+  `last_active_at` DATETIME,
+  `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_chatops_openid` (`open_id`),
+  UNIQUE KEY `ix_chatops_platform_openid` (`platform`, `open_id`),
+  CONSTRAINT `fk_chatops_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='ChatOps 身份绑定';
 
 SET FOREIGN_KEY_CHECKS = 1;

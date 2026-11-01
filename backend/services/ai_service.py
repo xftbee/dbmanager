@@ -20,11 +20,13 @@ _ai_request_timeout = 60.0
 
 
 # ── P1 修复：SSRF 防护 ──────────────────────────────────────────────────
-# 允许的 AI 服务主机模式（私网地址会被拒绝）
+# 拦截私网地址与云元数据服务；本地 Ollama（loopback + 11434）是既定用法，单独放行
 _BLOCKED_HOST_PATTERNS = [
-    re.compile(r'^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|127\.|0\.|169\.254\.)'),
-    re.compile(r'^(localhost|metadata\.google\.internal|metadata)$'),
+    re.compile(r'^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|0\.|169\.254\.)'),
+    re.compile(r'^(metadata\.google\.internal|metadata)$'),
 ]
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1", "0:0:0:0:0:0:0:1"}
+_LOCAL_OLLAMA_PORT = 11434
 
 _ALLOWED_AI_PORTS = {80, 443, 11434, 8080, 8000, 8443}  # 允许的端口白名单
 
@@ -33,19 +35,28 @@ def _validate_ai_url(url: str) -> str:
     """
     P1 修复：验证 AI 服务的 URL，防止 SSRF 攻击。
     阻止对内网地址、云元数据服务、非预期端口的访问。
+    例外：loopback 主机上的 11434 端口（本地 Ollama）放行。
     """
     try:
         parsed = urlparse(url)
-        hostname = parsed.hostname or ""
+        hostname = (parsed.hostname or "").lower()
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
 
-        # 阻止内网地址
-        for pattern in _BLOCKED_HOST_PATTERNS:
-            if pattern.match(hostname):
+        if hostname in _LOOPBACK_HOSTS or hostname.startswith("127."):
+            # 本地 Ollama 默认 11434，其它端口一律不放行
+            if port != _LOCAL_OLLAMA_PORT:
                 raise ValueError(
-                    f"禁止访问内网地址: {hostname}。"
-                    "AI 服务的 base_url 只能使用公网地址或 localhost:11434（Ollama 本地服务）。"
+                    f"禁止访问内网地址: {hostname}:{port}。"
+                    f"本地服务仅允许 {_LOCAL_OLLAMA_PORT} 端口（Ollama），其它请使用公网地址。"
                 )
+        else:
+            # 阻止内网地址与元数据服务
+            for pattern in _BLOCKED_HOST_PATTERNS:
+                if pattern.match(hostname):
+                    raise ValueError(
+                        f"禁止访问内网地址: {hostname}。"
+                        "AI 服务的 base_url 只能使用公网地址或 localhost:11434（Ollama 本地服务）。"
+                    )
 
         # 阻止非常见端口（降低扫描面）
         if port not in _ALLOWED_AI_PORTS:
@@ -56,6 +67,12 @@ def _validate_ai_url(url: str) -> str:
         if "禁止" in str(e) or "不允许" in str(e):
             raise
         raise ValueError(f"无效的 AI 服务 URL: {url}")
+
+
+def _default_ollama() -> tuple:
+    """本地 Ollama 默认模型与地址，统一取 settings（延迟导入避免循环依赖）"""
+    from core.config import settings
+    return settings.AI_MODEL, settings.AI_BASE_URL.rstrip("/")
 
 
 def _init_semaphore():
@@ -75,11 +92,14 @@ class AIService:
     @staticmethod
     async def query_ollama(
         prompt: str,
-        model: str = "llama3",
-        base_url: str = "http://localhost:11434",
+        model: str = "",
+        base_url: str = "",
     ) -> str:
-        """调用 Ollama 本地模型"""
+        """调用 Ollama 本地模型（模型/地址缺省取 settings，模型不存在时自动回退）"""
         _init_semaphore()
+        default_model, default_base = _default_ollama()
+        model = model or default_model
+        base_url = (base_url or default_base).rstrip("/")
         # P1 修复：SSRF 防护
         _validate_ai_url(base_url)
         async with _ai_semaphore:
@@ -90,9 +110,31 @@ class AIService:
                 "stream": False,
                 "options": {"temperature": 0.2, "top_p": 0.9},
             }
+            # 关闭思考链：qwen3 / deepseek-r1 等默认把大部分时间花在思维链上，易触发超时
+            from core.config import settings as _settings
+            if getattr(_settings, "AI_DISABLE_THINKING", True):
+                payload["think"] = False
             async with httpx.AsyncClient(timeout=_ai_request_timeout) as client:
-                resp = await client.post(url, json=payload)
-                resp.raise_for_status()
+                try:
+                    resp = await client.post(url, json=payload)
+                    if resp.status_code >= 400 and "think" in payload:
+                        # 旧版 Ollama 不认 think 字段，去掉后重试一次
+                        payload.pop("think", None)
+                        resp = await client.post(url, json=payload)
+                    if resp.status_code == 404 and "model" in resp.text.lower():
+                        # 配置的模型本机不存在：自动挑一个可用模型重试一次
+                        from services.llm_provider import LLMProvider
+                        alt = await LLMProvider._pick_ollama_model(base_url, exclude=model)
+                        if alt:
+                            logger.warning(f"Ollama 模型 {model} 不存在，自动改用 {alt}")
+                            payload["model"] = alt
+                            resp = await client.post(url, json=payload)
+                    resp.raise_for_status()
+                except httpx.TimeoutException as e:
+                    raise RuntimeError(
+                        f"本地模型响应超时（>{_ai_request_timeout:.0f}s）。"
+                        "可改用更小的模型（如 qwen2.5:3b）或调大 AI_REQUEST_TIMEOUT"
+                    ) from e
                 data = resp.json()
                 return data.get("response", "")
 
@@ -201,8 +243,8 @@ SELECT ...
             full_prompt += f"用户：{user_message}\n\n助手："
             return await cls.query_ollama(
                 prompt=full_prompt,
-                model=config.get("model", "llama3"),
-                base_url=config.get("base_url", "http://localhost:11434"),
+                model=config.get("model") or "",
+                base_url=config.get("base_url") or "",
             )
         else:
             # OpenAI 兼容接口
@@ -232,8 +274,8 @@ SELECT ...
         if provider == "ollama":
             return await cls.query_ollama(
                 prompt=prompt,
-                model=config.get("model", "llama3"),
-                base_url=config.get("base_url", "http://localhost:11434"),
+                model=config.get("model") or "",
+                base_url=config.get("base_url") or "",
             )
         else:
             messages = [

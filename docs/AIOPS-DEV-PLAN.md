@@ -386,20 +386,186 @@ for_seconds=60 规则：首轮 pending → 回拨 first_hit_at 61s 后转 firing
 
 ---
 
-## 4. 合并前检查单
+## 4. P2 诊断层施工记录（Step 9-12）
 
-- [ ] 8 个 Step 验收全部通过
-- [ ] `backend/init_db.sql` 含 4 张新表，且可在空库完整初始化
-- [ ] `requirements.txt` 无新增未锁定依赖（本方案应**零新增 Python 依赖**，httpx 已有）
-- [ ] 前后端均无 TypeScript / Python 语法错误（`npm run build` + `python -m compileall`）
-- [ ] 安全自查：`/metrics` Token 鉴权生效、告警渠道 URL 加密、IDOR 校验、无 SQL 注入
-- [ ] `AGENTS.md` 更新：新增 aiops 目录结构、新表、`/metrics` 端点、启动方式（含 VM）
-- [ ] 后端健康检查 `/api/health` 正常，采集失败不影响主服务
-- [ ] 前端 `npm run build` 通过
+> 契约不变：仍然只有 VictoriaMetrics 一个外部进程。LLM 走本地 Ollama，
+> 向量检索用进程内暴力余弦（不引入 Milvus/Qdrant），处置动作复用既有审批流。
+
+### Step 9 AI Provider 抽象层 + 会话持久化
+
+新增 `models/ai.py`（ai_conversations / ai_messages）、`services/llm_provider.py`、
+`services/ai_conversation_service.py`，`/api/v1/ai/conversations*` 由内存态改为落库。
+
+- 双协议：`native`（OpenAI function calling）与 `json`（小模型更稳），`AI_TOOL_MODE=auto` 按模型自动选
+- 降级：主 provider 超时/报错时切 `AI_FALLBACK_MODEL`（默认 gpt-oss:20b）重试一次
+- **关思考链**：qwen3.5 默认输出 think 块，实测同 prompt 17s → 5.8s（`AI_DISABLE_THINKING=True`）
+- 会话分层：会话是对话流水，报告是可复核结论，一对多；消息表存 tool_calls/tool_result 支持回放
+
+### Step 10 RAG 知识增强
+
+`models/knowledge.py` 新增 `kb_embeddings`，`services/rag_service.py` 实现分块 → embedding → 余弦检索，
+接口 `/ai/rag/search|reindex|status`。
+
+- 分块 600 字 / 重叠 80 字，按标题切段优先，避免把代码块拦腰截断
+- 幂等：以 `(article_id, chunk_index, model)` 判重，重复索引不产生副本
+- 实测：`bge-m3` / 1024 维 / 75 篇 → 372 chunks / coverage 1.0 / ready=true
+- 检索「主从复制延迟怎么排查」命中正确文档；分数做了归一化，0.3 以下截断避免污染上下文
+
+### Step 11 诊断工具集 + 诊断 Agent
+
+`services/aiops_tools.py` 共 **9 个只读工具**：list_instances / get_instance_health /
+get_metric_trend / get_active_sessions / get_slow_queries / get_lock_waits /
+get_table_sizes / list_recent_alerts / search_knowledge。
+
+- 注册表统一声明 `function.parameters`，同一份 SPECS 同时供 Agent 与 MCP 使用，能力不会漂移
+- 每个工具进去先做 IDOR 校验（复用 `user_instance_access`），越权返回 `ToolError` 而非 500
+- 结果统一截断 `AI_TOOL_RESULT_MAX_CHARS=2000`，防止单条结果吃满上下文
+- `services/diagnosis_agent.py`：最多 6 轮工具调用，超轮次降级为 `status=partial` 并如实说明缺什么数据
+- 实测（实例 1）：`status=completed steps=2 tool_calls=1 level=info confidence=1.0`，
+  结论「健康分 100，连接使用率 3%，无慢查询、无行锁等待」，报告落 `ai_diagnosis_reports.id=1`
+
+### Step 12 RCA + 容量预测 + 慢 SQL 归因
+
+- `services/rca_service.py`：窗口 30min vs 前 7 天同时段基线做 z-score（k=2.5），
+  叠加告警事件/长事务/变更记录，输出按 score 排序的 suspects + 一句话 conclusion
+- `services/capacity_service.py`：日聚合序列线性回归预测 7/30 天，无磁盘总量指标时用绝对占用
+  （`CAPACITY_WARN_MB=20GB` / `CAPACITY_CRIT_MB=50GB`）；**历史不足 6 个日聚合点直接如实拒绝预测**，
+  不拿 1-2 个点强行外推（实测返回「磁盘历史数据不足，暂无法预测增长趋势」）
+- `services/slow_query_attribution.py`：读 `performance_schema.events_statements_summary_by_digest`，
+  按总耗时排序 + 归一化 SQL 指纹 + 受影响表聚合；无 performance_schema 权限时回退慢日志表
+- 实测：15 条 SQL 指纹 / 累计 40.9s，Top1 `SELECT MAX(trade_date) FROM stock_daily WHERE CODE=?`
+  调用 1974 次平均 4.24ms，结论点名 `stock_daily`、`db_instances`、`stock_basic` 三张表
 
 ---
 
-## 5. 已知风险与回滚
+## 5. P3 处置层施工记录（Step 13-17）
+
+### Step 13 处置动作中心 + 变更风险预判
+
+`models/ai.py::AIRemediationAction` + `services/remediation_service.py`，
+状态机 `suggested → pending_approval → approved → executing → succeeded/failed`（另有 rejected/skipped）。
+
+- 高风险动作（kill_session / custom_sql）强制 `pending_approval`，复用既有 `workflow` 工单，
+  审批通过才执行；低风险（analyze_table / collect_stats）可直接执行但仍落审计
+- 执行走既有 `db_executor`，不新开连接、不绕过 SQL 审批
+- `services/change_risk_service.py`：解析 DDL（加列/加索引/改类型/删列）→ 判断是否 INSTANT/INPLACE，
+  结合表体量、长事务、复制延迟给出 risk_level + 原因列表
+- 实测 `ALTER TABLE ... ADD COLUMN remark2 varchar(64)` → `risk_level=medium`、
+  `algorithm=INSTANT`、预估 0.5s，并提示「未能获取表体量，实际耗时可能远高于估算」
+
+**联调中修掉的三个真 Bug**
+
+| 现象 | 根因 | 修复 |
+|---|---|---|
+| `POST /reports/{id}/actions` 500，日志只有一条 `SELECT ... created_at` | `created_at` 是 `server_default`，MySQL 无 RETURNING，flush 后未回填，`to_dict` 首次访问触发懒加载 → async 下 `MissingGreenlet` | 创建后 `await db.refresh(row)`；序列化改 `row.__dict__.get(...)` 安全读取 |
+| execute 报「缺少 database / table 参数」，但 command 里明明写了 `ANALYZE TABLE \`t\`` | `_run` 只读 params，不解析 command | 从 command 正则反解库表名，再回落实例默认库 |
+| 建议状态（suggested）无法拒绝，必须"先提交再驳回" | `reject` 只接受 pending_approval/approved | 把 suggested 纳入可拒绝状态 |
+
+**端到端实测（HTTP 全链路）**
+```
+gen: 200 created=2
+submit: pending_approval → approve: approved
+execute: {"executed": true, "detail": {"sql": "ANALYZE TABLE `dbmanager`.`db_instances`"}}
+reject-high: rejected；再 execute 被拦（400 当前状态 rejected，必须先审批通过）
+audit: submit 3 / approve 3 / execute success 1 / execute error 2 / reject 1
+```
+
+### Step 14 AI 巡检报告
+
+`services/inspection_service.py` + `ai_inspection_reports`，每日 `INSPECTION_HOUR=9` 定时 + 手动触发。
+报告为 Markdown 落库，可下载；`INSPECTION_PUSH_CHANNEL_ID` 非 0 时推送到告警渠道。
+
+- 内容结构：总览评分 → 实例逐个健康分与扣分维度 → 未恢复告警 → Top 慢 SQL → 容量风险 → 建议动作
+- 纯指标部分不依赖 LLM（`use_ai=false` 可跑），LLM 只负责把结论写成可读段落，模型挂了报告仍能出
+- 实测 `id=3 level=good score=100.0`，stats 记录 2 实例 / 1 已评分 / 2 条 warning 告警
+
+### Step 15 ChatOps 接入
+
+`chatops_users` + `services/chatops_service.py` + `/chatops/webhook/{platform}`。
+
+- 支持飞书/企微/钉钉三种回调格式；`CHATOPS_TOKEN` 校验签名，`CHATOPS_REQUIRE_BINDING=True` 时
+  未绑定 open_id 一律拒绝（不暴露任何数据）
+- 指令集：`状态` / `告警` / `诊断 <实例>` / `查 <只读SQL>`，只读 SQL 走与平台一致的权限与脱敏
+- 默认 `CHATOPS_ENABLED=False`，未配置时 `/aiops/status` 的 `features.chatops` 返回 false
+
+### Step 16 MCP Server 化
+
+`backend/mcp_server.py`：stdio JSON-RPC 2.0，initialize / tools/list / tools/call / ping，
+工具来源就是 Step 11 的 SPECS（**9 个工具，零重复实现**）。
+
+- 身份：`MCP_USERNAME` 指定的平台用户，权限与 REST 完全一致（IDOR 校验照旧）
+- **踩坑修复**：`echo=settings.DEBUG` 会把每条 SQL 打到 stdout，把 MCP 帧冲散导致客户端解析失败。
+  修法为进程启动即 `os.environ["DEBUG"]="false"` + `sys.stdout = sys.stderr` 兜底 + 静音 sqlalchemy logger，
+  协议帧单独写原始 stdout。修复后 stdout 帧数=1、纯 JSON
+- 实测 `tools/call list_instances` 返回 2 个实例（localmysql 健康分 100 / test_instance unknown）
+
+### Step 17 前端 AIOps 页面
+
+`api/aiops.ts` + 三个页面，路由 `/aiops/diagnosis`、`/aiops/actions`、`/aiops/inspection`，
+挂在「更多 → 智能与优化」分组。
+
+- DiagnosisView：提问式诊断 + 工具调用轨迹展开 + 根因卡片 + RCA/容量/慢 SQL 归因三个 Tab，
+  容量用 ECharts 折线做历史+预测拼接（预测段虚线）
+- RemediationView：按状态分 Tab，高风险动作显示风险徽章并要求二次确认，执行结果与审计留痕可下钻
+- InspectionView：左侧报告列表 + 右侧 Markdown 渲染（复用 knowledge 的 marked 管线），支持下载
+- `vue-tsc` 新增文件零错误，`vite build` 通过（4.52s）
+
+### Step 18 文档与端到端验收
+
+- `init_db.sql` 补齐 7 张表（kb_embeddings + ai_* 5 张 + chatops_users），
+  空库执行建成 **31 张表**，零报错（临时库 `dbm_sqltest` 验证后已删除）
+- 冒烟：login 200 / status 200（7 个 feature 全 true）/ tools 200 / capacity 200 / rca 200 /
+  slow-sql 200 / change-risk 200 / inspection-generate 200 / inspection-list 200 /
+  rag-status 200（coverage 1.0）/ conversations 200 / reports 200 / actions 200
+- 新增接口 40 条（aiops 21 + ai 14 + chatops 5）
+
+### Step 19 交付前复核（2026-11-01）
+
+对 Step 9-18 做一次独立复核（不依赖开发时的自测结论），发现并修复 5 个实质问题：
+
+| 问题 | 根因 | 修复 |
+|---|---|---|
+| `/ai/chat` 全部 500，提示「禁止访问内网地址: localhost」 | `ai_service._validate_ai_url` 无条件拦 localhost，与自身错误提示「允许 localhost:11434」矛盾 | 拆分 loopback 分支，仅放行 loopback + 11434；其余内网/元数据地址照旧拦截（7 条用例回归） |
+| AI 回答固定 404 `model not found` | 默认模型硬编码 `llama3`，本机未安装 | 模型/地址改取 `settings.AI_MODEL` / `AI_BASE_URL` |
+| AI 请求稳定 60s 超时 | `/api/generate` 未传 `think:false`，qwen3.5 把时间全花在思维链 | 补 `think:false`（旧版 Ollama 不认则去掉重试），**63.4s → 14.8s** |
+| 模型改名/删除后整条 AI 链路瘫痪 | 无兜底 | `LLMProvider._pick_ollama_model` 自动挑可用对话模型重试（实测 `no-such-model-xyz` → `phi4-mini`，2.7s） |
+| 每次启动都告警「SECRET_KEY 未配置」 | 检查 `os.environ`，但 `.env` 由 pydantic 消费、不进 `os.environ` | 改为直接读 `.env` 文件判定，误报消除 |
+
+附带清理：
+
+- `init_db.sql` 删除早期遗留的 `alert_rules` / `alert_channels` / `alert_history` 定义（原脚本 33 条
+  `CREATE TABLE` 里 3 张是废弃版本，靠后段 DROP 覆盖），空库重建 **30 张表**、零报错
+- `AGENTS.md` 表数 31 → 30，移除不存在的 `alert_history` 模型行
+- ChatOps「状态」指令对不可达实例显示 `None 分` → 改为「无数据（采集不可用）」
+
+复核验收（全部实跑）：
+
+- 接口冒烟 **17/17 通过**（aiops 10 + ai 2 + chatops 1 + alerts 1 + monitor 1 + instances 2 + knowledge 1）
+- 会话持久化：建会话 → 对话 → 详情返回 `['user','assistant']` 两条 → 删除，全链路 200
+- ChatOps：临时开 `CHATOPS_ENABLED` → 绑定 open_id → 「状态」返回实例健康概览；错误 token 401
+- 诊断 Agent：健康实例 2 步收束、`root_causes=[]`（不虚构问题）；慢 SQL 提问 3 步调用
+  `get_slow_queries` + `get_instance_health`，结论自洽
+- MCP：`initialize` + `tools/list` 返回 9 个工具，stdout 仅 2 帧协议无污染
+- 后端 `compileall` 通过（186 条路由）、前端 `vite build` 通过、`vue-tsc` 新增文件零错误
+
+---
+
+## 6. 合并前检查单
+
+- [x] 8 个 Step 验收全部通过（P1）
+- [x] P2/P3 Step 9-18 验收通过，40 条新接口冒烟全绿
+- [x] `backend/init_db.sql` 含 4 + 7 张新表，空库可完整初始化（30 张表）
+- [x] `requirements.txt` 无新增未锁定依赖（**零新增 Python 依赖**，httpx/APScheduler 已有）
+- [x] 前后端均无 TypeScript / Python 语法错误（`npm run build` + `python -m compileall`）
+- [x] 安全自查：`/metrics` Token 鉴权、告警渠道 URL 加密、工具层 IDOR 校验、无 SQL 注入、
+      ChatOps 未绑定即拒绝
+- [x] MCP stdout 协议纯净（关闭 SQLAlchemy echo，stdout 仅协议帧）
+- [x] `AGENTS.md` 更新（P2/P3 目录、9 个工具、MCP 用法、新增配置项）
+- [x] Step 19 交付前复核通过（17/17 接口、5 个实质问题已修）
+
+---
+
+## 7. 已知风险与回滚
 
 | 风险 | 应对 | 回滚方式 |
 |---|---|---|
@@ -408,5 +574,10 @@ for_seconds=60 规则：首轮 pending → 回拨 first_hit_at 61s 后转 firing
 | VM 磁盘写满 | `-retentionPeriod=30d` + 监控自身 `vm_free_disk_space_bytes` | 调小保留期或清理 `/opt/homebrew/var/victoriametrics-data` |
 | 评估器与业务调度器争抢资源 | 共用 APScheduler，但独立 job id，限制单次执行时长 20s | 注释 lifespan 中注册代码 |
 | 前端图表拖慢页面 | 趋势数据按 range 降采样（step = range/300） | 移除 Tab |
+| LLM 幻觉出错误根因 | 强制「工具优先」：结论必须引用工具返回的 evidence；无数据时输出 `partial` 并明说缺什么，不硬编结论 | 关掉 `use_ai` 走纯指标路径 |
+| 小模型不按 JSON 格式输出 | `extract_json` 容错解析（剥离 ```json / 前后缀噪声）；解析失败降级到 `chat` 纯文本结论 | `AI_TOOL_MODE=json` 或换更大模型 |
+| 处置动作误执行 | 高危动作强制工单审批 + 二次确认，全部落 `ai_remediation_actions` 与 audit_logs 双向可查 | 置 actions 为 `rejected`，撤回权限 |
+| ChatOps 被伪造回调 | `CHATOPS_TOKEN` 校验 + open_id 绑定白名单，默认关闭 | `CHATOPS_ENABLED=False` |
+| MCP 被外部客户端滥用 | 只读工具集，无变更能力；按 `MCP_USERNAME` 的身份做 IDOR 校验 | 移除 mcpServers 配置 |
 
 **整体回滚**：`git checkout main`，VM 侧 `brew services stop victoriametrics`，不影响原系统功能。

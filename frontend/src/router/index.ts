@@ -43,6 +43,10 @@ const router = createRouter({
         { path: 'scheduler', name: 'Scheduler', component: () => import('../views/scheduler/SchedulerView.vue') },
         { path: 'ai-assistant', name: 'AIAssistant', component: () => import('../views/ai/AIAssistantView.vue') },
         { path: 'sql-optimizer', name: 'SQLOptimizer', component: () => import('../views/ai/SQLOptimizerView.vue') },
+        // P2/P3：AIOps 诊断与处置
+        { path: 'aiops/diagnosis', name: 'AIOpsDiagnosis', component: () => import('../views/aiops/DiagnosisView.vue') },
+        { path: 'aiops/actions', name: 'AIOpsActions', component: () => import('../views/aiops/RemediationView.vue') },
+        { path: 'aiops/inspection', name: 'AIOpsInspection', component: () => import('../views/aiops/InspectionView.vue') },
       ]
     },
     { path: '/:pathMatch(.*)*', redirect: '/' }

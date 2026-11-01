@@ -60,9 +60,23 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"⚠️ 基线检测启动失败（不影响主服务）: {e}")
 
+    # 启动每日 AI 巡检（默认 09:00）
+    try:
+        from services.inspection_service import InspectionService
+        from db.database import AsyncSessionLocal as InspectSessionFactory
+        if InspectionService.start(InspectSessionFactory):
+            logger.info(f"✅ AI 巡检任务已启动（每日 {settings.INSPECTION_HOUR}:00）")
+    except Exception as e:
+        logger.warning(f"⚠️ 巡检任务启动失败（不影响主服务）: {e}")
+
     yield
 
     # 停止告警评估器与调度器
+    try:
+        from services.inspection_service import InspectionService
+        InspectionService.stop()
+    except Exception:
+        pass
     try:
         from services.anomaly_detector import AnomalyDetector
         AnomalyDetector.stop()
