@@ -120,6 +120,11 @@ TREND_METRICS: Dict[str, Dict[str, str]] = {
         "unit": "count",
         "title": "当前连接数",
     },
+    "connection_usage_pct": {
+        "promql": 'dbm_connections_current{{instance_id="{iid}"}} / clamp_min(dbm_connections_limit{{instance_id="{iid}"}}, 1) * 100',
+        "unit": "%",
+        "title": "连接使用率",
+    },
     "threads_running": {
         "promql": 'dbm_connections_running{{instance_id="{iid}"}}',
         "unit": "count",

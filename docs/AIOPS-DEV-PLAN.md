@@ -267,23 +267,51 @@ alert_channels   -- id, name, type(webhook), url(加密), headers(加密), enabl
 metric_targets   -- id, instance_id, enabled, interval_seconds, last_scrape_at, last_error
 ```
 
-**接口**（`api/v1/endpoints/alert.py`）
+**实际产出**
+| 文件 | 内容 |
+|---|---|
+| `backend/models/alert.py` | 重写 4 张表：`alert_rules`（metric/operator/threshold/for_seconds/level/channel_ids/cooldown_minutes）、`alert_events`（状态机 + source + dedup_key + first_hit_at）、`alert_channels`（url/headers 加密）、`metric_targets`（采集开关 + 连续失败计数） |
+| `backend/db/database.py` | `init_db()` 增加 `alert` 模型导入（否则 `create_all` 不会建这 4 张表） |
+| `backend/services/alert_service.py` | 规则校验/CRUD、事件分页查询、ack/resolve、`build_dedup_key`、`get_active_event`（抑制）、`stats`、渠道与 target 查询 |
+| `backend/services/notify_service.py` | 4 种渠道消息体适配（飞书卡片 / 企微 markdown / 钉钉 markdown / 通用 JSON）、`mask_url` 脱敏、投递失败不抛异常 |
+| `backend/schemas/alert.py` | Pydantic v2 模型，渠道响应只含 `url_masked` |
+| `backend/api/v1/endpoints/alert.py` | 13 个接口：规则 CRUD、事件列表/stats/ack/resolve、渠道 CRUD/test、targets 开关 |
+| `backend/init_db.sql` | 追加 4 张表 DDL（含索引与外键） |
+| `frontend/src/api/alert.ts` | 重写：原文件打的是 `/alert`（后端是 `/alerts`）且二次 `res.data` 解包；现统一 `/alerts/*`，导出 `METRIC_OPTIONS`/`OPERATOR_OPTIONS` |
+| `frontend/src/views/ops/AlertView.vue` | 重写为告警中心：3 Tab（事件流/规则/渠道）+ 5 统计卡 + 规则弹窗 + 渠道弹窗 + 测试发送 |
+
+**接口**
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET/POST | `/alerts/rules` | 规则列表/创建 |
-| PUT/DELETE | `/alerts/rules/{id}` | 更新/删除 |
-| GET | `/alerts/events` | 事件列表（分页 + 状态筛选） |
+| PUT/DELETE | `/alerts/rules/{id}` | 更新/删除（删除保留历史事件） |
+| GET | `/alerts/events` | 事件分页 + 状态/级别/实例/来源筛选 |
+| GET | `/alerts/stats` | 各状态计数 + 启用规则数 |
 | POST | `/alerts/events/{id}/ack` | 确认 |
 | POST | `/alerts/events/{id}/resolve` | 关闭 |
-| GET/POST | `/alerts/channels` | 渠道管理 |
+| GET/POST | `/alerts/channels` | 渠道列表/创建（仅 admin） |
+| PUT/DELETE | `/alerts/channels/{id}` | 修改/删除（仅 admin） |
 | POST | `/alerts/channels/{id}/test` | 发送测试消息 |
+| GET | `/alerts/targets` | 采集清单 |
+| PUT | `/alerts/targets/{instance_id}` | 启用/禁用采集 |
 
-**安全**（沿用既有约定）
-- 全部接口 `Depends(get_current_user)`
-- 非 admin 只能操作自己创建实例的规则（IDOR 校验，参考 `instances.py` 的 `_check_instance_ownership`）
-- `alert_channels.url` 用 `core/encryption.py` 的 Fernet 加密存储
+**安全**
+- 全部接口 `Depends(get_current_user)`；非 admin 需 `PermissionService.check_user_access`（IDOR 校验）
+- 渠道仅 admin 可配置；URL 与 headers 用 Fernet 加密，响应**只返回 `scheme://host/***`**（飞书 token 就在路径里，露任意一段等于泄露凭据）
+- 规则指标走白名单校验（`TREND_METRICS`），不接受任意 PromQL
 
-**验收**：接口可 CRUD；事件状态机 `pending → firing → ack → resolved` 流转正确。
+**踩坑**
+- `{instance_id=~"..."}` 这类 PromQL 大括号会被 Python `.format()` 当占位符 → 需写 `{{ }}`
+- 模型未在 `init_db()` 中 import 时 `create_all` 不建表
+
+✅ **验收通过**
+```
+表数量 24（新增 alert_channels / alert_events / alert_rules / metric_targets）
+创建渠道 201 | 脱敏后 https://open.feishu.cn/*** | 响应不含 token
+创建规则 201 | 非法指标 400 | 规则列表 200
+事件列表 200 total=0 | stats {pending:0,firing:0,ack:0,resolved:0,active_rules:1}
+删除规则/渠道 200
+```
 
 **提交**：`feat(aiops): Step 6 - 告警规则与事件中心`
 

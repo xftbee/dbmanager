@@ -505,4 +505,88 @@ CREATE TABLE `user_instance_access` (
   CONSTRAINT `fk_user_instance_access_granter` FOREIGN KEY (`granted_by`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='用户实例访问权限';
 
+-- ============================================
+-- 告警中心（AIOps，2026-11 新增）
+-- ============================================
+
+DROP TABLE IF EXISTS `alert_events`;
+DROP TABLE IF EXISTS `alert_rules`;
+DROP TABLE IF EXISTS `alert_channels`;
+DROP TABLE IF EXISTS `metric_targets`;
+
+CREATE TABLE `alert_rules` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `name` VARCHAR(100) NOT NULL COMMENT '规则名称',
+  `instance_id` INT NOT NULL COMMENT '实例ID',
+  `metric` VARCHAR(50) NOT NULL COMMENT '指标语义名，如 connection_usage_pct',
+  `operator` VARCHAR(5) NOT NULL DEFAULT 'gt' COMMENT 'gt/gte/lt/lte/eq',
+  `threshold` FLOAT NOT NULL COMMENT '阈值',
+  `for_seconds` INT NOT NULL DEFAULT 0 COMMENT '持续满足N秒才触发，0=立即',
+  `level` VARCHAR(20) NOT NULL DEFAULT 'warning' COMMENT 'critical/warning/info',
+  `enabled` TINYINT(1) NOT NULL DEFAULT 1 COMMENT '是否启用',
+  `channel_ids` TEXT COMMENT '通知渠道ID列表(JSON数组)',
+  `cooldown_minutes` INT NOT NULL DEFAULT 30 COMMENT '冷却时间(分钟)，同key不重复触发',
+  `created_by` INT COMMENT '创建人',
+  `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME,
+  INDEX `idx_rule_instance` (`instance_id`),
+  INDEX `idx_rule_enabled` (`enabled`),
+  CONSTRAINT `fk_alert_rule_instance` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_alert_rule_user` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='告警规则';
+
+CREATE TABLE `alert_events` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `rule_id` INT COMMENT '规则ID（基线告警为NULL）',
+  `rule_name` VARCHAR(100) COMMENT '规则名冗余，规则删除后仍可读',
+  `instance_id` INT NOT NULL COMMENT '实例ID',
+  `instance_name` VARCHAR(100) COMMENT '实例名冗余',
+  `metric` VARCHAR(50) NOT NULL COMMENT '指标语义名',
+  `metric_value` FLOAT COMMENT '触发时的指标值',
+  `threshold` FLOAT COMMENT '阈值',
+  `level` VARCHAR(20) NOT NULL DEFAULT 'warning' COMMENT 'critical/warning/info',
+  `message` TEXT COMMENT '说明',
+  `status` VARCHAR(20) NOT NULL DEFAULT 'pending' COMMENT 'pending/firing/ack/resolved',
+  `source` VARCHAR(20) NOT NULL DEFAULT 'rule' COMMENT 'rule=阈值告警 baseline=基线异常',
+  `dedup_key` VARCHAR(120) NOT NULL COMMENT '抑制键 rule_id:instance_id:metric',
+  `fired_at` DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '触发时间',
+  `first_hit_at` DATETIME COMMENT '首次满足条件时间(for_seconds判定)',
+  `acked_by` INT COMMENT '确认人',
+  `acked_at` DATETIME COMMENT '确认时间',
+  `resolved_at` DATETIME COMMENT '恢复时间',
+  `notified` TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否已通知',
+  INDEX `idx_event_status` (`status`),
+  INDEX `idx_event_fired` (`fired_at`),
+  INDEX `idx_event_dedup_status` (`dedup_key`, `status`),
+  CONSTRAINT `fk_alert_event_rule` FOREIGN KEY (`rule_id`) REFERENCES `alert_rules` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_alert_event_instance` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_alert_event_user` FOREIGN KEY (`acked_by`) REFERENCES `users` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='告警事件';
+
+CREATE TABLE `alert_channels` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `name` VARCHAR(50) NOT NULL COMMENT '渠道名称',
+  `channel_type` VARCHAR(20) NOT NULL DEFAULT 'generic' COMMENT 'feishu/wecom/dingtalk/generic',
+  `url_encrypted` TEXT NOT NULL COMMENT 'Webhook地址(Fernet加密)',
+  `headers_encrypted` TEXT COMMENT '自定义请求头(JSON, 加密)',
+  `enabled` TINYINT(1) NOT NULL DEFAULT 1,
+  `created_by` INT,
+  `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME,
+  CONSTRAINT `fk_alert_channel_user` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='告警通知渠道';
+
+CREATE TABLE `metric_targets` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `instance_id` INT NOT NULL COMMENT '实例ID',
+  `enabled` TINYINT(1) NOT NULL DEFAULT 1 COMMENT '是否采集',
+  `interval_seconds` INT NOT NULL DEFAULT 15 COMMENT '采集间隔(秒)',
+  `last_scrape_at` DATETIME COMMENT '上次采集时间',
+  `last_error` TEXT COMMENT '上次错误',
+  `consecutive_failures` INT NOT NULL DEFAULT 0 COMMENT '连续失败次数，达阈值自动禁用',
+  `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY `uk_target_instance` (`instance_id`),
+  CONSTRAINT `fk_metric_target_instance` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='指标采集清单';
+
 SET FOREIGN_KEY_CHECKS = 1;
