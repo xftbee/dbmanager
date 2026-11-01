@@ -10,18 +10,18 @@
 | 指标 | 数值 |
 |------|------|
 | 技术栈 | Vue 3 + TypeScript + Tailwind CSS v4 / FastAPI + SQLAlchemy 2.0 (async) + MySQL |
-| Python | 3.9.6（系统） |
-| Node | 22.16.0（系统） |
+| Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
+| Node | 22.x |
 | 后端 API 路由 | 180 条 /api/v1（22 个 endpoint 模块）+ /metrics + /api/health |
 | Service 服务 | 50 个文件 |
 | ORM 模型 | 30 张表（15 个模型文件） |
 | Pydantic Schema | 14 个文件 |
-| 前端页面 | 49 个 Vue 组件 |
+| 前端页面 | 44 个页面（49 个 .vue：views 44 + components 4 + App.vue） |
 | 前端 API 层 | 14 个 TypeScript 文件 |
 | Pinia Store | 4 个 |
 | 支持数据库类型 | 12 种 |
 | 知识库文档 | 75 篇（14 种数据库） |
-| 外部依赖进程 | 1 个（VictoriaMetrics:8428），无 Docker |
+| 外部依赖进程 | 1 个（VictoriaMetrics:8428，本地二进制）；Docker 仅用于生产容器化 |
 | 后端端口 | 8000 |
 | 前端端口 | 5173（开发） |
 | API 文档 | http://localhost:8000/api/docs（仅 DEBUG 模式） |
@@ -126,9 +126,9 @@ curl http://localhost:8000/api/health
 │                                                           │
 │  WorkspaceLayout (主框架 + 导航栏)                         │
 │      │                                                    │
-│  views/ (40 页面)  ←→  stores/ (4 Pinia)  ←→  api/ (13) │
+│  views/ (44 页面)  ←→  stores/ (4 Pinia)  ←→  api/ (14)   │
 │      │                          │                  │      │
-│  components/ (5 组件)    auth.ts (JWT)      http.ts (Axios)│
+│  components/ (4 组件)   auth.ts (JWT)     http.ts (Axios) │
 └──────────────────────────┬───────────────────────────────┘
                            │ HTTP (Axios, Bearer Token)
                            │ interceptor 已解包 response.data
@@ -143,11 +143,11 @@ curl http://localhost:8000/api/health
 │                                                           │
 │  api/v1/router.py (prefix=/api/v1)                        │
 │      │                                                    │
-│  api/v1/endpoints/ (20 模块, 125 路由)                     │
+│  api/v1/endpoints/ (22 模块, 180 路由)                    │
 │      │                                                    │
-│  services/ (30 服务, 核心业务逻辑)                         │
+│  services/ (50 服务, 核心业务逻辑)                        │
 │      │                                                    │
-│  models/ (14 文件, 22 张 ORM 表)                           │
+│  models/ (15 文件, 30 张 ORM 表)                          │
 │      │                                                    │
 │  db/database.py (SQLAlchemy 2.0 async, aiomysql)          │
 │                                                           │
@@ -157,7 +157,7 @@ curl http://localhost:8000/api/health
 │  ├── core/encryption.py   Fernet 对称加密（数据库密码）     │
 │  └── core/logger.py       Loguru 日志                      │
 │                                                           │
-│  schemas/ (11 Pydantic 请求/响应模型)                      │
+│  schemas/ (14 Pydantic 请求/响应模型)                     │
 └──────────────────────────────────────────────────────────┘
 ```
 
@@ -185,6 +185,45 @@ HTTP Request
   ← JSON Response
 ```
 
+### AIOps 子系统架构
+
+```
+【采集层】
+  metrics_exporter（15 个 dbm_* 指标：12 业务 + 3 采集状态，multi-target）
+        │  GET /metrics?target=<instance_id>   ← METRICS_TOKEN + IP 白名单
+        ▼
+  VictoriaMetrics :8428  ←── vm_client.py 走 PromQL 回查（TREND_METRICS 语义映射）
+
+【分析层】APScheduler 常驻 + 按需
+  ├── rule_evaluator     每 30s   阈值规则 + for_seconds 状态机 → alert_events
+  ├── anomaly_detector   每 5min  7d 同时段 μ/σ 基线 → alert_events(source=baseline)
+  ├── health_score       按需     5 维加权（连接/慢查询/锁/磁盘/复制）→ 实例徽章
+  └── capacity_service   按需     日聚合线性回归 → 容量预测与耗尽日
+
+【智能层】P2 诊断 / P3 处置
+  llm_provider ──→ Ollama / OpenAI 兼容（超时降级 + 模型改名自动回退）
+        │
+        ▼
+  diagnosis_agent ──tool_calls──→ aiops_tools（9 个只读工具，逐个 IDOR 校验）
+        │                                   │
+        │                          VictoriaMetrics / performance_schema / kb_embeddings(RAG)
+        ▼
+  ai_diagnosis_reports（根因 + evidence + 时间线）
+        │
+  ┌─────┴──────────────────────────────┐
+  ▼                                    ▼
+  remediation_service                  inspection_service
+  建议→审批→执行→审计状态机            每日 9 点 + 手动触发
+  → ai_remediation_actions            → ai_inspection_reports（Markdown）
+
+【对外出口】
+  chatops_service  ← 飞书/企微/钉钉 webhook（open_id 绑定白名单）
+  mcp_server.py    ← stdio JSON-RPC 2.0，复用同一份 aiops_tools.SPECS
+```
+
+> 设计约束：采集与分析**不依赖 LLM**（VM 不可用则降级空曲线 + `degraded:true`）；
+> 智能层**不虚构结论**（工具取不到数据即返回 `status=partial` 并说明缺口）。
+
 ---
 
 ## 项目结构
@@ -211,7 +250,7 @@ dbmanager/
 │   │   └── endpoints/           # 23 个 endpoint 文件
 │   │       ├── auth.py          # 认证（3 路由）
 │   │       ├── users.py         # 用户管理（7 路由）
-│   │       ├── instances.py     # 实例管理（10 路由）
+│   │       ├── instances.py     # 实例管理（12 路由）
 │   │       ├── connections.py   # 连接管理旧版（10 路由，兼容保留）
 │   │       ├── query.py         # SQL 查询 + 收藏 + 导入导出（8 路由）
 │   │       ├── audit.py         # SQL 审计日志（3 路由）
@@ -233,7 +272,7 @@ dbmanager/
 │   │       ├── aiops.py         # ★ AIOps：诊断/RCA/容量/慢SQL归因/变更风险/处置/巡检（21 路由）
 │   │       └── chatops.py       # ChatOps 回调与身份绑定（5 路由）
 │   │
-│   ├── services/                # ★ 业务逻辑层（45 个文件）
+│   ├── services/                # ★ 业务逻辑层（50 个文件）
 │   │   ├── db_executor.py       # ★ 多数据库执行器（MySQL/PG/MongoDB/Redis/CK/DM8）
 │   │   ├── user_service.py     # 用户服务
 │   │   ├── instance_service.py  # 实例管理（含密码加密/解密）
@@ -265,7 +304,7 @@ dbmanager/
 │   │   ├── favorite_service.py # 收藏夹
 │   │   ├── mysql_diagnostics.py # MySQL 诊断
 │   │   ├── alert_service.py    # 告警服务
-│   │   ├── metrics_exporter.py # ★ 14 个 dbm_* 指标导出（multi-target）
+│   │   ├── metrics_exporter.py # ★ 15 个 dbm_* 指标导出（multi-target）
 │   │   ├── vm_client.py        # ★ VictoriaMetrics 查询客户端（TREND_METRICS 语义映射）
 │   │   ├── health_score.py     # ★ 5 维健康分（批量查询避免 N+1）
 │   │   ├── rule_evaluator.py   # 告警规则评估（30s，for_seconds 状态机）
@@ -285,7 +324,7 @@ dbmanager/
 │   │   ├── chatops_service.py  # ChatOps 指令处理
 │   │   └── ...
 │   │
-│   ├── models/                  # SQLAlchemy ORM（16 文件, 30 张表）
+│   ├── models/                  # SQLAlchemy ORM（15 文件, 30 张表）
 │   │   ├── user.py             # User
 │   │   ├── instance.py         # DbInstance, InstanceDatabase, InstanceTable
 │   │   ├── connection.py       # DbConnection
@@ -302,7 +341,7 @@ dbmanager/
 │   │   │                       #   AIRemediationAction/AIInspectionReport/ChatOpsUser
 │   │   └── permission.py       # InstancePermission, UserInstanceAccess
 │   │
-│   ├── schemas/                 # Pydantic 请求/响应模型（13 文件）
+│   ├── schemas/                 # Pydantic 请求/响应模型（14 文件）
 │   │   ├── user.py             # UserCreate/Update/Response/Token/LoginRequest
 │   │   ├── instance.py         # InstanceCreate/Update/Response
 │   │   ├── connection.py       # ConnectionCreate/Update/Response/TestResult
@@ -343,7 +382,7 @@ dbmanager/
 │   │   │   ├── instances.ts    # 实例列表状态
 │   │   │   └── tabs.ts         # 查询标签页管理
 │   │   │
-│   │   ├── api/                # ★ API 请求层（13 文件）
+│   │   ├── api/                # ★ API 请求层（14 文件）
 │   │   │   ├── http.ts         # ★ Axios 实例（baseURL=/api/v1, interceptor 解包 response.data）
 │   │   │   ├── index.ts        # 聚合导出（auth、connection、query、audit、user）
 │   │   │   ├── instance.ts     # 实例 CRUD + 测试 + 元数据加载
@@ -356,9 +395,10 @@ dbmanager/
 │   │   │   ├── backup.ts       # 备份恢复
 │   │   │   ├── alert.ts        # 告警
 │   │   │   ├── explain.ts      # 执行计划
-│   │   │   └── sensitiveData.ts # 敏感数据发现
+│   │   │   ├── sensitiveData.ts # 敏感数据发现
+│   │   │   └── aiops.ts        # ★ AIOps（诊断/RCA/容量/慢SQL/变更风险/处置/巡检）
 │   │   │
-│   │   ├── views/              # 页面组件（40 个 .vue, 13 子目录）
+│   │   ├── views/              # 页面组件（44 个 .vue, 17 子目录）
 │   │   │   ├── workspace/WorkspaceLayout.vue   # ★ 主布局（导航栏 + <router-view />）
 │   │   │   ├── auth/LoginView.vue              # 登录页
 │   │   │   ├── query/                          # SQL 查询（核心功能）
@@ -395,6 +435,10 @@ dbmanager/
 │   │   │   ├── ai/                              # AI 功能
 │   │   │   │   ├── AIAssistantView.vue         # AI SQL 助手（多轮对话）
 │   │   │   │   └── SQLOptimizerView.vue        # SQL 优化器（AI + EXPLAIN）
+│   │   │   ├── aiops/                           # ★ AIOps（P2/P3）
+│   │   │   │   ├── DiagnosisView.vue           # AI 诊断 + 根因 + 容量 + 慢SQL归因
+│   │   │   │   ├── RemediationView.vue         # 处置中心（审批→执行→审计）
+│   │   │   │   └── InspectionView.vue          # 巡检报告（Markdown 渲染 + 下载）
 │   │   │   ├── workflow/                        # 工单审批
 │   │   │   │   ├── WorkflowView.vue            # 工单列表
 │   │   │   │   └── WorkflowDetail.vue          # 工单详情
@@ -501,6 +545,11 @@ dbmanager/
 | 修改连接池参数 | `db/database.py`（create_async_engine 参数） |
 | 修改 CORS 域名 | `.env` 中 `BACKEND_CORS_ORIGINS` |
 | 修改 AI 接口 | `services/ai_service.py`（URL/并发/超时/SSRF） |
+| **新增 AI 工具** | `services/aiops_tools.py` 的 `SPECS`（Agent 与 MCP 自动同步）+ 在 `diagnosis_agent.py` 系统提示里登记 |
+| **新增处置动作** | `services/remediation_service.py`（`MANUAL_ONLY` / 风险分级 / 执行分支） |
+| **新增巡检项** | `services/inspection_service.py`（指标采集段，勿依赖 LLM） |
+| **新增 ChatOps 指令** | `services/chatops_service.py` 的 `_dispatch()` 分支 |
+| **调整时序指标** | `services/metrics_exporter.py`（导出）+ `vm_client.py` 的 `TREND_METRICS`（语义映射） |
 
 ---
 
@@ -647,7 +696,7 @@ monitor_service / metrics_exporter  →  GET /metrics?target=N  →  VictoriaMet
 
 | 组件 | 位置 | 说明 |
 |------|------|------|
-| 指标导出器 | `services/metrics_exporter.py` | multi-target 模式，输出 14 个 `dbm_*` 指标；采集失败只输出 `dbm_up 0` 不抛 500 |
+| 指标导出器 | `services/metrics_exporter.py` | multi-target 模式，输出 15 个 `dbm_*` 指标（12 业务 + `dbm_up`/`dbm_scrape_duration_seconds`/`dbm_exporter_errors_total`）；采集失败只输出 `dbm_up 0` 不抛 500 |
 | 采集端点 | `api/v1/endpoints/metrics.py` | `GET /metrics`（**注册在 `main.py`，不走 `/api/v1` 前缀**），IP 白名单 + `METRICS_TOKEN` |
 | 时序查询 | `services/vm_client.py` | `TREND_METRICS` 语义名→PromQL 映射（9 个指标），`RANGE_PRESETS` 1h/24h/7d |
 | 趋势 API | `GET /monitor/trend` | VM 不可用时降级空曲线 + `degraded:true` |
@@ -841,7 +890,7 @@ MCP 对接（Claude Desktop / Cursor）：
 | `scheduled_backups` | ScheduledBackup | 定时备份计划 |
 | `kb_categories` | KbCategory | 知识库分类（14 种数据库） |
 | `kb_sections` | KbSection | 知识库章节（安装/管理/SQL/监控） |
-| `kb_articles` | KbArticle | 知识库文章（66+ 篇） |
+| `kb_articles` | KbArticle | 知识库文章（75 篇） |
 | `instance_permissions` | InstancePermission | 权限申请 |
 | `user_instance_access` | UserInstanceAccess | 用户有效权限 |
 | `alert_events` | AlertEvent | 告警事件（含 `source=baseline` 基线异常、`dedup_key` 抑制键） |
@@ -1014,21 +1063,29 @@ AI_BASE_URL=http://127.0.0.1:11434
 AI_API_KEY=
 AI_FALLBACK_PROVIDER=ollama
 AI_FALLBACK_MODEL=gpt-oss:20b
+AI_ALLOW_LOCAL=true                                   # 允许 loopback:11434；其余内网/元数据地址仍拦（SSRF）
 AI_TOOL_MODE=auto                                     # json/native/auto
 AI_DISABLE_THINKING=true                              # qwen3.5 必开，17s → 5.8s
-AI_DIAGNOSIS_MAX_STEPS=6
+AI_LLM_TIMEOUT=120                                    # 单次 LLM 调用超时
+AI_DIAGNOSIS_MAX_STEPS=6                              # 诊断 Agent 最大工具轮数
+AI_DIAGNOSIS_TIMEOUT=240                              # 单次诊断总超时
 AI_TOOL_RESULT_MAX_CHARS=2000
 
 # RAG
+AI_EMBED_PROVIDER=ollama
 AI_EMBED_MODEL=bge-m3:latest
+AI_EMBED_BASE_URL=http://127.0.0.1:11434
 AI_EMBED_DIM=1024
 AI_RAG_TOP_K=5
+AI_RAG_CHUNK_SIZE=600
+AI_RAG_CHUNK_OVERLAP=80
 AI_RAG_REINDEX_ON_START=false
 
 # P3 处置层
 CHATOPS_ENABLED=false
 CHATOPS_TOKEN=                                        # 飞书 Verification Token
 CHATOPS_REQUIRE_BINDING=true
+CHATOPS_TIMEOUT=60
 INSPECTION_ENABLED=true
 INSPECTION_HOUR=9
 INSPECTION_PUSH_CHANNEL_ID=0                          # 0 = 不推送
@@ -1042,6 +1099,13 @@ CAPACITY_CRIT_MB=51200
 cd dbmanager
 docker-compose up -d
 ```
+
+> **注意**：`docker-compose.yml` 只编排 backend + frontend/nginx，**不含 VictoriaMetrics**。
+> 容器部署时需二选一：
+> - 宿主机继续跑 `./scripts/start-vm.sh`，并在 compose 中把 `VM_BASE_URL` 指向 `host.docker.internal:8428`
+> - 或自行追加一个 `victoriametrics/victoria-metrics` 服务并把 `VM_BASE_URL` 改成服务名
+>
+> 不接 VM 不影响核心功能，但趋势图/告警/健康分/容量预测会全部为空或降级。
 
 ### 生产启动
 
@@ -1135,6 +1199,25 @@ qwen2.5:3b / qwen3.5 在工具调用场景会包 ```` ```json ```` 代码块或�
 处置动作里 `action_type=analyze_table` 只读 `params.database/table`，而模型通常只填 `command`
 （`ANALYZE TABLE \`t\``）。**解决**：`_run()` 先从 command 正则反解库表名，再回落到实例的
 默认库（`db_instances.database`），仍缺失才报错。原则是"机器能推导的就别让人再填一遍"。
+
+### 13. SSRF 防护误伤本地 Ollama
+
+`ai_service._validate_ai_url` 无条件拦截所有内网地址，而默认 `AI_BASE_URL=http://127.0.0.1:11434`，
+结果 `/ai/chat` 全部 500「禁止访问内网地址: localhost」——报错提示与自身默认配置直接矛盾。
+
+**解决**：新增 `AI_ALLOW_LOCAL`（默认 true），loopback 仅放行 **11434** 端口；
+其余内网段、云元数据地址（169.254.169.254）照旧拦截。放行不代表关闭校验，端口仍白名单化。
+
+### 14. Ollama 思考链把接口拖到超时
+
+qwen3.5 / deepseek-r1 默认返回 `thinking` 内容，长思考直接把 60s 请求超时打满，
+前端只显示「调用失败: 」（错误信息为空，因为超时被 axios 先掐断）。
+
+**解决**：`/api/generate` 请求体必须带 `"think": false`（`AI_DISABLE_THINKING`）。
+该配置只对 Ollama 生效，OpenAI 兼容协议下属于非法字段需剔除。实测 63.4s → 14.8s。
+
+另：模型被 `ollama rm` 或改名后，硬编码模型名会让整条链路 404。`llm_provider._pick_ollama_model()`
+在首选模型不存在时从 `/api/tags` 挑一个可用模型重试一次（实测回落 phi4-mini，2.7s 返回）。
 
 ---
 
