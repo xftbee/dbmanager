@@ -213,22 +213,41 @@ dbm_exporter_errors_total           0
 
 ---
 
-### Step 5 · 健康分与实例列表徽章
+### Step 5 · 健康分与实例列表徽章 ✅ 已完成（2026-11-01）
 
 **目标**：实例列表每行显示 0-100 健康分（红/黄/绿）。
 
-**产出**
+**实际产出**
 | 文件 | 内容 |
 |---|---|
-| `backend/services/health_score.py` | 5 维度加权，输出 `{score, level, dimensions: [{name, score, weight, reason}]}` |
-| `backend/api/v1/endpoints/instances.py` | 列表接口附加 `health_score` 字段（**批量查询，禁止 N+1**） |
-| `frontend/src/views/connections/InstancesView.vue` | 健康分徽章 + 点击进详情 |
-| `frontend/src/views/monitor/HealthScoreView.vue` | 5 维雷达图 + 扣分原因列表 |
+| `backend/services/health_score.py` | `compute_health()` 单实例 + `compute_health_batch()` 批量（**正则多实例一次查询，8 次往返覆盖所有实例**，无 N+1）；`WEIGHTS` 5 维权重常量 |
+| `backend/api/v1/endpoints/instances.py` | `GET /instances/health`（批量，注册在 `/{instance_id}` 之前避免路径冲突）与 `GET /instances/{id}/health`（详情，走 `PermissionService` 权限校验） |
+| `frontend/src/api/instance.ts` | `getHealthBatch()` / `getHealth()` + `InstanceHealth` / `HealthDimension` 类型 |
+| `frontend/src/views/connections/InstancesView.vue` | 实例名后健康分徽章（圆点+分数），点击跳详情；`unknown` 显示"未采集"灰色 |
+| `frontend/src/views/monitor/HealthScoreView.vue` | 环形总分 + 5 维雷达图（ECharts）+ 扣分原因表格 |
+| `frontend/src/router/index.ts` | 新增 `health/:id` 路由（默认跳 `/instances` 徽章） |
 
-**权重**：连接数 25% / 慢查询 20% / 锁等待 20% / 磁盘 20% / 复制延迟 15%
-**分级**：≥85 绿、70-84 黄、<70 红
+**评分规则**
+| 维度 | 权重 | 扣分逻辑 |
+|---|---|---|
+| 连接数 | 25% | 使用率 <60% 满分；60-80% 扣至 80；80-90% 扣至 40；≥90% 0 分 |
+| 慢查询 | 20% | 0 条/分 满分；<1 条/分 90；1-10 条/分 50；≥10 条/分 0 分 |
+| 锁等待 | 20% | 0 满分；1-4 个 80；5-19 个 40；≥20 个 0 分 |
+| 磁盘 | 20% | <10GB 满分；10-20GB 50；≥20GB 0 分 |
+| 复制 | 15% | 非主从架构满分；延迟 <30s 满分、30-300s 40、≥300s 0 |
 
-**验收**：人为把某实例连接数打高（如开大量连接），健康分应下降且颜色变化。
+分级：≥85 good（绿）/ 70-84 warn（黄）/ <70 critical（红）；`dbm_up=0` 直接 0 分；从未采集 → `score=null, level=unknown`（灰色，不误判为红色）
+
+**设计决策**：健康分从 VM 取最近 30s 的 `last_over_time(...)`，**不直连目标数据库** —— 列表页有 N 个实例时不产生 N 次数据库连接开销；某个维度取数失败视为"无数据按满分"，避免监控自身故障把业务实例打成红色。
+
+**踩坑**：批量查询模板里 `{instance_id=~"..."}` 会被 Python `.format()` 当成占位符报错，需写成 `{{instance_id=~"{ids}"}}`。
+
+✅ **验收通过**
+```
+batch health: 2 个实例 → id=1 localmysql score=100.0 good available=True
+                            id=2 test_instance score=null unknown（未采集）
+detail health: 5 维度，连接数 1% 满分 / 无慢查询 / 无锁等待 / 0.9GB 磁盘 / 非主从
+```
 
 **提交**：`feat(aiops): Step 5 - 实例健康分`
 

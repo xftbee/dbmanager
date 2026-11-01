@@ -27,6 +27,7 @@ const router = createRouter({
         { path: 'permissions', name: 'Permissions', component: () => import('../views/users/PermissionsView.vue') },
         { path: 'users', name: 'Users', component: () => import('../views/users/UsersView.vue') },
         { path: 'monitor', name: 'Monitor', component: () => import('../views/monitor/MonitorView.vue') },
+        { path: 'health/:id', name: 'HealthScore', component: () => import('../views/monitor/HealthScoreView.vue') },
         { path: 'ops', name: 'Ops', component: () => import('../views/ops/OpsLayout.vue') },
         { path: 'backup', name: 'Backup', component: () => import('../views/ops/BackupView.vue') },
         { path: 'diagnostics', name: 'Diagnostics', component: () => import('../views/ops/DiagnosticsView.vue') },

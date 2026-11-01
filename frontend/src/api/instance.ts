@@ -84,6 +84,31 @@ export const instanceApi = {
   
   getWithDatabases: (): AxiosPromise<InstanceWithDatabases[]> => 
     axios.get('/instances/with-databases'),
+
+  // ==================== 健康分 ====================
+
+  getHealthBatch: (): AxiosPromise<{items: Record<string, InstanceHealth>}> =>
+    axios.get('/instances/health'),
+
+  getHealth: (id: number): AxiosPromise<InstanceHealth> =>
+    axios.get(`/instances/${id}/health`),
+}
+
+export interface HealthDimension {
+  name: string
+  weight: number
+  score: number
+  reason: string
+}
+
+export interface InstanceHealth {
+  instance_id: number
+  instance_name: string
+  score: number | null
+  level: 'good' | 'warn' | 'critical' | 'unknown'
+  available: boolean
+  dimensions: HealthDimension[]
+  computed_at: number
 }
 
 // ==================== 权限管理 ====================

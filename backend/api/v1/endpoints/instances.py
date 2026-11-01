@@ -64,6 +64,52 @@ async def get_instances_with_databases(
     return await InstanceService.get_instances_with_databases(db)
 
 
+@router.get("/health")
+async def get_instances_health(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    批量健康分（基于 VictoriaMetrics 最新采集值，不直连目标库）
+    返回 {instance_id: {score, level, available, dimensions}}
+    """
+    from services.health_score import compute_health_batch
+
+    instances = await InstanceService.get_instances(db, current_user.id, current_user.role)
+    try:
+        health = await compute_health_batch(instances)
+    except Exception as e:
+        import logging
+        logging.warning(f"批量健康分计算失败: {e}")
+        health = {}
+    return {"items": health}
+
+
+@router.get("/{instance_id}/health")
+async def get_instance_health(
+    instance_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """单实例健康分详情（含 5 维扣分原因）"""
+    from services.health_score import compute_health
+
+    instance = await InstanceService.get_instance(db, instance_id)
+    if not instance:
+        raise HTTPException(status_code=404, detail="实例不存在")
+    if current_user.role != "admin":
+        from services.permission_service import PermissionService
+        if not await PermissionService.check_user_access(db, current_user.id, instance_id):
+            raise HTTPException(status_code=403, detail="您没有权限查看此实例")
+
+    from services.vm_client import VMClient, VMClientError
+
+    try:
+        return await compute_health(instance_id, instance.name or "")
+    except VMClientError:
+        raise HTTPException(status_code=503, detail="指标采集服务（VictoriaMetrics）不可用")
+
+
 def _check_instance_ownership(instance, current_user: User):
     """
     P0 修复：IDOR 所有权校验
