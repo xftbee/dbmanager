@@ -360,19 +360,27 @@ for_seconds=60 规则：首轮 pending → 回拨 first_hit_at 61s 后转 firing
 
 **目标**：无需人工设阈值，识别指标偏离历史基线。
 
-**产出**
+**实际产出**
 | 文件 | 内容 |
 |---|---|
-| `backend/services/anomaly_detector.py` | 从 VM 取 7d 历史 → 计算均值和标准差 → 当前值偏离 > 3σ 判定异常；EWMA 平滑短期波动 |
-| 事件写入 | `alert_events` 表，`source='baseline'` 与规则告警区分 |
+| `backend/services/anomaly_detector.py` | `AnomalyDetector.detect_once()`：拉 7d 历史（5m 步长）→ 同小时段过滤 → μ/σ → EWMA 平滑当前值 → 偏离判定 → 写/关事件；`start()/stop()` 挂调度器（5min） |
+| `backend/main.py` | lifespan 注册/注销（try/except 包裹，不影响主服务） |
 
 **算法约定**
-- 窗口：同时段（同一小时）7 天历史，规避业务周期影响
-- 阈值：`|x - μ| > 3σ`（可配置）
-- 最小样本：历史点 < 30 个不判定（避免冷启动误报）
-- 频率：每 5 分钟一次，避免频繁查询 VM
+- 窗口：`HISTORY_DAYS=7`，`STEP=300s`；只用**与当前小时相同**的历史点（规避白天/凌晨周期）
+- 阈值：`|EWMA(x) - μ| > 3σ`（`SIGMA_K=3.0`）；级别：> 5σ 为 critical，其余 warning
+- 平滑：`EWMA_ALPHA=0.3`，抑制单点毛刺
+- 最小样本：`MIN_SAMPLES=30`，不足则跳过（冷启动保护）；同小时样本不足时退化为全量基线
+- σ 退化保护：σ < 1e-9（常数序列）时用 `max(|μ|*5%, 1e-6)` 作为下限
+- 频率：每 5 分钟一轮；参与指标 6 个（qps/connections/slow_queries_rate/lock_waits/buffer_pool_hit_ratio/disk_used，`up` 不参与）
+- 事件键 `baseline:{instance_id}:{metric}`，与规则告警互不干扰
 
-**验收**：人为制造尖峰（如批量建连），应在规则未覆盖的情况下产生 `source=baseline` 事件。
+✅ **验收通过（合成数据，因 VM 仅 1 小时历史会正常触发冷启动保护）**
+```
+异常轮：series=12 anomalies=12 created=12（2 实例 × 6 指标）
+  事件："基线异常：QPS（每秒查询数）" | qps | warning | firing | source=baseline
+恢复轮：resolved=12，全部基线事件转为 resolved
+```
 
 **提交**：`feat(aiops): Step 8 - 动态基线异常检测`
 

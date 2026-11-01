@@ -51,9 +51,23 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"⚠️ 告警评估器启动失败（不影响主服务）: {e}")
 
+    # 启动动态基线异常检测（每 5min 一轮）
+    try:
+        from services.anomaly_detector import AnomalyDetector
+        from db.database import AsyncSessionLocal as DetectSessionFactory
+        if AnomalyDetector.start(DetectSessionFactory):
+            logger.info("✅ 动态基线异常检测已启动（每 5min）")
+    except Exception as e:
+        logger.warning(f"⚠️ 基线检测启动失败（不影响主服务）: {e}")
+
     yield
 
     # 停止告警评估器与调度器
+    try:
+        from services.anomaly_detector import AnomalyDetector
+        AnomalyDetector.stop()
+    except Exception:
+        pass
     try:
         from services.rule_evaluator import RuleEvaluator
         RuleEvaluator.stop()
