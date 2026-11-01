@@ -585,11 +585,38 @@ dbmanager/
 
 | 页面 | 路由 | 说明 |
 |------|------|------|
-| 数据库监控 | `/monitor` | 实时进程/会话/慢查询/锁/死锁/MySQL 诊断 |
+| 数据库监控 | `/monitor` | **趋势 Tab**（VictoriaMetrics 1h/24h/7d 曲线）+ 实时进程/会话/慢查询/锁/死锁/MySQL 诊断 |
 | 监控大盘 | `/monitor-dashboard` | ECharts 实时 QPS/连接数/缓冲池/锁等待 |
+| 实例健康分 | `/health/:id` | 5 维加权评分 + 雷达图 + 扣分原因（实例列表有徽章） |
 | 智能诊断 | `/diagnostics` | MySQL 性能一键诊断 + 问题分类建议 |
 | 表空间 | `/ops` (Tab) | Top-N 大表/碎片率/优化建议 |
 | 锁分析 | `/ops` (Tab) | InnoDB 锁等待链/死锁检测/KILL 会话 |
+
+#### AIOps 采集链路（2026-11 新增）
+
+```
+monitor_service / metrics_exporter  →  GET /metrics?target=N  →  VictoriaMetrics(:8428)
+                                                                      ↓ PromQL
+                                        trend API / health_score / rule_evaluator / anomaly_detector
+```
+
+| 组件 | 位置 | 说明 |
+|------|------|------|
+| 指标导出器 | `services/metrics_exporter.py` | multi-target 模式，输出 14 个 `dbm_*` 指标；采集失败只输出 `dbm_up 0` 不抛 500 |
+| 采集端点 | `api/v1/endpoints/metrics.py` | `GET /metrics`（**注册在 `main.py`，不走 `/api/v1` 前缀**），IP 白名单 + `METRICS_TOKEN` |
+| 时序查询 | `services/vm_client.py` | `TREND_METRICS` 语义名→PromQL 映射（9 个指标），`RANGE_PRESETS` 1h/24h/7d |
+| 趋势 API | `GET /monitor/trend` | VM 不可用时降级空曲线 + `degraded:true` |
+| 健康分 | `services/health_score.py` | 连接 25/慢查询 20/锁等待 20/磁盘 20/复制 15，批量查询避免 N+1 |
+| 规则评估 | `services/rule_evaluator.py` | 每 30s；`for_seconds` 语义用 `first_hit_at` + `pending` 实现 |
+| 基线检测 | `services/anomaly_detector.py` | 每 5min；7d 同时段 μ/σ，EWMA 平滑，>3σ 异常 |
+| 通知 | `services/notify_service.py` | 飞书/企微/钉钉/通用 Webhook，URL 加密存储 |
+
+**VictoriaMetrics 启停**（必需，否则趋势图与告警全空）：
+```bash
+./scripts/start-vm.sh     # 8428 端口，数据在 .data/victoriametrics
+./scripts/stop-vm.sh
+```
+
 
 ### 9. 运维管理（OpsLayout）
 
@@ -605,7 +632,7 @@ dbmanager/
 | 锁分析 | 锁等待链 + 死锁 + KILL |
 | 备份 | 备份恢复（独立页面 `/backup`） |
 | 诊断 | MySQL 诊断（独立页面 `/diagnostics`） |
-| 告警 | 告警规则配置 + 历史查询 |
+| 告警 | 告警中心：事件流（ack/关闭）+ 规则管理 + 通知渠道 |
 
 ### 10. 备份恢复
 
