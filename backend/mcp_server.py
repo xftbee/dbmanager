@@ -97,6 +97,9 @@ async def _resolve_user(db) -> Any:
     user = (await db.execute(select(User).where(User.username == username))).scalar_one_or_none()
     if not user:
         raise RuntimeError(f"MCP_USERNAME={username} 对应的平台用户不存在")
+    # P0 修复：禁用账号不得通过 MCP 通道查询
+    if not user.is_active:
+        raise RuntimeError(f"MCP_USERNAME={username} 账号已被禁用")
     return user
 
 

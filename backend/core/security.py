@@ -2,7 +2,8 @@ from datetime import datetime, timedelta
 from typing import Optional, Set
 import hashlib
 import secrets
-from jose import JWTError, jwt
+import jwt
+from jwt import InvalidTokenError as JWTError
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession

@@ -2,10 +2,43 @@
 运维管理相关 Pydantic Schema
 包含：Binlog解析、数据归档、无锁DDL、复制关系
 """
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from typing import Optional, Any, List, Dict
 from datetime import datetime
 from enum import Enum
+
+from core.sql_safety import SqlSafetyError, validate_identifier, validate_where_condition
+
+
+_IDENT_LABELS = {
+    "source_database": "源库名",
+    "source_table": "源表名",
+    "dest_database": "目标库名",
+    "dest_table": "目标表名",
+    "time_column": "时间列",
+    "database": "库名",
+    "table": "表名",
+}
+
+
+def _v_ident(value: Optional[str], label: str) -> Optional[str]:
+    """库名/表名/列名白名单校验（Pydantic 层，命中即 422）"""
+    if value is None or value == "":
+        return value
+    try:
+        return validate_identifier(value, label)
+    except SqlSafetyError as e:
+        raise ValueError(str(e))
+
+
+def _v_condition(value: Optional[str]) -> Optional[str]:
+    """WHERE 条件黑名单校验（挡堆叠语句、注释截断、UNION 取值）"""
+    if not value:
+        return value
+    try:
+        return validate_where_condition(value)
+    except SqlSafetyError as e:
+        raise ValueError(str(e))
 
 
 # ========================
@@ -106,6 +139,19 @@ class ArchivePreviewRequest(BaseModel):
     max_rows: int = 100000               # 最大归档行数
     batch_size: int = 1000                # 每批处理行数
 
+    # 安全：这些值会拼进 SQL（`SHOW COLUMNS FROM db.tb`、`WHERE {condition}`），
+    # 不校验时 `dest_table=x` DROP TABLE ... --` 可直接删表。
+    @field_validator("source_database", "source_table", "dest_database",
+                     "dest_table", "time_column")
+    @classmethod
+    def _check_idents(cls, v, info):
+        return _v_ident(v, _IDENT_LABELS.get(info.field_name, info.field_name))
+
+    @field_validator("condition")
+    @classmethod
+    def _check_condition(cls, v):
+        return _v_condition(v)
+
 
 class ArchivePreviewResponse(BaseModel):
     """归档预览响应"""
@@ -130,6 +176,17 @@ class ArchiveTaskRequest(BaseModel):
     max_rows: int = 100000
     batch_size: int = 1000
     delete_after: bool = False            # 归档后是否删除源数据（需二次确认）
+
+    @field_validator("source_database", "source_table", "dest_database",
+                     "dest_table", "time_column")
+    @classmethod
+    def _check_idents(cls, v, info):
+        return _v_ident(v, _IDENT_LABELS.get(info.field_name, info.field_name))
+
+    @field_validator("condition")
+    @classmethod
+    def _check_condition(cls, v):
+        return _v_condition(v)
 
 
 class ArchiveTaskStatus(BaseModel):
@@ -200,6 +257,13 @@ class OnlineDDLRequest(BaseModel):
     max_load: str = "Threads_running=16" # gh-ost --max-load
     critical_load: str = "Threads_running=64"  # gh-ost --critical-load
     timeout: int = 3600                  # 超时秒数
+
+    # 安全：database / table 会作为 --database= --table= 传给 gh-ost，并被
+    # get_table_info 拼进 SQL；不校验时可用反引号逃逸
+    @field_validator("database", "table")
+    @classmethod
+    def _check_idents(cls, v, info):
+        return _v_ident(v, _IDENT_LABELS.get(info.field_name, info.field_name))
 
 
 class OnlineDDLTask(BaseModel):

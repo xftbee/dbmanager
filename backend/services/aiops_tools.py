@@ -479,16 +479,19 @@ async def get_table_sizes(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, A
     {
         "type": "object",
         "properties": {
-            "instance_id": {"type": "integer", "description": "省略表示全部实例"},
+            "instance_id": {"type": "integer", "description": "实例 ID（必填，告警按实例隔离）"},
             "hours": {"type": "integer", "description": "回看小时数，默认 24"},
             "limit": {"type": "integer", "description": "条数，默认 10"},
         },
-        "required": [],
+        "required": ["instance_id"],
     },
 )
 async def list_recent_alerts(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any]:
     from datetime import datetime, timedelta
     iid = args.get("instance_id") or ctx.default_instance_id
+    # P0 修复：告警查询必须限定实例，禁止不传实例返回全库告警（跨租户泄露）
+    if not iid:
+        raise ToolError("instance_id 不能为空：告警查询必须限定实例")
     hours = int(args.get("hours") or 24)
     limit = min(int(args.get("limit") or 10), MAX_ITEMS)
     since = datetime.now() - timedelta(hours=hours)

@@ -53,6 +53,16 @@ _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1", "0:0:0:0:0:0:0:1"}
 _BLOCKED_HOSTS = {"metadata.google.internal", "metadata", "169.254.169.254"}
 
 
+def _allowed_loopback_ports() -> set:
+    """本地回环仅放行 Ollama/向量模型端口，避免被当作内网端口探测器"""
+    ports = {11434}
+    for u in (getattr(settings, "AI_BASE_URL", ""), getattr(settings, "AI_EMBED_BASE_URL", "")):
+        p = urlparse(u or "")
+        if (p.hostname or "") in _LOOPBACK_HOSTS and p.port:
+            ports.add(p.port)
+    return ports
+
+
 def _validate_url(url: str) -> str:
     """校验 AI 服务地址，阻断内网探测与云元数据服务"""
     parsed = urlparse(url or "")
@@ -66,6 +76,10 @@ def _validate_url(url: str) -> str:
     if host in _LOOPBACK_HOSTS:
         if not settings.AI_ALLOW_LOCAL:
             raise LLMError("当前配置禁止访问本地地址（AI_ALLOW_LOCAL=false）")
+        # P0 修复：回环只放行 AI 端口，否则 /ai/probe 可探测本机任意服务
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        if port not in _allowed_loopback_ports():
+            raise LLMError(f"本地地址仅允许 AI 服务端口（当前端口 {port} 被拒绝）")
         return url
     for pat in _PRIVATE_PATTERNS:
         if pat.match(host):

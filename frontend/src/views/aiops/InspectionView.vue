@@ -71,6 +71,7 @@
 import { ref, computed, onMounted } from 'vue'
 import { FileText, Sparkles, Loader2 } from 'lucide-vue-next'
 import { marked } from 'marked'
+import { sanitizeHtml } from '../../utils/sanitize'
 import { aiopsApi, type InspectionBrief } from '../../api/aiops'
 import http from '../../api/http'
 
@@ -82,7 +83,11 @@ const generating = ref(false)
 const useAi = ref(true)
 const hour = 9
 
-const rendered = computed(() => (current.value?.content ? marked.parse(current.value.content) : ''))
+// 报告正文含实例名、慢 SQL、告警 message 等用户可控数据，且 marked 不再转义
+// 原始 HTML —— 必须消毒后再交给 v-html，否则是存储型 XSS。
+const rendered = computed(() =>
+  current.value?.content ? sanitizeHtml(marked.parse(current.value.content) as string) : ''
+)
 
 function levelColor(l: string) {
   return l === 'critical' ? '#ff4d4f' : l === 'warn' ? '#f0b429' : l === 'good' ? '#00d9a5' : '#6b7280'

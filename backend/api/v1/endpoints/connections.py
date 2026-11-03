@@ -11,9 +11,23 @@ from services.db_executor import (
     ClickHouseExecutor, StarRocksExecutor, DorisExecutor, GreenplumExecutor, DM8Executor
 )
 from core.security import get_current_user
+from core.sql_safety import validate_identifier, SqlSafetyError
 from models.user import User
 
 router = APIRouter(prefix="/connections", tags=["数据库连接"])
+
+
+async def _get_owned_connection(db, conn_id: int, user: User):
+    """
+    P0 修复（IDOR）：旧版连接仅创建者或管理员可访问/操作。
+    旧连接无权限体系，归属校验是唯一防线。
+    """
+    conn = await ConnectionService.get_connection(db, conn_id)
+    if not conn:
+        raise HTTPException(status_code=404, detail="连接不存在")
+    if user.role != "admin" and getattr(conn, "created_by", None) != user.id:
+        raise HTTPException(status_code=403, detail="您没有权限访问此连接")
+    return conn
 
 
 def get_executor(db_type: str):
@@ -57,9 +71,7 @@ async def get_connection(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    conn = await ConnectionService.get_connection(db, conn_id)
-    if not conn:
-        raise HTTPException(status_code=404, detail="连接不存在")
+    conn = await _get_owned_connection(db, conn_id, current_user)
     return conn
 
 
@@ -70,6 +82,7 @@ async def update_connection(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    await _get_owned_connection(db, conn_id, current_user)
     conn = await ConnectionService.update_connection(db, conn_id, body)
     if not conn:
         raise HTTPException(status_code=404, detail="连接不存在")
@@ -82,6 +95,7 @@ async def delete_connection(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    await _get_owned_connection(db, conn_id, current_user)
     success = await ConnectionService.delete_connection(db, conn_id)
     if not success:
         raise HTTPException(status_code=404, detail="连接不存在")
@@ -94,9 +108,7 @@ async def test_connection(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    conn = await ConnectionService.get_connection(db, conn_id)
-    if not conn:
-        raise HTTPException(status_code=404, detail="连接不存在")
+    conn = await _get_owned_connection(db, conn_id, current_user)
     password = ConnectionService.get_decrypted_password(conn)
     executor = get_executor(conn.db_type)
     if not executor:
@@ -136,9 +148,7 @@ async def get_databases(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    conn = await ConnectionService.get_connection(db, conn_id)
-    if not conn:
-        raise HTTPException(status_code=404, detail="连接不存在")
+    conn = await _get_owned_connection(db, conn_id, current_user)
     password = ConnectionService.get_decrypted_password(conn)
     executor = get_executor(conn.db_type)
     if conn.db_type == "redis":
@@ -165,9 +175,7 @@ async def get_tables(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    conn = await ConnectionService.get_connection(db, conn_id)
-    if not conn:
-        raise HTTPException(status_code=404, detail="连接不存在")
+    conn = await _get_owned_connection(db, conn_id, current_user)
     password = ConnectionService.get_decrypted_password(conn)
     
     if conn.db_type in ("mysql", "tidb", "oceanbase", "starrocks", "doris"):
@@ -195,10 +203,15 @@ async def get_table_schema(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    conn = await ConnectionService.get_connection(db, conn_id)
-    if not conn:
-        raise HTTPException(status_code=404, detail="连接不存在")
+    conn = await _get_owned_connection(db, conn_id, current_user)
     password = ConnectionService.get_decrypted_password(conn)
+
+    # P0 修复：标识符白名单（DESCRIBE/SHOW 语句会拼接这两个值）
+    try:
+        database = validate_identifier(database, "库名")
+        table = validate_identifier(table, "表名")
+    except SqlSafetyError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     
     if conn.db_type in ("mysql", "tidb", "oceanbase", "starrocks", "doris"):
         schema = await MySQLExecutor.get_table_schema(conn, password, database, table)

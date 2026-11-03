@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.v1.endpoints.instances import get_db, get_current_user
+from core.security import get_current_admin
 from models.user import User
 from services.ai_conversation_service import AIConversationService
 from services.ai_service import AIService
@@ -172,9 +173,16 @@ async def ai_health(current_user: User = Depends(get_current_user)):
 
 
 @router.post("/probe")
-async def ai_probe(body: Dict[str, Any], current_user: User = Depends(get_current_user)):
-    """用一条极短提示验证指定配置是否可用（前端「测试连接」用）"""
+async def ai_probe(body: Dict[str, Any], current_user: User = Depends(get_current_admin)):
+    """用一条极短提示验证指定配置是否可用（前端「测试连接」用，仅管理员）"""
+    from services.llm_provider import _validate_url
+
     cfg = LLMConfig.from_dict(body.get("config") or {})
+    # P0 修复：先做地址校验并直接返回结果，避免底层降级重试掩盖 SSRF 拒绝
+    try:
+        _validate_url(cfg.base_url)
+    except LLMError as e:
+        return {"ok": False, "message": str(e)[:300]}
     try:
         res = await LLMProvider.chat(
             messages=[{"role": "user", "content": "只回复两个字：可用"}],

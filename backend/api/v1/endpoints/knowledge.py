@@ -14,7 +14,11 @@ from services.knowledge_service import (
 from core.security import get_current_user
 from models.user import User
 
-router = APIRouter(prefix="/knowledge", tags=["知识库"])
+# P0 修复：知识库读写一律需要登录（此前读接口可匿名访问）
+router = APIRouter(
+    prefix="/knowledge", tags=["知识库"],
+    dependencies=[Depends(get_current_user)],
+)
 
 
 # ── Schemas ──────────────────────────────────────────────────────────────────

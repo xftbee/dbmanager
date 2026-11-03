@@ -155,6 +155,9 @@ class ChatOpsService:
         user = await db.get(User, binding.user_id)
         if not user:
             return None
+        # P0 修复：禁用账号不得通过 IM 通道操作（与 Web 端 get_current_user 对齐）
+        if not user.is_active:
+            return None
         binding.last_active_at = datetime.now()
         return user, binding
 

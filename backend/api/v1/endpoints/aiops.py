@@ -422,6 +422,14 @@ async def generate_inspection(
         raise HTTPException(status_code=404, detail=str(e))
 
 
+async def _guard_inspection_access(db, user: User, instance_id: Optional[int]):
+    """P0 修复：巡检报告归属校验（IDOR）"""
+    if user.role == "admin":
+        return
+    if instance_id is None or not await PermissionService.check_instance_access(db, user.id, int(instance_id)):
+        raise HTTPException(status_code=403, detail="无权访问该巡检报告")
+
+
 @router.get("/inspection")
 async def list_inspections(
     page: int = Query(1, ge=1),
@@ -432,8 +440,12 @@ async def list_inspections(
     q = select(AIInspectionReport)
     cq = select(func.count()).select_from(AIInspectionReport)
     if current_user.role != "admin":
-        q = q.where(AIInspectionReport.instance_id.isnot(None))
-        cq = cq.where(AIInspectionReport.instance_id.isnot(None))
+        # P0 修复：只返回用户有权限实例的报告（此前仅过滤非空，跨租户可见）
+        allowed = await PermissionService.get_accessible_instance_ids(db, current_user.id)
+        if not allowed:
+            return {"total": 0, "page": page, "page_size": page_size, "items": []}
+        q = q.where(AIInspectionReport.instance_id.in_(allowed))
+        cq = cq.where(AIInspectionReport.instance_id.in_(allowed))
     total = (await db.execute(cq)).scalar() or 0
     rows = (await db.execute(
         q.order_by(desc(AIInspectionReport.created_at))
@@ -459,6 +471,7 @@ async def get_inspection(
     row = await db.get(AIInspectionReport, report_id)
     if not row:
         raise HTTPException(status_code=404, detail="巡检报告不存在")
+    await _guard_inspection_access(db, current_user, row.instance_id)
     return {
         "id": row.id, "title": row.title, "level": row.level, "score": row.score,
         "trigger_type": row.trigger_type, "scope": row.scope,
@@ -481,6 +494,7 @@ async def download_inspection(
     row = await db.get(AIInspectionReport, report_id)
     if not row:
         raise HTTPException(status_code=404, detail="巡检报告不存在")
+    await _guard_inspection_access(db, current_user, row.instance_id)
     filename = f"inspection-{row.id}.md"
     return PlainTextResponse(
         row.content or "",

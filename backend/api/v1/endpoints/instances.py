@@ -99,7 +99,7 @@ async def get_instance_health(
         raise HTTPException(status_code=404, detail="实例不存在")
     if current_user.role != "admin":
         from services.permission_service import PermissionService
-        if not await PermissionService.check_user_access(db, current_user.id, instance_id):
+        if not await PermissionService.check_instance_access(db, current_user.id, instance_id):
             raise HTTPException(status_code=403, detail="您没有权限查看此实例")
 
     from services.vm_client import VMClient, VMClientError
@@ -281,5 +281,12 @@ async def get_instance_databases(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """获取实例的数据库列表"""
+    """获取实例的数据库列表（需实例归属或已授权）"""
+    instance = await InstanceService.get_instance(db, instance_id)
+    if not instance:
+        raise HTTPException(status_code=404, detail="实例不存在")
+    if current_user.role != "admin" and instance.created_by != current_user.id:
+        from services.permission_service import PermissionService
+        if not await PermissionService.check_instance_access(db, current_user.id, instance_id):
+            raise HTTPException(status_code=403, detail="您没有权限查看此实例")
     return await InstanceService.get_instance_databases(db, instance_id)

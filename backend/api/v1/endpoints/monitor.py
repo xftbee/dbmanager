@@ -28,7 +28,7 @@ async def get_instance_and_check_permission(
         raise HTTPException(status_code=404, detail="实例不存在")
 
     if current_user.role != "admin":
-        if not await PermissionService.check_user_access(db, current_user.id, instance_id):
+        if not await PermissionService.check_instance_access(db, current_user.id, instance_id):
             raise HTTPException(status_code=403, detail="您没有权限访问此实例")
 
     password = InstanceService.get_decrypted_password(instance)
@@ -358,7 +358,7 @@ async def get_trend(
     if not instance:
         raise HTTPException(status_code=404, detail="实例不存在")
     if current_user.role != "admin":
-        if not await PermissionService.check_user_access(db, current_user.id, instance_id):
+        if not await PermissionService.check_instance_access(db, current_user.id, instance_id):
             raise HTTPException(status_code=403, detail="您没有权限访问此实例")
 
     if metric not in TREND_METRICS:
@@ -430,6 +430,10 @@ async def get_diagnostics(
     instance = await db.get(DBInstance, instance_id)
     if not instance:
         raise HTTPException(status_code=404, detail="实例不存在")
+    if current_user.role != "admin" and not await PermissionService.check_instance_access(
+        db, current_user.id, instance_id
+    ):
+        raise HTTPException(status_code=403, detail="您没有权限访问此实例")
 
     password = InstanceService.get_decrypted_password(instance)
     if not password:

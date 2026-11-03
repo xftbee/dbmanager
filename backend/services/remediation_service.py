@@ -253,6 +253,9 @@ class RemediationService:
         row = await cls.get_action(db, action_id)
         if row.status != "pending_approval":
             raise RemediationError(f"当前状态 {row.status} 不能审批")
+        # P0 修复：禁止自审批（提交人与审批人不能是同一人，即使是管理员）
+        if row.created_by and int(row.created_by) == int(user.id):
+            raise RemediationError("不能审批自己提交的处置动作")
         row.status = "approved"
         row.approved_by = user.id
         row.approved_at = datetime.now()
