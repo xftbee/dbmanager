@@ -5,7 +5,7 @@
 >
 > 分支：`aiops-dev`
 > 创建日期：2026-10-31
-> 状态：待开工（Step 1 未开始）
+> 状态：P1-P3 已完成（Step 1-19）；P4 观测深度增强待开工（Step 20-22）
 
 ---
 
@@ -60,6 +60,10 @@ git checkout main && git merge --no-ff aiops-dev -m "feat: AIOps MVP (P0+P1)"
 | 6 | 告警渠道先不定 | **先做通用 Webhook 适配器** | 一个适配器同时支持飞书/企微/钉钉，后续换渠道不改代码 |
 | 7 | — | **MVP 只打通 MySQL 单实例** | 先验证链路，避免 12 种指标口径差异导致返工 |
 | 8 | 用 `brew services` 托管 VM 进程 | **改用 `scripts/start-vm.sh` 手动启停** | 本机执行环境禁止注册 launchd GUI 任务（`Bootstrap failed: 5`）；数据目录也须避开受保护路径 |
+| 9 | RCA 变更源直接查 `sql_workflows` | **改查统一 `change_events` 表** | 工单只是变更的一部分，参数调整/备份/处置/发版都不在工单里；统一事件流才能让 RCA 说清「什么变了」 |
+| 10 | 各实例告警独立分发 | **按拓扑关系做风暴合并** | 无拓扑时 10 个实例同时报警就是 10 条工单；有了主从/集群关系才能算爆炸半径、收敛关联告警 |
+| 11 | 以为数据库指标够用 | **补主机层 `dbm_host_*` 指标** | 数据库变慢一半原因在宿主机（iowait/内存）；只有 DB 指标时诊断到顶是「慢查询多了」 |
+| 12 | 远程实例主机指标也想采 | **MVP 只采与 exporter 同机的主机** | 远程主机需 SSH/agent，复杂度高且与「直连不建隧道」约定冲突；文档明示后续可用 node_exporter 补 |
 
 ### 归档：为将来保留的两个可选项
 - `brew install prometheus` — 若日后要迁回纯 Prometheus 生态
@@ -581,3 +585,143 @@ audit: submit 3 / approve 3 / execute success 1 / execute error 2 / reject 1
 | MCP 被外部客户端滥用 | 只读工具集，无变更能力；按 `MCP_USERNAME` 的身份做 IDOR 校验 | 移除 mcpServers 配置 |
 
 **整体回滚**：`git checkout main`，VM 侧 `brew services stop victoriametrics`，不影响原系统功能。
+
+---
+
+## 8. P4 观测深度增强（Step 20-22，待开工）
+
+> 背景（2026-11-07 缺口评审）：P1-P3 的采集→检测→诊断→处置链路已跑通，但仍是「单库、
+> 单指标、单机」的 AIOps。三个最严重缺口：变更源不全、无拓扑、无主机层视角。
+> 本阶段三步是同一件事的三个面——让「异常」能挂到「**什么变了、影响到谁、宿主机怎么样**」，
+> 补完后现有 RCA 的价值直接翻倍。
+
+### Step 20 · 统一变更事件时间轴（change_events）
+
+**目标**：RCA 的第 3 事实源从「只查 `sql_workflows`」升级为全平台统一变更流。
+
+**数据表**（同步更新 `init_db.sql`）
+```sql
+change_events     -- id, instance_id(可空=平台级事件), source(workflow/remediation/backup/
+                  --   config/scale/replication/manual), title, detail(JSON), trace_id
+                  --   (关联 workflow_id / action_id / task_id), operator_id, occurred_at, created_at
+                  -- 索引：(instance_id, occurred_at)、(source, occurred_at)
+```
+
+**埋点清单**（写入点全部挂在既有状态流转处，不新增进程）
+
+| source | 挂载点 | 时机 |
+|---|---|---|
+| workflow | `workflow_service` 状态流转 | 工单执行成功 / 审批通过 |
+| remediation | `remediation_service.execute()` | 处置动作 succeeded（含 custom_sql / kill_session） |
+| backup | `scheduler_service` / `backup_service` | 备份任务完成或失败 |
+| config | `instances.py` 更新实例 | 对比新旧字段 diff，有变化才写（记录改了什么参数） |
+| manual | 新增 `POST /api/v1/changes` | 运维人员在 UI 手工登记发版/扩容/主从切换 |
+
+**改造点**
+| 文件 | 改动 |
+|---|---|
+| `backend/models/change.py`（新增） | `ChangeEvent` ORM |
+| `backend/services/change_service.py`（新增） | `record_change()`（失败只记日志，不阻断主流程）+ 分页查询 |
+| `backend/services/rca_service.py` | 第 3 源改为查 `change_events`（trace_id 反查工单补详情）；输出 suspects 证据带 source 标签 |
+| `backend/api/v1/endpoints/changes.py`（新增） | 手工登记 + 列表查询（走 `PermissionService` IDOR 校验） |
+| `frontend/src/views/aiops/DiagnosisView.vue` | RCA Tab 时间轴上叠变更事件（不同 source 不同标记），点击下钻 detail |
+
+**验收**
+```
+1. 执行一条 DDL 工单 → change_events 自动出现 source=workflow 记录
+2. 手工 POST /changes 登记一次「发版」→ 记录出现
+3. 构造含变更的 30min 窗口调 RCA → suspects 中出现带 source=workflow 的证据项
+4. 空窗口调 RCA → 不虚构变更证据（沿用「无数据如实说明」原则）
+```
+
+**回滚**：逐个注释埋点；表保留无害。
+
+---
+
+### Step 21 · 轻量 CMDB / 实例拓扑
+
+**目标**：具备爆炸半径计算与关联告警收敛能力。
+
+**数据表**
+```sql
+instance_topology -- id, instance_id, parent_instance_id(可空), relation_type
+                  --   (replica_of / cluster_member_of / serves_app), app_name(可空), enabled
+                  -- 约束：parent 必须是已存在实例；禁止成环（写入时沿 parent 链校验）
+```
+
+**改造点**
+| 文件 | 改动 |
+|---|---|
+| `backend/models/topology.py`（新增） | `InstanceTopology` ORM |
+| `backend/services/topology_service.py`（新增） | 关系 CRUD、成环校验、`get_subtree(instance_id)` / `get_cluster_members()` / `get_affected_scope()`（爆炸半径） |
+| `backend/api/v1/endpoints/topology.py`（新增） | GET/PUT `/instances/{id}/topology`（编辑仅 admin，普通用户只读） |
+| `backend/services/alert_service.py` | **风暴合并**：同一拓扑子树 10min 内 firing ≥ 3 条 → 合并为 1 条集群级事件（level 取最高），子事件 status 置 `suppressed`（事件模型需加该状态） |
+| `backend/services/rca_service.py` | 新增第 5 证据源：父实例/同集群成员异常（父库 down 导致从库延迟，是最高频根因） |
+| `backend/services/aiops_tools.py` | 新增第 10 个工具 `get_topology(instance_id)`（同步进 MCP SPECS，能力不漂移） |
+| `frontend/src/views/connections/InstancesView.vue` | 顶部按拓扑分组展示（主从缩进列表，先不做画布） |
+
+**验收**
+```
+1. 建 localmysql → test_instance 的 replica_of 关系（成环写入被 400 拒绝）
+2. 人为让父库 dbm_up=0 → 集群级合并事件 1 条，子告警 suppressed，Webhook 只收 1 条
+3. get_affected_scope(父实例) 返回含从库的影响面列表
+4. 诊断 Agent 提问「从库为什么延迟」时工具轨迹中出现 get_topology 调用
+```
+
+**回滚**：清空 `instance_topology` 即恢复各实例独立告警。
+
+---
+
+### Step 22 · 主机层指标采集（dbm_host_*）
+
+**目标**：补齐宿主机视角，让「数据库慢」能归因到磁盘 IO / 内存 / CPU。
+
+**选型决策**：不引入 node_exporter（多一个进程、且与「只有 VM 一个外部组件」原则冲突）。
+在 `metrics_exporter.py` 内用 **psutil** 采集本机主机指标。**MVP 只采与 exporter 同机部署的实例**
+（本机 MySQL 即命中）；远程实例不输出 `dbm_host_*` series（下游按「无数据按满分/不参与判定」处理，
+与健康分现有降级策略一致），后续需要时再接 node_exporter，不改本层代码。
+
+**新增指标**
+| 指标名 | 含义 |
+|---|---|
+| `dbm_host_cpu_percent` | CPU 使用率（含 user/system） |
+| `dbm_host_iowait_percent` | iowait 占比（磁盘瓶颈首要信号） |
+| `dbm_host_mem_used_percent` | 内存使用率 |
+| `dbm_host_disk_io_read_bytes_per_sec` / `..._write_...` | 数据盘读写吞吐（速率由 VM `rate()` 派生） |
+| `dbm_host_disk_used_percent` | 数据盘使用率（相对 `disk_used_bytes` 更直观） |
+| `dbm_host_net_bytes_recv_per_sec` / `..._sent_...` | 网络吞吐 |
+
+**改造点**
+| 文件 | 改动 |
+|---|---|
+| `backend/requirements.txt` | 新增 `psutil`（锁定版本） |
+| `backend/services/metrics_exporter.py` | `_collect_host()` 分支：实例 host 为 `127.0.0.1`/`localhost` 时输出 `dbm_host_*`，否则跳过（失败输出 warning 日志，不影响 DB 指标） |
+| `backend/services/vm_client.py` | `TREND_METRICS` 增加 `host_cpu` / `host_iowait` / `host_mem` 三项 |
+| `backend/services/anomaly_detector.py` | 参与指标追加 `host_iowait` |
+| `backend/services/rca_service.py` | 新增主机维度的嫌疑规则：iowait 高 →「宿主机磁盘 IO 瓶颈」；mem 高 →「内存不足可能引发 swap」 |
+| `frontend/src/views/monitor/MonitorView.vue` | 趋势 Tab 指标下拉自动获得新项（跟随 TREND_METRICS） |
+
+**刻意不做**（本步）：健康分不加主机维度——加维度要动 5 维权重和所有已发布口径，等 Step 20-22
+稳定后单独决策（记入变更记录）。
+
+**验收**
+```
+1. VM 中出现 dbm_host_* series（仅 instance_id=1，远程实例无）
+2. 后台跑 60s CPU 压测（yes > /dev/null）→ dbm_host_cpu_percent 明显抬升
+3. 人为制造 iowait 峰值后调 RCA → suspects 出现「宿主机磁盘 IO 瓶颈」证据
+4. 移除 psutil 采集分支编译仍通过（采集失败不影响 /metrics 整体输出）
+```
+
+**回滚**：删 psutil 依赖 + 注释 `_collect_host` 分支。
+
+---
+
+### P4 合并前检查单（新增）
+
+- [ ] Step 20-22 各一个原子提交，`change_events` / `instance_topology` 同步进 `init_db.sql`（空库重建 32 张表）
+- [ ] 所有新埋点「失败只记日志不阻断主流程」（遵循禁止死循环重试约定）
+- [ ] `changes` / `topology` 新端点全部过 `get_current_user` + IDOR 校验（沿用安全基线）
+- [ ] RCA 新证据源在无数据时如实降级，不虚构
+- [ ] MCP 工具 SPECS 同步（`get_topology` 进 tools/list，前后端能力不漂移）
+- [ ] `python -m compileall` + `npm run build` + `vue-tsc` 通过
+- [ ] `AGENTS.md` 同步：表数 30→32、路由数、工具 9→10、新配置项
