@@ -36,22 +36,29 @@
         <template v-else>
           <div v-for="db in databases" :key="db">
             <!-- Database Row -->
-            <div class="flex items-center gap-1.5 px-3 py-1.5 cursor-pointer transition-colors"
-              :class="selectedDb === db
+            <div class="flex items-center gap-1.5 px-3 py-1.5 cursor-pointer transition-colors select-none"
+              :class="expandedDb === db
                 ? 'text-primary'
-                : 'text-gray-400 hover:text-gray-200'"
-              :style="selectedDb === db ? 'background: rgba(30,144,255,0.08)' : ''"
-              @click="selectDb(db)">
-              <ChevronRight class="w-3 h-3 flex-shrink-0 transition-transform"
-                :class="selectedDb === db ? 'rotate-90' : ''" />
-              <HardDrive class="w-3 h-3 flex-shrink-0" :class="selectedDb === db ? 'text-primary' : 'text-blue-400/50'" />
+                : (selectedDb === db ? 'text-gray-200' : 'text-gray-400 hover:text-gray-200')"
+              :style="expandedDb === db ? 'background: rgba(30,144,255,0.08)' : ''"
+              :title="expandedDb === db ? '点击收起' : '点击展开'"
+              @click="toggleDb(db)">
+              <ChevronRight class="w-3 h-3 flex-shrink-0 transition-transform duration-150"
+                :class="expandedDb === db ? 'rotate-90' : ''" />
+              <HardDrive class="w-3 h-3 flex-shrink-0" :class="expandedDb === db ? 'text-primary' : 'text-blue-400/50'" />
               <span class="text-xs truncate flex-1">{{ db }}</span>
+              <span v-if="expandedDb === db && !loadingTables" class="text-[10px] text-gray-600 font-mono">
+                {{ tables.length }}
+              </span>
             </div>
 
             <!-- Tables -->
-            <template v-if="selectedDb === db">
+            <template v-if="expandedDb === db">
               <div v-if="loadingTables" class="flex items-center justify-center py-3">
                 <Loader2 class="w-3.5 h-3.5 text-primary animate-spin" />
+              </div>
+              <div v-else-if="!tables.length" class="pl-8 pr-3 py-1.5 text-[10px] text-gray-700">
+                无数据表
               </div>
               <div v-else v-for="table in tables" :key="table.name"
                 class="flex items-center gap-2 pl-8 pr-3 py-1.5 cursor-pointer transition-all duration-100"
@@ -295,7 +302,9 @@ function onModalClose() {
 
 const connStore = useConnectionStore()
 const selectedConnId = ref<number | null>(null)
-const selectedDb = ref('')
+const selectedDb = ref('')        // 当前库（右侧内容与查询用）
+const expandedDb = ref('')        // 树里展开的库（与 selectedDb 解耦：收起不清空右侧）
+const tablesDb = ref('')          // tables 当前属于哪个库，避免重复请求
 const selectedTable = ref('')
 const databases = ref<string[]>([])
 const tables = ref<any[]>([])
@@ -329,10 +338,7 @@ function formatRowCount(n: number | undefined) {
   return String(n)
 }
 
-async function onConnChange() {
-  databases.value = []
-  selectedDb.value = ''
-  selectedTable.value = ''
+async function loadDatabases() {
   if (!selectedConnId.value) return
   loadingDbs.value = true
   const res: any = await connectionApi.getDatabases(selectedConnId.value).catch(() => ({ databases: [] }))
@@ -340,15 +346,47 @@ async function onConnChange() {
   loadingDbs.value = false
 }
 
-async function selectDb(db: string) {
-  selectedDb.value = db
-  selectedTable.value = ''
-  tables.value = []
+async function loadTables(db: string) {
   if (!selectedConnId.value) return
   loadingTables.value = true
   const res: any = await connectionApi.getTables(selectedConnId.value, db).catch(() => ({ tables: [] }))
   tables.value = res.tables || []
+  tablesDb.value = db
   loadingTables.value = false
+}
+
+async function onConnChange() {
+  databases.value = []
+  selectedDb.value = ''
+  expandedDb.value = ''
+  tablesDb.value = ''
+  tables.value = []
+  selectedTable.value = ''
+  if (!selectedConnId.value) return
+  await loadDatabases()
+}
+
+/**
+ * 点击库名：未展开则展开并选中；已展开则收起（右侧内容保持不变）
+ */
+async function toggleDb(db: string) {
+  // 已展开 → 收起
+  if (expandedDb.value === db) {
+    expandedDb.value = ''
+    return
+  }
+
+  expandedDb.value = db
+  // 切换到另一个库时清空表选中；回到原库则保留右侧当前表
+  const sameDb = selectedDb.value === db
+  if (!sameDb) {
+    selectedDb.value = db
+    selectedTable.value = ''
+  }
+  if (!selectedConnId.value) return
+  // 表清单已加载过则不重复请求
+  if (tablesDb.value === db) return
+  await loadTables(db)
 }
 
 async function selectTable(table: string) {
@@ -376,6 +414,18 @@ async function loadTableData() {
 }
 
 async function refresh() {
-  if (selectedConnId.value) await onConnChange()
+  if (!selectedConnId.value) return
+  const keepExpanded = expandedDb.value
+  await loadDatabases()
+  // 刷新后保留展开态：库还在就重新拉一次表清单
+  if (keepExpanded && databases.value.includes(keepExpanded)) {
+    expandedDb.value = keepExpanded
+    tablesDb.value = ''
+    await loadTables(keepExpanded)
+  } else {
+    expandedDb.value = ''
+    tablesDb.value = ''
+    tables.value = []
+  }
 }
 </script>

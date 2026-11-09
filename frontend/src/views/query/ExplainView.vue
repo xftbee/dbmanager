@@ -69,7 +69,8 @@
             <li v-for="(s, idx) in explainResult.suggestions" :key="idx"
               class="text-xs text-gray-300 flex items-start gap-1.5">
               <span class="text-yellow-400 mt-0.5">•</span>
-              <span v-html="s"></span>
+              <!-- 建议文案是服务端生成的纯文本，用插值避免 v-html 注入 -->
+              <span>{{ s }}</span>
             </li>
           </ul>
         </div>

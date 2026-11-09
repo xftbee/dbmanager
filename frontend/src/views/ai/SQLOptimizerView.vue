@@ -288,7 +288,7 @@ onMounted(async () => {
   const saved = localStorage.getItem('ai_config')
   if (saved) try { Object.assign(aiConfig.value, JSON.parse(saved)) } catch {}
   try { 
-    const res = await instanceApi.list()
+    const res: any = await instanceApi.list()
     instances.value = res || []
   } catch {}
 })

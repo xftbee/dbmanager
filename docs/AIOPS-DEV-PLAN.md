@@ -1,0 +1,727 @@
+# DBManager AIOps 开发计划（施工手册）
+
+> 配套文档：`AIOPS-ROADMAP.md`（战略规划：做什么 / 为什么做）
+> 本文档：**怎么做 / 每步操作 / 怎么验收**
+>
+> 分支：`aiops-dev`
+> 创建日期：2026-10-31
+> 状态：P1-P3 已完成（Step 1-19）；P4 观测深度增强待开工（Step 20-22）
+
+---
+
+## 0. 分支策略
+
+```bash
+# 已执行：从 main 拉出开发分支
+git checkout -b aiops-dev      # done @ 8cd93ca
+
+# 日常开发
+git add -A && git commit -m "feat(aiops): xxx"
+
+# 每个 Step 完成后打一个提交，便于回滚定位
+# 全部验收通过后合并
+git checkout main && git merge --no-ff aiops-dev -m "feat: AIOps MVP (P0+P1)"
+```
+
+**约定**
+- 每个 Step 一个原子提交，提交信息带 `feat(aiops): Step N - 描述`
+- 不直接改 `main`；`main` 上只允许 hotfix
+- 新增依赖必须同步更新 `backend/requirements.txt` 并锁定版本
+- 新增表必须同步更新 `backend/init_db.sql`
+
+---
+
+## 1. 环境基线（2026-10-31 已核实）
+
+| 项 | 值 | 影响 |
+|---|---|---|
+| 架构 / 系统 | arm64 / macOS 26.7.1 (Tahoe) | 二进制选 arm64，Homebrew bottle 是 `arm64_tahoe`，正好匹配 |
+| Homebrew | 7.0.11 已装 | 用 brew 安装，无需下载源码 |
+| Docker | **未安装** | 不采用容器方案；将来验证国产库时上 Colima |
+| Ollama | 运行中 `localhost:11434` | bge-m3 / qwen3.5 / gpt-oss:20b 可用（P2 才用） |
+| MySQL | 本地 `127.0.0.1:3306` root 无密码 | MVP 唯一被测实例（instance_id=1, name=localmysql） |
+| 后端 | FastAPI :8000，venv 在 `backend/venv` | 采集数据来源 |
+| 前端 | Vite :5173 | 趋势图与告警中心 |
+| 磁盘 | 剩余 254Gi | VM 保留 30 天足够 |
+
+---
+
+## 2. 变更记录（规划演进，重要）
+
+本节记录规划过程中对原方案的调整，**开发时以本节为准，覆盖 ROADMAP 中已被替换的描述**。
+
+| # | 原方案 | 调整后 | 原因 |
+|---|---|---|---|
+| 1 | 假设可用 Docker 部署时序库 | **改用 Homebrew 二进制** | 本机未安装 Docker；VM 是单静态二进制，无需容器化 |
+| 2 | 独立部署 `vmagent` 采集 | **使用 VM 内置 promscrape** | Homebrew 版 VictoriaMetrics 自带抓取能力（启动参数 `-promscrape.config`），少一个进程 |
+| 3 | 独立部署 `vmalert` 跑 PromQL 阈值规则 | **自研 `rule_evaluator.py`**（APScheduler 每 30s） | vmalert 规则在 YAML、自研基线告警在 DB，会形成两套并行体系；自研可统一事件模型、支持前端可视化编辑规则 |
+| 4 | 外部组件 3 个（vmagent + VM + vmalert） | **外部组件 1 个（VictoriaMetrics）** | 上述 2、3 两条的合并结果 |
+| 5 | Docker 作为前置条件 | **Docker 非必需**；仅在扩展达梦 DM8 / OceanBase 等无 macOS 原生包的数据库时才需要，届时用 Colima 替代 Docker Desktop | 见 ROADMAP「部署组件清单」 |
+| 6 | 告警渠道先不定 | **先做通用 Webhook 适配器** | 一个适配器同时支持飞书/企微/钉钉，后续换渠道不改代码 |
+| 7 | — | **MVP 只打通 MySQL 单实例** | 先验证链路，避免 12 种指标口径差异导致返工 |
+| 8 | 用 `brew services` 托管 VM 进程 | **改用 `scripts/start-vm.sh` 手动启停** | 本机执行环境禁止注册 launchd GUI 任务（`Bootstrap failed: 5`）；数据目录也须避开受保护路径 |
+| 9 | RCA 变更源直接查 `sql_workflows` | **改查统一 `change_events` 表** | 工单只是变更的一部分，参数调整/备份/处置/发版都不在工单里；统一事件流才能让 RCA 说清「什么变了」 |
+| 10 | 各实例告警独立分发 | **按拓扑关系做风暴合并** | 无拓扑时 10 个实例同时报警就是 10 条工单；有了主从/集群关系才能算爆炸半径、收敛关联告警 |
+| 11 | 以为数据库指标够用 | **补主机层 `dbm_host_*` 指标** | 数据库变慢一半原因在宿主机（iowait/内存）；只有 DB 指标时诊断到顶是「慢查询多了」 |
+| 12 | 远程实例主机指标也想采 | **MVP 只采与 exporter 同机的主机** | 远程主机需 SSH/agent，复杂度高且与「直连不建隧道」约定冲突；文档明示后续可用 node_exporter 补 |
+
+### 归档：为将来保留的两个可选项
+- `brew install prometheus` — 若日后要迁回纯 Prometheus 生态
+- `brew install colima docker && colima start --cpu 4 --memory 8` — 若需要容器（国产库验证、CI 集成测试、一键交付）
+
+---
+
+## 3. 施工步骤
+
+### Step 1 · 安装并启动 VictoriaMetrics ✅ 已完成（2026-10-31）
+
+**目标**：`:8428` 可写入、可查询、可持久化。
+
+**实际做法（已适配本机环境，不要照抄原 `brew services` 方案）**
+```bash
+# 1. 安装（bottled 1.155.0，一次成功，18.1MB）
+brew install victoriametrics
+
+# 2. 抓取配置：/opt/homebrew/etc/victoriametrics/scrape.yml
+#    - job "victoriametrics"：自监控
+#    - job "dbmanager"：metrics_path=/metrics，params.target=["1"]，
+#      authorization.credentials=<METRICS_TOKEN>，target=127.0.0.1:8000
+
+# 3. 启停（必须用脚本，原因见下方三个环境问题）
+cd dbmanager
+./scripts/start-vm.sh     # 前台运行；后台用 nohup 或受管理后台任务
+./scripts/stop-vm.sh      # 停止
+```
+
+#### Step 1 遇到并解决的三个环境问题（后续所有常驻服务都会遇到）
+
+| # | 现象 | 根因 | 解决 |
+|---|---|---|---|
+| 1 | `brew services start` 报 `Bootstrap failed: 5: Input/output error`；自写 LaunchAgent + `launchctl bootstrap gui/501` 同样失败 | 当前执行环境禁止注册 GUI 域 launchd 任务 | 放弃守护进程方案，改用 `scripts/start-vm.sh`（前台/受管理后台任务） |
+| 2 | 启动即 panic：`delete /opt/homebrew/var/victoriametrics-data/metadata/minTimestampForCompositeIndex.tmp.1` 被安全规则拦截 | 安全策略禁止删除 `/opt/homebrew/var` 下文件 | `-storageDataPath` 改到 `dbmanager/.data/victoriametrics`（已加入 `.gitignore`） |
+| 3 | 写入后立刻查询返回 `result: []` | VM 默认 `-search.latencyOffset=30s`，查询窗口避开最近 30 秒 | 启动参数加 `-search.latencyOffset=5s`；验证落盘改用 `/api/v1/export` |
+
+**验收结果（已通过）**
+```bash
+# 写入
+curl -s -X POST 'http://127.0.0.1:8428/api/v1/import/prometheus' -d 'dbm_test_metric{instance_id="1"} 42'
+# export 确认落盘
+curl -s 'http://127.0.0.1:8428/api/v1/export?match[]=dbm_test_metric'
+#   → {"metric":{"__name__":"dbm_test_metric","instance_id":"1"},"values":[42],"timestamps":[...]}
+# 5 秒后可查询
+curl -s 'http://127.0.0.1:8428/api/v1/query?query=dbm_test_metric'
+#   → value: [<ts>, "42"]
+# 重启 VM 后数据仍在 → 持久化通过
+# 抓取目标：victoriametrics=up，dbmanager=down（Step 2 待实现端点）
+```
+✅ **通过**
+
+**回滚**：`./scripts/stop-vm.sh`；彻底卸载 `brew uninstall victoriametrics`
+
+---
+
+### Step 2 · 实现导出器与 `/metrics` 端点（MySQL）✅ 已完成（2026-10-31）
+
+**目标**：`GET /metrics?target=<instance_id>` 返回规范 Prometheus 文本。
+
+**产出文件**
+| 文件 | 内容 |
+|---|---|
+| `backend/services/metrics_exporter.py` | `MetricsExporter.render(instance, password, instance_id, scrape_timeout, disk_ttl) -> str`；内部 `_collect_mysql` 一次连接批量查询 |
+| `backend/api/v1/endpoints/metrics.py` | `GET /metrics`，query 参数 `target`；**不走 JWT，走固定 Token + IP 白名单** |
+| `backend/core/config.py` | 新增 `METRICS_TOKEN` / `METRICS_ALLOWED_IPS` / `METRICS_DISK_CACHE_TTL` / `METRICS_SCRAPE_TIMEOUT` / `VM_BASE_URL` / `VM_QUERY_TIMEOUT` |
+| `backend/.env` | 写入 `METRICS_TOKEN`（与 scrape.yml 的 credentials 一致） |
+| `main.py` | `app.include_router(metrics_endpoint.router)` —— **单独注册，不经过 `/api/v1` 前缀** |
+| `core/encryption.py` | 修复：`decrypt_password("")` 直接返回 `""`，不再抛 `InvalidToken` |
+
+**关键约束**
+- 输出 Content-Type：`text/plain; version=0.0.4; charset=utf-8`
+- 采集失败 → `dbm_up 0` + `dbm_exporter_errors_total` +1，**绝不抛 500**（否则 VM 侧看不到任何指标）
+- 单次采集整体超时 5s，磁盘类重查询单独 30s 缓存（Redis 或进程内 TTL）
+- 响应中**只允许出现指标名与数值**，禁止泄露表名、SQL、实例密码等任何业务信息
+
+**实际输出的 14 个指标**
+`dbm_up` / `dbm_scrape_duration_seconds` / `dbm_exporter_errors_total` / `dbm_uptime_seconds` / `dbm_connections_current` / `dbm_connections_running` / `dbm_connections_max_used` / `dbm_connections_limit` / `dbm_questions_total` / `dbm_slow_queries_total` / `dbm_lock_waits_current` / `dbm_innodb_buffer_pool_hit_ratio` / `dbm_open_tables` / `dbm_disk_used_bytes`
+
+**实现要点**
+- `SHOW GLOBAL STATUS` 一次取全量后在 Python 侧过滤，避免多次往返
+- 磁盘用量扫 `information_schema.TABLES` 较重，缓存 300s（`METRICS_DISK_CACHE_TTL`）
+- `SHOW SLAVE STATUS` 在非从库上必报错，失败后缓存 300s 不再重试
+- `dbm_exporter_errors_total` 用进程内字典累计（重启归零，符合 counter 语义）
+- 采集失败一律输出 `dbm_up 0`，**绝不抛 500**
+
+#### 新发现 1：curl 访问 8000 被沙箱网络拦截（影响后续所有联调）
+
+| 现象 | 根因 | 规避方式 |
+|---|---|---|
+| Bash 里 `curl 127.0.0.1:8000` 返回 `upstream connect failed` 或 `HTTP 502`，但后端日志显示请求确实到达 | 命令执行沙箱的代理无法回连本地业务端口 | **改用 VM(8428) 侧验证**：查 `dbm_*` 与 `/api/v1/targets` 即可证明端点正常；8428 未被拦 |
+
+#### 新发现 2：实例密码密文由历史密钥加密
+
+- `db_instances.id=1` 的 `password_encrypted` 非空但当前 `ENCRYPTION_KEY` 解不开
+- 不影响采集：`metrics.py` catch 后按空密码继续，本地 root 无密码可正常连接
+- 彻底修复：在实例编辑页重新保存一次密码即可用当前密钥重新加密
+
+✅ **已通过**
+
+---
+
+### Step 3 · 打通采集链路 ✅ 已完成（2026-10-31）
+
+**验收结果**
+```
+job=dbmanager        health=up
+job=victoriametrics  health=up
+
+VM 中 dbm_* 指标名共 14 个
+
+dbm_up                              1
+dbm_connections_current             2
+dbm_connections_limit             151
+dbm_questions_total             23215   （持续增长，证明采集在跑）
+dbm_slow_queries_total              0
+dbm_innodb_buffer_pool_hit_ratio  0.9695
+dbm_disk_used_bytes          985612288  （≈940MB）
+dbm_scrape_duration_seconds      0.0066  （6.6ms）
+dbm_exporter_errors_total           0
+```
+✅ `up{job="dbmanager"}==1` 且 `dbm_up==1`，数据全部合理
+
+**排障经验**：若 `up==0`，先看 `curl -s 'http://127.0.0.1:8428/api/v1/targets'` 的 `lastError`，再查后端日志确认 `/metrics` 是否被调用。
+
+---
+
+### Step 4 · 趋势查询与前端图表 ✅ 已完成（2026-11-01）
+
+**目标**：`MonitorView` 新增「趋势」Tab，能画 24h/7d 曲线。
+
+**实际产出**
+| 文件 | 内容 |
+|---|---|
+| `backend/services/vm_client.py` | `VMClient.query/query_range`（httpx 连接池复用，超时 5s）；`TREND_METRICS` 语义名→PromQL 映射；`RANGE_PRESETS` 1h(60s步长)/24h(5m)/7d(30m)；`VMClientError` 失败由调用方降级 |
+| `backend/api/v1/endpoints/monitor.py` | 新增 `GET /monitor/trend`（权限校验复用实例逻辑；VM 不可用时降级返回空曲线+`degraded:true`，不报 500）与 `GET /monitor/vm-status`（链路健康） |
+| `frontend/src/api/monitor.ts` | 新增 `getTrend()` / `getVMStatus()` + `TrendResponse` 类型 |
+| `frontend/src/views/monitor/MonitorView.vue` | 新增「趋势」Tab（默认 Tab）+ ECharts 渐变面积图 + 8 指标 × 3 区间切换 + 采集中断提示 |
+
+**指标枚举**（后端 `TREND_METRICS` 为唯一事实源）
+`qps` / `connections` / `threads_running` / `slow_queries_rate` / `buffer_pool_hit_ratio` / `lock_waits` / `disk_used` / `up`
+
+**实现要点**
+- 前端只传语义名，PromQL 由后端构造（不暴露任意查询）
+- 图表在 `nextTick()` 后初始化（v-else-if 挂载时序）；`onUnmounted` dispose 实例
+- 验证方式：沙箱拦 8000，用 `TestClient` 进程内验证 HTTP + 直连 VM 验证数据
+
+✅ **验收通过**：1h 区间 qps 28 个数据点（QPS≈0.1-0.35）、连接数 2、命中率 96.94%、磁盘 939.95MB；非法 metric/range 均返回 400；`vm-status` 返回 `{available: true}`
+
+**提交**：`feat(aiops): Step 4 - 指标趋势查询与可视化`
+
+---
+
+### Step 5 · 健康分与实例列表徽章 ✅ 已完成（2026-11-01）
+
+**目标**：实例列表每行显示 0-100 健康分（红/黄/绿）。
+
+**实际产出**
+| 文件 | 内容 |
+|---|---|
+| `backend/services/health_score.py` | `compute_health()` 单实例 + `compute_health_batch()` 批量（**正则多实例一次查询，8 次往返覆盖所有实例**，无 N+1）；`WEIGHTS` 5 维权重常量 |
+| `backend/api/v1/endpoints/instances.py` | `GET /instances/health`（批量，注册在 `/{instance_id}` 之前避免路径冲突）与 `GET /instances/{id}/health`（详情，走 `PermissionService` 权限校验） |
+| `frontend/src/api/instance.ts` | `getHealthBatch()` / `getHealth()` + `InstanceHealth` / `HealthDimension` 类型 |
+| `frontend/src/views/connections/InstancesView.vue` | 实例名后健康分徽章（圆点+分数），点击跳详情；`unknown` 显示"未采集"灰色 |
+| `frontend/src/views/monitor/HealthScoreView.vue` | 环形总分 + 5 维雷达图（ECharts）+ 扣分原因表格 |
+| `frontend/src/router/index.ts` | 新增 `health/:id` 路由（默认跳 `/instances` 徽章） |
+
+**评分规则**
+| 维度 | 权重 | 扣分逻辑 |
+|---|---|---|
+| 连接数 | 25% | 使用率 <60% 满分；60-80% 扣至 80；80-90% 扣至 40；≥90% 0 分 |
+| 慢查询 | 20% | 0 条/分 满分；<1 条/分 90；1-10 条/分 50；≥10 条/分 0 分 |
+| 锁等待 | 20% | 0 满分；1-4 个 80；5-19 个 40；≥20 个 0 分 |
+| 磁盘 | 20% | <10GB 满分；10-20GB 50；≥20GB 0 分 |
+| 复制 | 15% | 非主从架构满分；延迟 <30s 满分、30-300s 40、≥300s 0 |
+
+分级：≥85 good（绿）/ 70-84 warn（黄）/ <70 critical（红）；`dbm_up=0` 直接 0 分；从未采集 → `score=null, level=unknown`（灰色，不误判为红色）
+
+**设计决策**：健康分从 VM 取最近 30s 的 `last_over_time(...)`，**不直连目标数据库** —— 列表页有 N 个实例时不产生 N 次数据库连接开销；某个维度取数失败视为"无数据按满分"，避免监控自身故障把业务实例打成红色。
+
+**踩坑**：批量查询模板里 `{instance_id=~"..."}` 会被 Python `.format()` 当成占位符报错，需写成 `{{instance_id=~"{ids}"}}`。
+
+✅ **验收通过**
+```
+batch health: 2 个实例 → id=1 localmysql score=100.0 good available=True
+                            id=2 test_instance score=null unknown（未采集）
+detail health: 5 维度，连接数 1% 满分 / 无慢查询 / 无锁等待 / 0.9GB 磁盘 / 非主从
+```
+
+**提交**：`feat(aiops): Step 5 - 实例健康分`
+
+---
+
+### Step 6 · 告警规则与事件（补齐空壳）
+
+**目标**：`alert.py` 从 6 行空壳变为可用模块。
+
+**数据表**（同步更新 `init_db.sql`）
+```sql
+alert_rules      -- id, name, instance_id, metric, operator, threshold, for_seconds,
+                 -- level, enabled, channel_ids(JSON), created_by, created_at, updated_at
+alert_events     -- id, rule_id, instance_id, level, metric_value, status, source(rule/baseline),
+                 -- dedup_key, fired_at, acked_by, acked_at, resolved_at
+alert_channels   -- id, name, type(webhook), url(加密), headers(加密), enabled
+metric_targets   -- id, instance_id, enabled, interval_seconds, last_scrape_at, last_error
+```
+
+**实际产出**
+| 文件 | 内容 |
+|---|---|
+| `backend/models/alert.py` | 重写 4 张表：`alert_rules`（metric/operator/threshold/for_seconds/level/channel_ids/cooldown_minutes）、`alert_events`（状态机 + source + dedup_key + first_hit_at）、`alert_channels`（url/headers 加密）、`metric_targets`（采集开关 + 连续失败计数） |
+| `backend/db/database.py` | `init_db()` 增加 `alert` 模型导入（否则 `create_all` 不会建这 4 张表） |
+| `backend/services/alert_service.py` | 规则校验/CRUD、事件分页查询、ack/resolve、`build_dedup_key`、`get_active_event`（抑制）、`stats`、渠道与 target 查询 |
+| `backend/services/notify_service.py` | 4 种渠道消息体适配（飞书卡片 / 企微 markdown / 钉钉 markdown / 通用 JSON）、`mask_url` 脱敏、投递失败不抛异常 |
+| `backend/schemas/alert.py` | Pydantic v2 模型，渠道响应只含 `url_masked` |
+| `backend/api/v1/endpoints/alert.py` | 13 个接口：规则 CRUD、事件列表/stats/ack/resolve、渠道 CRUD/test、targets 开关 |
+| `backend/init_db.sql` | 追加 4 张表 DDL（含索引与外键） |
+| `frontend/src/api/alert.ts` | 重写：原文件打的是 `/alert`（后端是 `/alerts`）且二次 `res.data` 解包；现统一 `/alerts/*`，导出 `METRIC_OPTIONS`/`OPERATOR_OPTIONS` |
+| `frontend/src/views/ops/AlertView.vue` | 重写为告警中心：3 Tab（事件流/规则/渠道）+ 5 统计卡 + 规则弹窗 + 渠道弹窗 + 测试发送 |
+
+**接口**
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET/POST | `/alerts/rules` | 规则列表/创建 |
+| PUT/DELETE | `/alerts/rules/{id}` | 更新/删除（删除保留历史事件） |
+| GET | `/alerts/events` | 事件分页 + 状态/级别/实例/来源筛选 |
+| GET | `/alerts/stats` | 各状态计数 + 启用规则数 |
+| POST | `/alerts/events/{id}/ack` | 确认 |
+| POST | `/alerts/events/{id}/resolve` | 关闭 |
+| GET/POST | `/alerts/channels` | 渠道列表/创建（仅 admin） |
+| PUT/DELETE | `/alerts/channels/{id}` | 修改/删除（仅 admin） |
+| POST | `/alerts/channels/{id}/test` | 发送测试消息 |
+| GET | `/alerts/targets` | 采集清单 |
+| PUT | `/alerts/targets/{instance_id}` | 启用/禁用采集 |
+
+**安全**
+- 全部接口 `Depends(get_current_user)`；非 admin 需 `PermissionService.check_user_access`（IDOR 校验）
+- 渠道仅 admin 可配置；URL 与 headers 用 Fernet 加密，响应**只返回 `scheme://host/***`**（飞书 token 就在路径里，露任意一段等于泄露凭据）
+- 规则指标走白名单校验（`TREND_METRICS`），不接受任意 PromQL
+
+**踩坑**
+- `{instance_id=~"..."}` 这类 PromQL 大括号会被 Python `.format()` 当占位符 → 需写 `{{ }}`
+- 模型未在 `init_db()` 中 import 时 `create_all` 不建表
+
+✅ **验收通过**
+```
+表数量 24（新增 alert_channels / alert_events / alert_rules / metric_targets）
+创建渠道 201 | 脱敏后 https://open.feishu.cn/*** | 响应不含 token
+创建规则 201 | 非法指标 400 | 规则列表 200
+事件列表 200 total=0 | stats {pending:0,firing:0,ack:0,resolved:0,active_rules:1}
+删除规则/渠道 200
+```
+
+**提交**：`feat(aiops): Step 6 - 告警规则与事件中心`
+
+---
+
+### Step 7 · 规则评估器与 Webhook 通知 ✅ 已完成（2026-11-01）
+
+**目标**：阈值触发后 5 分钟内收到 Webhook。
+
+**实际产出**
+| 文件 | 内容 |
+|---|---|
+| `backend/services/rule_evaluator.py` | `RuleEvaluator.evaluate_once(session_factory)` 一轮评估；`start()/stop()` 挂到既有 `AsyncIOScheduler`（与定时 SQL 共用，不新增进程） |
+| `backend/main.py` | lifespan 中注册（`interval=30s, max_instances=1, coalesce=True`），启停均带 try/except 不影响主服务 |
+
+**`for` 语义实现**
+```
+首次满足 → 建 status=pending，记 first_hit_at（for_seconds=0 直接 firing）
+pending 且 now - first_hit_at >= for_seconds → 转 firing + 通知
+firing / ack 期间 → 不重复建事件、不重复通知（防告警风暴）
+条件恢复 → 该 dedup_key 下未关闭事件全部置 resolved（自动恢复）
+无数据（VM 无该 series）→ 状态未知，不动事件（避免"采集中断"被误判为"已恢复"）
+```
+
+**去重键**：`dedup_key = f"{rule_id}:{instance_id}:{metric}"`（比对计划原文多了 metric，便于同实例多指标独立抑制）
+
+**健壮性设计**
+- 单条规则异常只记日志继续下一条（某实例连不上不拖垮整轮）
+- `target.enabled=false` 的实例直接跳过其规则
+- 先落库再通知；通知失败只把 `notified` 置 False，不影响事件
+
+✅ **验收通过（实测三轮）**
+```
+触发轮: rules=1 matched=1 created=1 fired=1 notified=1
+  → 本地 Webhook 接收器收到 1 条飞书卡片，路径 /hook/test-token 正确
+抑制轮: created=0 fired=0 notified=0，累计仍 1 条（无重复轰炸）
+恢复轮: 阈值上调后 resolved=1，事件状态变 resolved
+for_seconds=60 规则：首轮 pending → 回拨 first_hit_at 61s 后转 firing
+```
+
+**提交**：`feat(aiops): Step 7 - 规则评估器与 Webhook 通知`
+
+---
+
+### Step 8 · 动态基线异常检测
+
+**目标**：无需人工设阈值，识别指标偏离历史基线。
+
+**实际产出**
+| 文件 | 内容 |
+|---|---|
+| `backend/services/anomaly_detector.py` | `AnomalyDetector.detect_once()`：拉 7d 历史（5m 步长）→ 同小时段过滤 → μ/σ → EWMA 平滑当前值 → 偏离判定 → 写/关事件；`start()/stop()` 挂调度器（5min） |
+| `backend/main.py` | lifespan 注册/注销（try/except 包裹，不影响主服务） |
+
+**算法约定**
+- 窗口：`HISTORY_DAYS=7`，`STEP=300s`；只用**与当前小时相同**的历史点（规避白天/凌晨周期）
+- 阈值：`|EWMA(x) - μ| > 3σ`（`SIGMA_K=3.0`）；级别：> 5σ 为 critical，其余 warning
+- 平滑：`EWMA_ALPHA=0.3`，抑制单点毛刺
+- 最小样本：`MIN_SAMPLES=30`，不足则跳过（冷启动保护）；同小时样本不足时退化为全量基线
+- σ 退化保护：σ < 1e-9（常数序列）时用 `max(|μ|*5%, 1e-6)` 作为下限
+- 频率：每 5 分钟一轮；参与指标 6 个（qps/connections/slow_queries_rate/lock_waits/buffer_pool_hit_ratio/disk_used，`up` 不参与）
+- 事件键 `baseline:{instance_id}:{metric}`，与规则告警互不干扰
+
+✅ **验收通过（合成数据，因 VM 仅 1 小时历史会正常触发冷启动保护）**
+```
+异常轮：series=12 anomalies=12 created=12（2 实例 × 6 指标）
+  事件："基线异常：QPS（每秒查询数）" | qps | warning | firing | source=baseline
+恢复轮：resolved=12，全部基线事件转为 resolved
+```
+
+**提交**：`feat(aiops): Step 8 - 动态基线异常检测`
+
+---
+
+## 4. P2 诊断层施工记录（Step 9-12）
+
+> 契约不变：仍然只有 VictoriaMetrics 一个外部进程。LLM 走本地 Ollama，
+> 向量检索用进程内暴力余弦（不引入 Milvus/Qdrant），处置动作复用既有审批流。
+
+### Step 9 AI Provider 抽象层 + 会话持久化
+
+新增 `models/ai.py`（ai_conversations / ai_messages）、`services/llm_provider.py`、
+`services/ai_conversation_service.py`，`/api/v1/ai/conversations*` 由内存态改为落库。
+
+- 双协议：`native`（OpenAI function calling）与 `json`（小模型更稳），`AI_TOOL_MODE=auto` 按模型自动选
+- 降级：主 provider 超时/报错时切 `AI_FALLBACK_MODEL`（默认 gpt-oss:20b）重试一次
+- **关思考链**：qwen3.5 默认输出 think 块，实测同 prompt 17s → 5.8s（`AI_DISABLE_THINKING=True`）
+- 会话分层：会话是对话流水，报告是可复核结论，一对多；消息表存 tool_calls/tool_result 支持回放
+
+### Step 10 RAG 知识增强
+
+`models/knowledge.py` 新增 `kb_embeddings`，`services/rag_service.py` 实现分块 → embedding → 余弦检索，
+接口 `/ai/rag/search|reindex|status`。
+
+- 分块 600 字 / 重叠 80 字，按标题切段优先，避免把代码块拦腰截断
+- 幂等：以 `(article_id, chunk_index, model)` 判重，重复索引不产生副本
+- 实测：`bge-m3` / 1024 维 / 75 篇 → 372 chunks / coverage 1.0 / ready=true
+- 检索「主从复制延迟怎么排查」命中正确文档；分数做了归一化，0.3 以下截断避免污染上下文
+
+### Step 11 诊断工具集 + 诊断 Agent
+
+`services/aiops_tools.py` 共 **9 个只读工具**：list_instances / get_instance_health /
+get_metric_trend / get_active_sessions / get_slow_queries / get_lock_waits /
+get_table_sizes / list_recent_alerts / search_knowledge。
+
+- 注册表统一声明 `function.parameters`，同一份 SPECS 同时供 Agent 与 MCP 使用，能力不会漂移
+- 每个工具进去先做 IDOR 校验（复用 `user_instance_access`），越权返回 `ToolError` 而非 500
+- 结果统一截断 `AI_TOOL_RESULT_MAX_CHARS=2000`，防止单条结果吃满上下文
+- `services/diagnosis_agent.py`：最多 6 轮工具调用，超轮次降级为 `status=partial` 并如实说明缺什么数据
+- 实测（实例 1）：`status=completed steps=2 tool_calls=1 level=info confidence=1.0`，
+  结论「健康分 100，连接使用率 3%，无慢查询、无行锁等待」，报告落 `ai_diagnosis_reports.id=1`
+
+### Step 12 RCA + 容量预测 + 慢 SQL 归因
+
+- `services/rca_service.py`：窗口 30min vs 前 7 天同时段基线做 z-score（k=2.5），
+  叠加告警事件/长事务/变更记录，输出按 score 排序的 suspects + 一句话 conclusion
+- `services/capacity_service.py`：日聚合序列线性回归预测 7/30 天，无磁盘总量指标时用绝对占用
+  （`CAPACITY_WARN_MB=20GB` / `CAPACITY_CRIT_MB=50GB`）；**历史不足 6 个日聚合点直接如实拒绝预测**，
+  不拿 1-2 个点强行外推（实测返回「磁盘历史数据不足，暂无法预测增长趋势」）
+- `services/slow_query_attribution.py`：读 `performance_schema.events_statements_summary_by_digest`，
+  按总耗时排序 + 归一化 SQL 指纹 + 受影响表聚合；无 performance_schema 权限时回退慢日志表
+- 实测：15 条 SQL 指纹 / 累计 40.9s，Top1 `SELECT MAX(trade_date) FROM stock_daily WHERE CODE=?`
+  调用 1974 次平均 4.24ms，结论点名 `stock_daily`、`db_instances`、`stock_basic` 三张表
+
+---
+
+## 5. P3 处置层施工记录（Step 13-17）
+
+### Step 13 处置动作中心 + 变更风险预判
+
+`models/ai.py::AIRemediationAction` + `services/remediation_service.py`，
+状态机 `suggested → pending_approval → approved → executing → succeeded/failed`（另有 rejected/skipped）。
+
+- 高风险动作（kill_session / custom_sql）强制 `pending_approval`，复用既有 `workflow` 工单，
+  审批通过才执行；低风险（analyze_table / collect_stats）可直接执行但仍落审计
+- 执行走既有 `db_executor`，不新开连接、不绕过 SQL 审批
+- `services/change_risk_service.py`：解析 DDL（加列/加索引/改类型/删列）→ 判断是否 INSTANT/INPLACE，
+  结合表体量、长事务、复制延迟给出 risk_level + 原因列表
+- 实测 `ALTER TABLE ... ADD COLUMN remark2 varchar(64)` → `risk_level=medium`、
+  `algorithm=INSTANT`、预估 0.5s，并提示「未能获取表体量，实际耗时可能远高于估算」
+
+**联调中修掉的三个真 Bug**
+
+| 现象 | 根因 | 修复 |
+|---|---|---|
+| `POST /reports/{id}/actions` 500，日志只有一条 `SELECT ... created_at` | `created_at` 是 `server_default`，MySQL 无 RETURNING，flush 后未回填，`to_dict` 首次访问触发懒加载 → async 下 `MissingGreenlet` | 创建后 `await db.refresh(row)`；序列化改 `row.__dict__.get(...)` 安全读取 |
+| execute 报「缺少 database / table 参数」，但 command 里明明写了 `ANALYZE TABLE \`t\`` | `_run` 只读 params，不解析 command | 从 command 正则反解库表名，再回落实例默认库 |
+| 建议状态（suggested）无法拒绝，必须"先提交再驳回" | `reject` 只接受 pending_approval/approved | 把 suggested 纳入可拒绝状态 |
+
+**端到端实测（HTTP 全链路）**
+```
+gen: 200 created=2
+submit: pending_approval → approve: approved
+execute: {"executed": true, "detail": {"sql": "ANALYZE TABLE `dbmanager`.`db_instances`"}}
+reject-high: rejected；再 execute 被拦（400 当前状态 rejected，必须先审批通过）
+audit: submit 3 / approve 3 / execute success 1 / execute error 2 / reject 1
+```
+
+### Step 14 AI 巡检报告
+
+`services/inspection_service.py` + `ai_inspection_reports`，每日 `INSPECTION_HOUR=9` 定时 + 手动触发。
+报告为 Markdown 落库，可下载；`INSPECTION_PUSH_CHANNEL_ID` 非 0 时推送到告警渠道。
+
+- 内容结构：总览评分 → 实例逐个健康分与扣分维度 → 未恢复告警 → Top 慢 SQL → 容量风险 → 建议动作
+- 纯指标部分不依赖 LLM（`use_ai=false` 可跑），LLM 只负责把结论写成可读段落，模型挂了报告仍能出
+- 实测 `id=3 level=good score=100.0`，stats 记录 2 实例 / 1 已评分 / 2 条 warning 告警
+
+### Step 15 ChatOps 接入
+
+`chatops_users` + `services/chatops_service.py` + `/chatops/webhook/{platform}`。
+
+- 支持飞书/企微/钉钉三种回调格式；`CHATOPS_TOKEN` 校验签名，`CHATOPS_REQUIRE_BINDING=True` 时
+  未绑定 open_id 一律拒绝（不暴露任何数据）
+- 指令集：`状态` / `告警` / `诊断 <实例>` / `查 <只读SQL>`，只读 SQL 走与平台一致的权限与脱敏
+- 默认 `CHATOPS_ENABLED=False`，未配置时 `/aiops/status` 的 `features.chatops` 返回 false
+
+### Step 16 MCP Server 化
+
+`backend/mcp_server.py`：stdio JSON-RPC 2.0，initialize / tools/list / tools/call / ping，
+工具来源就是 Step 11 的 SPECS（**9 个工具，零重复实现**）。
+
+- 身份：`MCP_USERNAME` 指定的平台用户，权限与 REST 完全一致（IDOR 校验照旧）
+- **踩坑修复**：`echo=settings.DEBUG` 会把每条 SQL 打到 stdout，把 MCP 帧冲散导致客户端解析失败。
+  修法为进程启动即 `os.environ["DEBUG"]="false"` + `sys.stdout = sys.stderr` 兜底 + 静音 sqlalchemy logger，
+  协议帧单独写原始 stdout。修复后 stdout 帧数=1、纯 JSON
+- 实测 `tools/call list_instances` 返回 2 个实例（localmysql 健康分 100 / test_instance unknown）
+
+### Step 17 前端 AIOps 页面
+
+`api/aiops.ts` + 三个页面，路由 `/aiops/diagnosis`、`/aiops/actions`、`/aiops/inspection`，
+挂在「更多 → 智能与优化」分组。
+
+- DiagnosisView：提问式诊断 + 工具调用轨迹展开 + 根因卡片 + RCA/容量/慢 SQL 归因三个 Tab，
+  容量用 ECharts 折线做历史+预测拼接（预测段虚线）
+- RemediationView：按状态分 Tab，高风险动作显示风险徽章并要求二次确认，执行结果与审计留痕可下钻
+- InspectionView：左侧报告列表 + 右侧 Markdown 渲染（复用 knowledge 的 marked 管线），支持下载
+- `vue-tsc` 新增文件零错误，`vite build` 通过（4.52s）
+
+### Step 18 文档与端到端验收
+
+- `init_db.sql` 补齐 7 张表（kb_embeddings + ai_* 5 张 + chatops_users），
+  空库执行建成 **31 张表**，零报错（临时库 `dbm_sqltest` 验证后已删除）
+- 冒烟：login 200 / status 200（7 个 feature 全 true）/ tools 200 / capacity 200 / rca 200 /
+  slow-sql 200 / change-risk 200 / inspection-generate 200 / inspection-list 200 /
+  rag-status 200（coverage 1.0）/ conversations 200 / reports 200 / actions 200
+- 新增接口 40 条（aiops 21 + ai 14 + chatops 5）
+
+### Step 19 交付前复核（2026-11-01）
+
+对 Step 9-18 做一次独立复核（不依赖开发时的自测结论），发现并修复 5 个实质问题：
+
+| 问题 | 根因 | 修复 |
+|---|---|---|
+| `/ai/chat` 全部 500，提示「禁止访问内网地址: localhost」 | `ai_service._validate_ai_url` 无条件拦 localhost，与自身错误提示「允许 localhost:11434」矛盾 | 拆分 loopback 分支，仅放行 loopback + 11434；其余内网/元数据地址照旧拦截（7 条用例回归） |
+| AI 回答固定 404 `model not found` | 默认模型硬编码 `llama3`，本机未安装 | 模型/地址改取 `settings.AI_MODEL` / `AI_BASE_URL` |
+| AI 请求稳定 60s 超时 | `/api/generate` 未传 `think:false`，qwen3.5 把时间全花在思维链 | 补 `think:false`（旧版 Ollama 不认则去掉重试），**63.4s → 14.8s** |
+| 模型改名/删除后整条 AI 链路瘫痪 | 无兜底 | `LLMProvider._pick_ollama_model` 自动挑可用对话模型重试（实测 `no-such-model-xyz` → `phi4-mini`，2.7s） |
+| 每次启动都告警「SECRET_KEY 未配置」 | 检查 `os.environ`，但 `.env` 由 pydantic 消费、不进 `os.environ` | 改为直接读 `.env` 文件判定，误报消除 |
+
+附带清理：
+
+- `init_db.sql` 删除早期遗留的 `alert_rules` / `alert_channels` / `alert_history` 定义（原脚本 33 条
+  `CREATE TABLE` 里 3 张是废弃版本，靠后段 DROP 覆盖），空库重建 **30 张表**、零报错
+- `AGENTS.md` 表数 31 → 30，移除不存在的 `alert_history` 模型行
+- ChatOps「状态」指令对不可达实例显示 `None 分` → 改为「无数据（采集不可用）」
+
+复核验收（全部实跑）：
+
+- 接口冒烟 **17/17 通过**（aiops 10 + ai 2 + chatops 1 + alerts 1 + monitor 1 + instances 2 + knowledge 1）
+- 会话持久化：建会话 → 对话 → 详情返回 `['user','assistant']` 两条 → 删除，全链路 200
+- ChatOps：临时开 `CHATOPS_ENABLED` → 绑定 open_id → 「状态」返回实例健康概览；错误 token 401
+- 诊断 Agent：健康实例 2 步收束、`root_causes=[]`（不虚构问题）；慢 SQL 提问 3 步调用
+  `get_slow_queries` + `get_instance_health`，结论自洽
+- MCP：`initialize` + `tools/list` 返回 9 个工具，stdout 仅 2 帧协议无污染
+- 后端 `compileall` 通过（186 条路由）、前端 `vite build` 通过、`vue-tsc` 新增文件零错误
+
+---
+
+## 6. 合并前检查单
+
+- [x] 8 个 Step 验收全部通过（P1）
+- [x] P2/P3 Step 9-18 验收通过，40 条新接口冒烟全绿
+- [x] `backend/init_db.sql` 含 4 + 7 张新表，空库可完整初始化（30 张表）
+- [x] `requirements.txt` 无新增未锁定依赖（**零新增 Python 依赖**，httpx/APScheduler 已有）
+- [x] 前后端均无 TypeScript / Python 语法错误（`npm run build` + `python -m compileall`）
+- [x] 安全自查：`/metrics` Token 鉴权、告警渠道 URL 加密、工具层 IDOR 校验、无 SQL 注入、
+      ChatOps 未绑定即拒绝
+- [x] MCP stdout 协议纯净（关闭 SQLAlchemy echo，stdout 仅协议帧）
+- [x] `AGENTS.md` 更新（P2/P3 目录、9 个工具、MCP 用法、新增配置项）
+- [x] Step 19 交付前复核通过（17/17 接口、5 个实质问题已修）
+
+---
+
+## 7. 已知风险与回滚
+
+| 风险 | 应对 | 回滚方式 |
+|---|---|---|
+| 采集放大压垮大库 | 磁盘类查询 5min 降频；失败 3 次自动禁用 target 并告警（遵循项目「禁止死循环重试」约定） | 关闭 `metric_targets.enabled` |
+| `/metrics` 无 JWT | 固定 Token + IP 白名单双保险；响应仅含指标数值 | 直接下线该路由 |
+| VM 磁盘写满 | `-retentionPeriod=30d` + 监控自身 `vm_free_disk_space_bytes` | 调小保留期或清理 `/opt/homebrew/var/victoriametrics-data` |
+| 评估器与业务调度器争抢资源 | 共用 APScheduler，但独立 job id，限制单次执行时长 20s | 注释 lifespan 中注册代码 |
+| 前端图表拖慢页面 | 趋势数据按 range 降采样（step = range/300） | 移除 Tab |
+| LLM 幻觉出错误根因 | 强制「工具优先」：结论必须引用工具返回的 evidence；无数据时输出 `partial` 并明说缺什么，不硬编结论 | 关掉 `use_ai` 走纯指标路径 |
+| 小模型不按 JSON 格式输出 | `extract_json` 容错解析（剥离 ```json / 前后缀噪声）；解析失败降级到 `chat` 纯文本结论 | `AI_TOOL_MODE=json` 或换更大模型 |
+| 处置动作误执行 | 高危动作强制工单审批 + 二次确认，全部落 `ai_remediation_actions` 与 audit_logs 双向可查 | 置 actions 为 `rejected`，撤回权限 |
+| ChatOps 被伪造回调 | `CHATOPS_TOKEN` 校验 + open_id 绑定白名单，默认关闭 | `CHATOPS_ENABLED=False` |
+| MCP 被外部客户端滥用 | 只读工具集，无变更能力；按 `MCP_USERNAME` 的身份做 IDOR 校验 | 移除 mcpServers 配置 |
+
+**整体回滚**：`git checkout main`，VM 侧 `brew services stop victoriametrics`，不影响原系统功能。
+
+---
+
+## 8. P4 观测深度增强（Step 20-22，待开工）
+
+> 背景（2026-11-07 缺口评审）：P1-P3 的采集→检测→诊断→处置链路已跑通，但仍是「单库、
+> 单指标、单机」的 AIOps。三个最严重缺口：变更源不全、无拓扑、无主机层视角。
+> 本阶段三步是同一件事的三个面——让「异常」能挂到「**什么变了、影响到谁、宿主机怎么样**」，
+> 补完后现有 RCA 的价值直接翻倍。
+
+### Step 20 · 统一变更事件时间轴（change_events）
+
+**目标**：RCA 的第 3 事实源从「只查 `sql_workflows`」升级为全平台统一变更流。
+
+**数据表**（同步更新 `init_db.sql`）
+```sql
+change_events     -- id, instance_id(可空=平台级事件), source(workflow/remediation/backup/
+                  --   config/scale/replication/manual), title, detail(JSON), trace_id
+                  --   (关联 workflow_id / action_id / task_id), operator_id, occurred_at, created_at
+                  -- 索引：(instance_id, occurred_at)、(source, occurred_at)
+```
+
+**埋点清单**（写入点全部挂在既有状态流转处，不新增进程）
+
+| source | 挂载点 | 时机 |
+|---|---|---|
+| workflow | `workflow_service` 状态流转 | 工单执行成功 / 审批通过 |
+| remediation | `remediation_service.execute()` | 处置动作 succeeded（含 custom_sql / kill_session） |
+| backup | `scheduler_service` / `backup_service` | 备份任务完成或失败 |
+| config | `instances.py` 更新实例 | 对比新旧字段 diff，有变化才写（记录改了什么参数） |
+| manual | 新增 `POST /api/v1/changes` | 运维人员在 UI 手工登记发版/扩容/主从切换 |
+
+**改造点**
+| 文件 | 改动 |
+|---|---|
+| `backend/models/change.py`（新增） | `ChangeEvent` ORM |
+| `backend/services/change_service.py`（新增） | `record_change()`（失败只记日志，不阻断主流程）+ 分页查询 |
+| `backend/services/rca_service.py` | 第 3 源改为查 `change_events`（trace_id 反查工单补详情）；输出 suspects 证据带 source 标签 |
+| `backend/api/v1/endpoints/changes.py`（新增） | 手工登记 + 列表查询（走 `PermissionService` IDOR 校验） |
+| `frontend/src/views/aiops/DiagnosisView.vue` | RCA Tab 时间轴上叠变更事件（不同 source 不同标记），点击下钻 detail |
+
+**验收**
+```
+1. 执行一条 DDL 工单 → change_events 自动出现 source=workflow 记录
+2. 手工 POST /changes 登记一次「发版」→ 记录出现
+3. 构造含变更的 30min 窗口调 RCA → suspects 中出现带 source=workflow 的证据项
+4. 空窗口调 RCA → 不虚构变更证据（沿用「无数据如实说明」原则）
+```
+
+**回滚**：逐个注释埋点；表保留无害。
+
+---
+
+### Step 21 · 轻量 CMDB / 实例拓扑
+
+**目标**：具备爆炸半径计算与关联告警收敛能力。
+
+**数据表**
+```sql
+instance_topology -- id, instance_id, parent_instance_id(可空), relation_type
+                  --   (replica_of / cluster_member_of / serves_app), app_name(可空), enabled
+                  -- 约束：parent 必须是已存在实例；禁止成环（写入时沿 parent 链校验）
+```
+
+**改造点**
+| 文件 | 改动 |
+|---|---|
+| `backend/models/topology.py`（新增） | `InstanceTopology` ORM |
+| `backend/services/topology_service.py`（新增） | 关系 CRUD、成环校验、`get_subtree(instance_id)` / `get_cluster_members()` / `get_affected_scope()`（爆炸半径） |
+| `backend/api/v1/endpoints/topology.py`（新增） | GET/PUT `/instances/{id}/topology`（编辑仅 admin，普通用户只读） |
+| `backend/services/alert_service.py` | **风暴合并**：同一拓扑子树 10min 内 firing ≥ 3 条 → 合并为 1 条集群级事件（level 取最高），子事件 status 置 `suppressed`（事件模型需加该状态） |
+| `backend/services/rca_service.py` | 新增第 5 证据源：父实例/同集群成员异常（父库 down 导致从库延迟，是最高频根因） |
+| `backend/services/aiops_tools.py` | 新增第 10 个工具 `get_topology(instance_id)`（同步进 MCP SPECS，能力不漂移） |
+| `frontend/src/views/connections/InstancesView.vue` | 顶部按拓扑分组展示（主从缩进列表，先不做画布） |
+
+**验收**
+```
+1. 建 localmysql → test_instance 的 replica_of 关系（成环写入被 400 拒绝）
+2. 人为让父库 dbm_up=0 → 集群级合并事件 1 条，子告警 suppressed，Webhook 只收 1 条
+3. get_affected_scope(父实例) 返回含从库的影响面列表
+4. 诊断 Agent 提问「从库为什么延迟」时工具轨迹中出现 get_topology 调用
+```
+
+**回滚**：清空 `instance_topology` 即恢复各实例独立告警。
+
+---
+
+### Step 22 · 主机层指标采集（dbm_host_*）
+
+**目标**：补齐宿主机视角，让「数据库慢」能归因到磁盘 IO / 内存 / CPU。
+
+**选型决策**：不引入 node_exporter（多一个进程、且与「只有 VM 一个外部组件」原则冲突）。
+在 `metrics_exporter.py` 内用 **psutil** 采集本机主机指标。**MVP 只采与 exporter 同机部署的实例**
+（本机 MySQL 即命中）；远程实例不输出 `dbm_host_*` series（下游按「无数据按满分/不参与判定」处理，
+与健康分现有降级策略一致），后续需要时再接 node_exporter，不改本层代码。
+
+**新增指标**
+| 指标名 | 含义 |
+|---|---|
+| `dbm_host_cpu_percent` | CPU 使用率（含 user/system） |
+| `dbm_host_iowait_percent` | iowait 占比（磁盘瓶颈首要信号） |
+| `dbm_host_mem_used_percent` | 内存使用率 |
+| `dbm_host_disk_io_read_bytes_per_sec` / `..._write_...` | 数据盘读写吞吐（速率由 VM `rate()` 派生） |
+| `dbm_host_disk_used_percent` | 数据盘使用率（相对 `disk_used_bytes` 更直观） |
+| `dbm_host_net_bytes_recv_per_sec` / `..._sent_...` | 网络吞吐 |
+
+**改造点**
+| 文件 | 改动 |
+|---|---|
+| `backend/requirements.txt` | 新增 `psutil`（锁定版本） |
+| `backend/services/metrics_exporter.py` | `_collect_host()` 分支：实例 host 为 `127.0.0.1`/`localhost` 时输出 `dbm_host_*`，否则跳过（失败输出 warning 日志，不影响 DB 指标） |
+| `backend/services/vm_client.py` | `TREND_METRICS` 增加 `host_cpu` / `host_iowait` / `host_mem` 三项 |
+| `backend/services/anomaly_detector.py` | 参与指标追加 `host_iowait` |
+| `backend/services/rca_service.py` | 新增主机维度的嫌疑规则：iowait 高 →「宿主机磁盘 IO 瓶颈」；mem 高 →「内存不足可能引发 swap」 |
+| `frontend/src/views/monitor/MonitorView.vue` | 趋势 Tab 指标下拉自动获得新项（跟随 TREND_METRICS） |
+
+**刻意不做**（本步）：健康分不加主机维度——加维度要动 5 维权重和所有已发布口径，等 Step 20-22
+稳定后单独决策（记入变更记录）。
+
+**验收**
+```
+1. VM 中出现 dbm_host_* series（仅 instance_id=1，远程实例无）
+2. 后台跑 60s CPU 压测（yes > /dev/null）→ dbm_host_cpu_percent 明显抬升
+3. 人为制造 iowait 峰值后调 RCA → suspects 出现「宿主机磁盘 IO 瓶颈」证据
+4. 移除 psutil 采集分支编译仍通过（采集失败不影响 /metrics 整体输出）
+```
+
+**回滚**：删 psutil 依赖 + 注释 `_collect_host` 分支。
+
+---
+
+### P4 合并前检查单（新增）
+
+- [ ] Step 20-22 各一个原子提交，`change_events` / `instance_topology` 同步进 `init_db.sql`（空库重建 32 张表）
+- [ ] 所有新埋点「失败只记日志不阻断主流程」（遵循禁止死循环重试约定）
+- [ ] `changes` / `topology` 新端点全部过 `get_current_user` + IDOR 校验（沿用安全基线）
+- [ ] RCA 新证据源在无数据时如实降级，不虚构
+- [ ] MCP 工具 SPECS 同步（`get_topology` 进 tools/list，前后端能力不漂移）
+- [ ] `python -m compileall` + `npm run build` + `vue-tsc` 通过
+- [ ] `AGENTS.md` 同步：表数 30→32、路由数、工具 9→10、新配置项

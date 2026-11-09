@@ -8,6 +8,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+from core.sql_safety import quote_ident, validate_identifier, validate_where_condition
 from models.connection import DbConnection
 
 
@@ -26,19 +27,21 @@ class ArchiveService:
         """获取数据库中的所有表"""
         import aiomysql
 
+        database = validate_identifier(database, "库名")
+        _db = quote_ident(database)
         connection = await aiomysql.connect(
             host=conn.host, port=conn.port,
             user=conn.username, password=password,
             db=database, connect_timeout=10
         )
         async with connection.cursor(aiomysql.DictCursor) as cursor:
-            await cursor.execute(f"SHOW TABLE STATUS FROM `{database}`")
+            await cursor.execute(f"SHOW TABLE STATUS FROM {_db}")
             tables = await cursor.fetchall()
 
             # 获取每个表的列信息
             for t in tables:
                 table_name = t.get("Name")
-                await cursor.execute(f"SHOW COLUMNS FROM `{database}`.`{table_name}`")
+                await cursor.execute(f"SHOW COLUMNS FROM {_db}.{quote_ident(table_name)}")
                 columns = await cursor.fetchall()
                 t["columns"] = columns
 
@@ -50,13 +53,15 @@ class ArchiveService:
         """获取表的列信息"""
         import aiomysql
 
+        database = validate_identifier(database, "库名")
+        table = validate_identifier(table, "表名")
         connection = await aiomysql.connect(
             host=conn.host, port=conn.port,
             user=conn.username, password=password,
             db=database, connect_timeout=10
         )
         async with connection.cursor(aiomysql.DictCursor) as cursor:
-            await cursor.execute(f"SHOW COLUMNS FROM `{database}`.`{table}`")
+            await cursor.execute(f"SHOW COLUMNS FROM {quote_ident(database)}.{quote_ident(table)}")
             columns = await cursor.fetchall()
         connection.close()
         return columns
@@ -73,7 +78,10 @@ class ArchiveService:
                 db=database, connect_timeout=10
             )
             with connection.cursor() as cursor:
-                cursor.execute(f"SHOW INDEX FROM `{database}`.`{table}` WHERE Key_name = 'PRIMARY'")
+                cursor.execute(
+                    f"SHOW INDEX FROM {quote_ident(database)}.{quote_ident(table)} "
+                    f"WHERE Key_name = 'PRIMARY'"
+                )
                 result = cursor.fetchone()
             connection.close()
             if result:
@@ -101,10 +109,14 @@ class ArchiveService:
         dest_database = dest_database or source_database
         dest_table = dest_table or f"{source_table}_archive"
 
-        # 构建 WHERE 条件
+        # 安全：标识符统一校验 + 反引号转义，避免 `t` UNION SELECT ... 逃逸
+        _st = quote_ident(validate_identifier(source_table, "源表名"))
+        _tc = quote_ident(validate_identifier(time_column, "时间列"))
+
+        # 构建 WHERE 条件（安全：禁止堆叠语句/注释截断/UNION 取值）
         where_clause = ""
         if condition:
-            where_clause = f" WHERE {condition}"
+            where_clause = f" WHERE {validate_where_condition(condition)}"
 
         connection = await aiomysql.connect(
             host=conn.host, port=conn.port,
@@ -114,7 +126,7 @@ class ArchiveService:
 
         async with connection.cursor(aiomysql.DictCursor) as cursor:
             # 1. 获取总行数
-            count_sql = f"SELECT COUNT(*) as cnt FROM `{source_table}`{where_clause}"
+            count_sql = f"SELECT COUNT(*) as cnt FROM {_st}{where_clause}"
             await cursor.execute(count_sql)
             count_row = await cursor.fetchone()
             estimated_rows = min(count_row.get("cnt", 0), max_rows)
@@ -122,8 +134,8 @@ class ArchiveService:
             # 2. 获取时间范围
             try:
                 await cursor.execute(
-                    f"SELECT MIN(`{time_column}`) as min_t, MAX(`{time_column}`) as max_t "
-                    f"FROM `{source_table}`{where_clause}"
+                    f"SELECT MIN({_tc}) as min_t, MAX({_tc}) as max_t "
+                    f"FROM {_st}{where_clause}"
                 )
                 time_range_row = await cursor.fetchone()
                 time_range = {
@@ -135,8 +147,8 @@ class ArchiveService:
 
             # 3. 获取样本数据（前5条）
             sample_sql = (
-                f"SELECT * FROM `{source_table}`{where_clause} "
-                f"ORDER BY `{time_column}` LIMIT 5"
+                f"SELECT * FROM {_st}{where_clause} "
+                f"ORDER BY {_tc} LIMIT 5"
             )
             await cursor.execute(sample_sql)
             sample_rows = await cursor.fetchall()
@@ -189,6 +201,12 @@ class ArchiveService:
         dest_table = dest_table or f"{source_table}_archive"
         task_id = ArchiveService._gen_task_id()
 
+        # 安全：标识符统一校验 + 反引号转义（此方法会执行 DELETE / DROP TABLE）
+        _st = quote_ident(validate_identifier(source_table, "源表名"))
+        _dd = quote_ident(validate_identifier(dest_database, "目标库名"))
+        _dt = quote_ident(validate_identifier(dest_table, "目标表名"))
+        _tc = quote_ident(validate_identifier(time_column, "时间列"))
+
         # 初始化任务状态
         ArchiveService._tasks[task_id] = {
             "task_id": task_id,
@@ -208,10 +226,10 @@ class ArchiveService:
             "batches": []
         }
 
-        # 构建 WHERE 条件
+        # 构建 WHERE 条件（安全：禁止堆叠语句/注释截断/UNION 取值）
         where_clause = ""
         if condition:
-            where_clause = f" WHERE {condition}"
+            where_clause = f" WHERE {validate_where_condition(condition)}"
 
         connection = await aiomysql.connect(
             host=conn.host, port=conn.port,
@@ -222,7 +240,7 @@ class ArchiveService:
         try:
             async with connection.cursor(aiomysql.DictCursor) as cursor:
                 # 1. 获取总行数
-                await cursor.execute(f"SELECT COUNT(*) as cnt FROM `{source_table}`{where_clause}")
+                await cursor.execute(f"SELECT COUNT(*) as cnt FROM {_st}{where_clause}")
                 count_row = await cursor.fetchone()
                 total_rows = min(count_row.get("cnt", 0), max_rows)
                 total_batches = (total_rows + batch_size - 1) // batch_size
@@ -231,16 +249,14 @@ class ArchiveService:
                 ArchiveService._tasks[task_id]["total_batches"] = total_batches
 
                 # 2. 确保目标表存在（与源表同结构）
-                await cursor.execute(f"SHOW CREATE TABLE `{source_table}`")
+                await cursor.execute(f"SHOW CREATE TABLE {_st}")
                 create_result = await cursor.fetchone()
                 if create_result:
                     create_sql = create_result.get("Create Table", "")
                     # 替换表名创建归档表
-                    create_archive = create_sql.replace(
-                        f"`{source_table}`", f"`{dest_table}`"
-                    )
+                    create_archive = create_sql.replace(_st, _dt)
                     try:
-                        await cursor.execute(f"DROP TABLE IF EXISTS `{dest_database}`.`{dest_table}`")
+                        await cursor.execute(f"DROP TABLE IF EXISTS {_dd}.{_dt}")
                         await cursor.execute(create_archive)
                     except Exception as e:
                         # 目标表可能已存在，忽略
@@ -269,9 +285,10 @@ class ArchiveService:
                     # 获取主键列（用于 DELETE）
                     if not delete_order_columns:
                         await cursor.execute(
-                            f"SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.STATISTICS "
-                            f"WHERE TABLE_SCHEMA='{source_database}' AND TABLE_NAME='{source_table}' "
-                            f"AND INDEX_NAME='PRIMARY' ORDER BY SEQ_IN_INDEX"
+                            "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.STATISTICS "
+                            "WHERE TABLE_SCHEMA=%s AND TABLE_NAME=%s "
+                            "AND INDEX_NAME='PRIMARY' ORDER BY SEQ_IN_INDEX",
+                            (source_database, source_table)
                         )
                         pk_rows = await cursor.fetchall()
                         delete_order_columns = [r["COLUMN_NAME"] for r in pk_rows]
@@ -280,8 +297,8 @@ class ArchiveService:
                     while batch_attempts < max_attempts:
                         try:
                             select_sql = (
-                                f"SELECT * FROM `{source_table}`{where_clause} "
-                                f"ORDER BY `{time_column}` LIMIT {batch_size}"
+                                f"SELECT * FROM {_st}{where_clause} "
+                                f"ORDER BY {_tc} LIMIT {int(batch_size)}"
                             )
                             await cursor.execute(select_sql)
                             rows = await cursor.fetchall()
@@ -296,14 +313,14 @@ class ArchiveService:
                             # 批量插入
                             if rows:
                                 placeholders = ", ".join(["%s"] * len(rows[0]))
-                                columns = ", ".join([f"`{c}`" for c in rows[0].keys()])
+                                columns = ", ".join(quote_ident(c) for c in rows[0].keys())
                                 values = [
                                     tuple(v for v in row.values())
                                     for row in rows
                                 ]
 
                                 insert_sql = (
-                                    f"INSERT INTO `{dest_database}`.`{dest_table}` "
+                                    f"INSERT INTO {_dd}.{_dt} "
                                     f"({columns}) VALUES ({placeholders})"
                                 )
                                 await cursor.executemany(insert_sql, values)
@@ -353,15 +370,15 @@ class ArchiveService:
                         pk_col = delete_order_columns[0]
                         # 获取已归档的主键值
                         await cursor.execute(
-                            f"SELECT `{pk_col}` FROM `{dest_database}`.`{dest_table}` "
-                            f"ORDER BY `{pk_col}` LIMIT {archived}"
+                            f"SELECT {quote_ident(pk_col)} FROM {_dd}.{_dt} "
+                            f"ORDER BY {quote_ident(pk_col)} LIMIT {int(archived)}"
                         )
                         archived_pks = await cursor.fetchall()
                         if archived_pks:
                             pk_values = [r[pk_col] for r in archived_pks]
                             placeholders = ", ".join(["%s"] * len(pk_values))
                             delete_sql = (
-                                f"DELETE FROM `{source_table}` WHERE `{pk_col}` IN ({placeholders})"
+                                f"DELETE FROM {_st} WHERE {quote_ident(pk_col)} IN ({placeholders})"
                             )
                             await cursor.execute(delete_sql, pk_values)
                             deleted_rows = cursor.rowcount

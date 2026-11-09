@@ -76,7 +76,7 @@
               <p class="text-[11px] text-gray-400">{{ type }}</p>
               <p class="text-lg font-bold text-purple-300">{{ count }}</p>
             </div>
-            <component :is="getSensitiveIcon(type)" class="w-5 h-5 text-purple-500/50" />
+            <component :is="getSensitiveIcon(String(type))" class="w-5 h-5 text-purple-500/50" />
           </div>
         </div>
 

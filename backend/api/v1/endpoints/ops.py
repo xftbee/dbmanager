@@ -20,6 +20,7 @@ from schemas.ops import (
     ReplicationTopologyResponse, OpsApiResponse
 )
 from core.security import get_current_user
+from core.sql_safety import SqlSafetyError, validate_identifier
 from models.user import User
 
 router = APIRouter(prefix="/ops", tags=["运维管理"])
@@ -366,6 +367,14 @@ async def get_ddl_table_info(
 ):
     """获取表信息（用于 DDL 变更）"""
     instance, password = await get_instance_and_check_permission(instance_id, db, current_user)
+
+    # 安全：database / table 会拼进 `SHOW CREATE TABLE \`db\`.\`t\`` 等语句，
+    # 反引号未转义时可用 `t` UNION SELECT ... -- 越权读取同实例其他库。
+    try:
+        database = validate_identifier(database, "数据库名")
+        table = validate_identifier(table, "表名")
+    except SqlSafetyError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
     info = await DDLService.get_table_info(instance, password, database, table)
     return {"success": True, "data": info}

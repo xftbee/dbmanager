@@ -44,7 +44,8 @@
           class="px-4 py-2.5 rounded-xl flex items-start gap-2 text-xs"
           style="background: rgba(255,71,87,0.08); border: 1px solid rgba(255,71,87,0.2)">
           <AlertTriangle class="w-4 h-4 text-red-400 flex-shrink-0 mt-0.5" />
-          <span class="text-red-300" v-html="alert"></span>
+          <!-- 告警文案是纯文本，用插值即可；v-html 会放大后端数据里的 XSS 面 -->
+          <span class="text-red-300">{{ alert }}</span>
         </div>
       </div>
 

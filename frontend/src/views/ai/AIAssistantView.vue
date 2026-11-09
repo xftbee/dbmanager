@@ -306,7 +306,7 @@ onMounted(async () => {
   }
   // 加载实例列表
   try {
-    const res = await instanceApi.list()
+    const res: any = await instanceApi.list()
     instances.value = res || []
   } catch {}
 })

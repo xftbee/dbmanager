@@ -182,6 +182,7 @@ const contentRef = ref<HTMLElement | null>(null)
 import { Search, ChevronRight, Eye, Tag, FileSearch, BookOpen } from 'lucide-vue-next'
 import { knowledgeApi, type KbCategory, type KbSection, type KbArticle, type KbArticleDetail, type SearchResult } from '../../api/knowledge'
 import { marked } from 'marked'
+import { sanitizeHtml } from '../../utils/sanitize'
 import hljs from 'highlight.js'
 import 'highlight.js/styles/github-dark.css'
 
@@ -239,7 +240,8 @@ const categoryBadgeStyle = computed(() => {
 
 const renderedContent = computed(() => {
   if (!currentArticle.value?.content) return ''
-  return marked.parse(currentArticle.value.content)
+  // 消毒后再渲染：知识库内容由服务的种子脚本/管理员维护，但仍按不可信处理
+  return sanitizeHtml(marked.parse(currentArticle.value.content) as string)
 })
 
 // ── Methods ─────────────────────────────────────────────────────────────────

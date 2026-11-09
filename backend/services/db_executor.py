@@ -103,15 +103,17 @@ class MySQLExecutor:
     @staticmethod
     async def get_table_schema(conn: DbConnection, password: str, database: str, table: str) -> Dict:
         import aiomysql
+        from core.sql_safety import validate_identifier, quote_ident
+        table = quote_ident(validate_identifier(table, "表名"))
         connection = await aiomysql.connect(
             host=conn.host, port=conn.port,
             user=conn.username, password=password,
             db=database, connect_timeout=5
         )
         async with connection.cursor() as cursor:
-            await cursor.execute(f"DESCRIBE `{table}`")
+            await cursor.execute(f"DESCRIBE {table}")
             cols = await cursor.fetchall()
-            await cursor.execute(f"SHOW INDEX FROM `{table}`")
+            await cursor.execute(f"SHOW INDEX FROM {table}")
             idxs = await cursor.fetchall()
         connection.close()
         columns = [{"field": c[0], "type": c[1], "null": c[2], "key": c[3], "default": c[4], "extra": c[5]} for c in cols]
@@ -542,9 +544,12 @@ class ClickHouseExecutor:
     @staticmethod
     async def get_table_schema(conn: DbConnection, password: str, database: str, table: str) -> Dict:
         import aiohttp
+        from core.sql_safety import validate_identifier, quote_ident
         url = ClickHouseExecutor._build_url(conn)
         auth = aiohttp.BasicAuth(conn.username or "default", password or "")
-        sql = f"DESCRIBE TABLE `{database}`.`{table}` FORMAT JSONCompact"
+        _db = quote_ident(validate_identifier(database, "库名"))
+        _tb = quote_ident(validate_identifier(table, "表名"))
+        sql = f"DESCRIBE TABLE {_db}.{_tb} FORMAT JSONCompact"
         async with aiohttp.ClientSession() as session:
             async with session.post(
                 url,

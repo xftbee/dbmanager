@@ -123,8 +123,18 @@ class DDLService:
 
     @staticmethod
     async def get_table_info(conn: DbConnection, password: str, database: str, table: str) -> Dict[str, Any]:
-        """获取表信息"""
+        """
+        获取表信息。
+
+        纵深防御：即使调用方漏做校验，这里也会拒绝非法标识符并转义反引号，
+        避免 `t` UNION SELECT ... 之类的注入穿透到 SQL。
+        """
         import aiomysql
+        from core.sql_safety import quote_ident, validate_identifier
+
+        database = validate_identifier(database, "数据库名")
+        table = validate_identifier(table, "表名")
+        db_id, tb_id = quote_ident(database), quote_ident(table)
 
         connection = await aiomysql.connect(
             host=conn.host, port=conn.port,
@@ -132,13 +142,13 @@ class DDLService:
             db=database, connect_timeout=10
         )
         async with connection.cursor(aiomysql.DictCursor) as cursor:
-            await cursor.execute(f"SHOW CREATE TABLE `{database}`.`{table}`")
+            await cursor.execute(f"SHOW CREATE TABLE {db_id}.{tb_id}")
             create_result = await cursor.fetchone()
 
-            await cursor.execute(f"SELECT COUNT(*) as cnt FROM `{database}`.`{table}`")
+            await cursor.execute(f"SELECT COUNT(*) as cnt FROM {db_id}.{tb_id}")
             count_result = await cursor.fetchone()
 
-            await cursor.execute(f"SHOW COLUMNS FROM `{database}`.`{table}`")
+            await cursor.execute(f"SHOW COLUMNS FROM {db_id}.{tb_id}")
             columns = await cursor.fetchall()
 
         connection.close()

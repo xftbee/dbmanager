@@ -7,7 +7,7 @@ from services.user_service import UserService
 from services.audit_service import AuditService
 from core.security import (
     create_access_token, create_refresh_token, decode_token,
-    get_current_user, add_token_to_blacklist,
+    get_current_user, add_token_to_blacklist, is_token_blacklisted,
     check_login_rate_limit, record_login_failure, clear_login_failures,
     validate_password_strength,
 )
@@ -26,8 +26,9 @@ async def login(
 ):
     client_ip = request.client.host if request.client else None
 
-    # P1 修复：登录频率限制
-    rate_limit_err = check_login_rate_limit(client_ip or "unknown")
+    # P1 修复：登录频率限制（按 IP + 用户名双维度，防反代后全站锁死与定向撞库）
+    rate_key = f"{client_ip or 'unknown'}|{body.username}"  # IP 维度
+    rate_limit_err = check_login_rate_limit(rate_key)
     if rate_limit_err:
         await AuditService.log_action(
             db=db,
@@ -39,14 +40,14 @@ async def login(
 
     user = await UserService.authenticate_user(db, body.username, body.password)
     if not user:
-        # P1 修复：记录失败次数
-        record_login_failure(client_ip or "unknown")
+        # P1 修复：记录失败次数（IP + 用户名双维度）
+        record_login_failure(rate_key)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="用户名或密码错误")
     if not user.is_active:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="账户已被禁用")
 
     # 登录成功 - 清除失败计数
-    clear_login_failures(client_ip or "unknown")
+    clear_login_failures(rate_key)
 
     # 登录成功 - 先写审计日志（同步方式，确保 session 还在）
     await AuditService.log_action(
@@ -92,12 +93,28 @@ async def logout(
 
 @router.post("/refresh", response_model=Token)
 async def refresh_token(body: TokenRefresh, db: AsyncSession = Depends(get_db)):
-    """P1 修复：refresh 时将旧 refresh token 加入黑名单（token rotation）"""
+    """P1 修复：refresh 时将旧 refresh token 加入黑名单（token rotation，一次性使用）"""
     old_token = body.refresh_token
     payload = decode_token(old_token)
     if payload.get("type") != "refresh":
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="无效的刷新令牌")
     user_id = payload.get("sub")
+    if not user_id:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="无效的刷新令牌")
+
+    # P0 修复（2026-11-03）：refresh token 一次性使用——重放立即拒绝
+    if is_token_blacklisted(old_token):
+        # 审计失败不能影响安全拒绝本身（audit_logs.user_id 非空，此处无合法身份）
+        try:
+            await AuditService.log_action(
+                db=db, user_id=int(user_id), username=None,
+                action_type="refresh", status="blocked",
+                detail="检测到 refresh token 重放，已拒绝"
+            )
+        except Exception:
+            pass
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="刷新令牌已使用，请重新登录")
+
     user = await UserService.get_user_by_id(db, int(user_id))
     if not user or not user.is_active:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="用户不存在")

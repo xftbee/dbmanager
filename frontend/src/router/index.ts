@@ -27,6 +27,7 @@ const router = createRouter({
         { path: 'permissions', name: 'Permissions', component: () => import('../views/users/PermissionsView.vue') },
         { path: 'users', name: 'Users', component: () => import('../views/users/UsersView.vue') },
         { path: 'monitor', name: 'Monitor', component: () => import('../views/monitor/MonitorView.vue') },
+        { path: 'health/:id', name: 'HealthScore', component: () => import('../views/monitor/HealthScoreView.vue') },
         { path: 'ops', name: 'Ops', component: () => import('../views/ops/OpsLayout.vue') },
         { path: 'backup', name: 'Backup', component: () => import('../views/ops/BackupView.vue') },
         { path: 'diagnostics', name: 'Diagnostics', component: () => import('../views/ops/DiagnosticsView.vue') },
@@ -42,6 +43,10 @@ const router = createRouter({
         { path: 'scheduler', name: 'Scheduler', component: () => import('../views/scheduler/SchedulerView.vue') },
         { path: 'ai-assistant', name: 'AIAssistant', component: () => import('../views/ai/AIAssistantView.vue') },
         { path: 'sql-optimizer', name: 'SQLOptimizer', component: () => import('../views/ai/SQLOptimizerView.vue') },
+        // P2/P3：AIOps 诊断与处置
+        { path: 'aiops/diagnosis', name: 'AIOpsDiagnosis', component: () => import('../views/aiops/DiagnosisView.vue') },
+        { path: 'aiops/actions', name: 'AIOpsActions', component: () => import('../views/aiops/RemediationView.vue') },
+        { path: 'aiops/inspection', name: 'AIOpsInspection', component: () => import('../views/aiops/InspectionView.vue') },
       ]
     },
     { path: '/:pathMatch(.*)*', redirect: '/' }

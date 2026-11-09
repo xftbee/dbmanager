@@ -13,6 +13,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from contextlib import asynccontextmanager
 from api.v1.router import api_router
+from api.v1.endpoints import metrics as metrics_endpoint
 from core.config import settings
 from db.database import init_db, AsyncSessionLocal
 from core.logger import logger
@@ -41,9 +42,51 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"⚠️ 调度器启动失败（不影响主服务）: {e}")
 
+    # 启动告警规则评估器（每 30s 一轮）
+    try:
+        from services.rule_evaluator import RuleEvaluator
+        from db.database import AsyncSessionLocal as EvalSessionFactory
+        if RuleEvaluator.start(EvalSessionFactory):
+            logger.info("✅ 告警规则评估器已启动（每 30s）")
+    except Exception as e:
+        logger.warning(f"⚠️ 告警评估器启动失败（不影响主服务）: {e}")
+
+    # 启动动态基线异常检测（每 5min 一轮）
+    try:
+        from services.anomaly_detector import AnomalyDetector
+        from db.database import AsyncSessionLocal as DetectSessionFactory
+        if AnomalyDetector.start(DetectSessionFactory):
+            logger.info("✅ 动态基线异常检测已启动（每 5min）")
+    except Exception as e:
+        logger.warning(f"⚠️ 基线检测启动失败（不影响主服务）: {e}")
+
+    # 启动每日 AI 巡检（默认 09:00）
+    try:
+        from services.inspection_service import InspectionService
+        from db.database import AsyncSessionLocal as InspectSessionFactory
+        if InspectionService.start(InspectSessionFactory):
+            logger.info(f"✅ AI 巡检任务已启动（每日 {settings.INSPECTION_HOUR}:00）")
+    except Exception as e:
+        logger.warning(f"⚠️ 巡检任务启动失败（不影响主服务）: {e}")
+
     yield
 
-    # 停止调度器
+    # 停止告警评估器与调度器
+    try:
+        from services.inspection_service import InspectionService
+        InspectionService.stop()
+    except Exception:
+        pass
+    try:
+        from services.anomaly_detector import AnomalyDetector
+        AnomalyDetector.stop()
+    except Exception:
+        pass
+    try:
+        from services.rule_evaluator import RuleEvaluator
+        RuleEvaluator.stop()
+    except Exception:
+        pass
     try:
         from services.scheduler_service import SchedulerService
         SchedulerService.stop()
@@ -73,6 +116,8 @@ app.add_middleware(
 )
 
 app.include_router(api_router)
+# AIOps：Prometheus 指标导出，必须挂在根路径 /metrics（不带 /api/v1 前缀）
+app.include_router(metrics_endpoint.router)
 
 
 # ── 全局异常处理（不泄露内部细节） ──────────────────────────────────────

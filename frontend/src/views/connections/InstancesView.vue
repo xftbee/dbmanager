@@ -56,6 +56,14 @@
               <span class="tag text-xs" :class="`db-badge-${inst.db_type}`">{{ inst.db_type }}</span>
               <span v-if="inst.group_name" class="px-2 py-0.5 rounded text-xs bg-gray-700/50 text-gray-400">{{ inst.group_name }}</span>
               <span v-if="inst.metadata_loaded" class="px-2 py-0.5 rounded text-xs bg-emerald-500/20 text-emerald-400">已加载</span>
+              <!-- 健康分徽章 -->
+              <button v-if="healthMap[inst.id]" @click="goHealth(inst.id)"
+                class="px-2 py-0.5 rounded-full text-xs font-bold flex items-center gap-1 transition-all hover:scale-105"
+                :style="healthBadgeStyle(healthMap[inst.id])"
+                :title="healthMap[inst.id].score === null ? '尚未采集指标' : '查看健康详情'">
+                <span class="w-1.5 h-1.5 rounded-full" :style="{ background: healthDotColor(healthMap[inst.id].level) }" />
+                {{ healthMap[inst.id].score === null ? '未采集' : healthMap[inst.id].score }}
+              </button>
             </div>
             <p class="text-text-secondary text-xs mt-0.5">{{ inst.host }}:{{ inst.port }}{{ inst.database ? ' / ' + inst.database : '' }}</p>
             <p v-if="inst.description" class="text-text-secondary/70 text-xs mt-1">{{ inst.description }}</p>
@@ -92,14 +100,45 @@
 
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
+import { useRouter } from 'vue-router'
 import { Server, Database, HardDrive, Plus, Zap, RefreshCw, Loader2, CheckCircle } from 'lucide-vue-next'
-import { instanceApi, type Instance } from '../../api/instance'
+import { instanceApi, type Instance, type InstanceHealth } from '../../api/instance'
 import InstanceFormModal from './InstanceFormModal.vue'
 
+const router = useRouter()
 const instances = ref<Instance[]>([])
 const showAdd = ref(false)
 const editInst = ref<Instance | null>(null)
 const loadingMeta = ref<Record<number, boolean>>({})
+const healthMap = ref<Record<number, InstanceHealth>>({})
+
+const healthBadgeStyle = (h: InstanceHealth) => {
+  const map: Record<string, { bg: string; border: string; color: string }> = {
+    good: { bg: 'rgba(0,217,165,0.1)', border: 'rgba(0,217,165,0.3)', color: '#00D9A5' },
+    warn: { bg: 'rgba(255,193,7,0.1)', border: 'rgba(255,193,7,0.3)', color: '#ffc107' },
+    critical: { bg: 'rgba(255,71,87,0.1)', border: 'rgba(255,71,87,0.3)', color: '#FF4757' },
+    unknown: { bg: 'rgba(255,255,255,0.05)', border: 'rgba(255,255,255,0.15)', color: '#9ca3af' },
+  }
+  const s = map[h.level] ?? map.unknown
+  return { background: s.bg, border: `1px solid ${s.border}`, color: s.color }
+}
+
+const healthDotColor = (level: string) =>
+  ({ good: '#00D9A5', warn: '#ffc107', critical: '#FF4757', unknown: '#6b7280' }[level] ?? '#6b7280')
+
+const goHealth = (id: number) => router.push(`/health/${id}`)
+
+async function fetchHealth() {
+  try {
+    const res: any = await instanceApi.getHealthBatch()
+    const items = res?.items ?? {}
+    const mapped: Record<number, InstanceHealth> = {}
+    for (const [k, v] of Object.entries(items)) mapped[Number(k)] = v as InstanceHealth
+    healthMap.value = mapped
+  } catch (e) {
+    console.error('加载健康分失败', e)
+  }
+}
 
 const dbTypeIcon = (type: string) => {
   const map: Record<string, any> = {
@@ -164,5 +203,8 @@ async function onSaved() {
   await fetchInstances()
 }
 
-onMounted(() => fetchInstances())
+onMounted(() => {
+  fetchInstances()
+  fetchHealth()
+})
 </script>

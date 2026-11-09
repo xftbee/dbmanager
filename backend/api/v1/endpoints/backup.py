@@ -13,6 +13,21 @@ from models.user import User
 router = APIRouter(prefix="/backup", tags=["备份恢复"])
 
 
+async def guard_instance_access(db, user: User, instance_id: int):
+    """P0 修复：备份属于敏感资产，非管理员需实例归属或已授权"""
+    if user.role == "admin":
+        return
+    from services.instance_service import InstanceService
+    from services.permission_service import PermissionService
+
+    instance = await InstanceService.get_instance(db, instance_id)
+    if instance is not None and getattr(instance, "created_by", None) == user.id:
+        return
+    if await PermissionService.check_instance_access(db, user.id, instance_id):
+        return
+    raise HTTPException(status_code=403, detail="您没有权限查看该实例的备份")
+
+
 # ─────────────────────────────────────────────────────────
 # 请求模型
 # ─────────────────────────────────────────────────────────
@@ -58,6 +73,7 @@ async def create_backup(
     db: AsyncSession = Depends(get_db),
 ):
     """发起一次手动备份（后台异步执行）"""
+    await guard_instance_access(db, current_user, req.instance_id)
     task = await BackupService.create_backup(
         db=db,
         instance_id=req.instance_id,
@@ -81,7 +97,21 @@ async def list_backups(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取备份记录列表"""
+    """获取备份记录列表（非管理员只能看自己有权实例的记录）"""
+    if instance_id is not None:
+        await guard_instance_access(db, current_user, instance_id)
+    elif current_user.role != "admin":
+        from services.permission_service import PermissionService
+        allowed = await PermissionService.get_accessible_instance_ids(db, current_user.id)
+        if not allowed:
+            return {"total": 0, "page": page, "page_size": page_size, "items": []}
+        # 多实例聚合：逐实例取数后合并（保持原有分页语义不变的部分由 service 保证）
+        merged = {"total": 0, "page": page, "page_size": page_size, "items": []}
+        for iid in allowed:
+            part = await BackupService.list_backups(db, iid, page, page_size)
+            merged["total"] += int(part.get("total") or 0)
+            merged["items"].extend(part.get("items") or [])
+        return merged
     result = await BackupService.list_backups(db, instance_id, page, page_size)
     return result
 
@@ -118,8 +148,10 @@ async def restore_backup(
 async def list_backup_files(
     instance_id: int,
     current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """列出实例的所有备份文件"""
+    await guard_instance_access(db, current_user, instance_id)
     files = await BackupService.get_backup_files(instance_id)
     return {"files": files}
 
@@ -147,8 +179,12 @@ async def list_schedules(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取所有定时备份计划"""
+    """获取定时备份计划（非管理员只看有权实例）"""
     items = await BackupService.list_scheduled_backups(db)
+    if current_user.role != "admin":
+        from services.permission_service import PermissionService
+        allowed = set(await PermissionService.get_accessible_instance_ids(db, current_user.id))
+        items = [s for s in items if getattr(s, "instance_id", None) in allowed]
     return [_sb_to_dict(s) for s in items]
 
 

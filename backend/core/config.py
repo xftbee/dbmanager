@@ -46,6 +46,63 @@ class Settings(BaseSettings):
     AI_CONCURRENCY_LIMIT: int = 5  # AI 请求最大并发数
     AI_REQUEST_TIMEOUT: int = 60   # AI 请求超时（秒）
 
+    # AIOps · Prometheus 指标导出
+    # /metrics 端点不走 JWT（由 vmagent/VM 抓取），改用固定 Token + IP 白名单双重保护
+    # 生产环境必须在 .env 中设置随机 METRICS_TOKEN，且只允许抓取器所在 IP
+    METRICS_TOKEN: str = ""
+    METRICS_ALLOWED_IPS: List[str] = ["127.0.0.1", "::1"]
+    METRICS_DISK_CACHE_TTL: int = 300   # 磁盘用量查询缓存（秒），避免频繁扫 information_schema
+    METRICS_SCRAPE_TIMEOUT: int = 5     # 单次采集超时（秒）
+
+    # VictoriaMetrics 地址（趋势查询 / 告警评估使用）
+    VM_BASE_URL: str = "http://127.0.0.1:8428"
+    VM_QUERY_TIMEOUT: int = 10
+
+    # ── AI Provider（P2 诊断层） ──────────────────────────────────────
+    # 主 provider：ollama（本地）/ openai / deepseek / zhipu / qwen / custom
+    AI_PROVIDER: str = "ollama"
+    AI_MODEL: str = "qwen3.5:latest"
+    AI_BASE_URL: str = "http://127.0.0.1:11434"
+    AI_API_KEY: str = ""
+    # 降级 provider（主 provider 超时或报错时尝试一次，留空则关闭降级）
+    AI_FALLBACK_PROVIDER: str = "ollama"
+    AI_FALLBACK_MODEL: str = "gpt-oss:20b"
+    AI_FALLBACK_BASE_URL: str = "http://127.0.0.1:11434"
+    # 工具调用协议：json（小模型更稳） / native（OpenAI function calling） / auto
+    AI_TOOL_MODE: str = "auto"
+    # 关闭思考链（qwen3.5 / deepseek-r1 等）：诊断只需结论，实测 17s → 5.8s
+    AI_DISABLE_THINKING: bool = True
+    # 是否允许访问回环地址（本地 Ollama 必需；纯云端部署可关闭）
+    AI_ALLOW_LOCAL: bool = True
+    AI_LLM_TIMEOUT: int = 120          # 单次 LLM 调用超时（秒）
+    AI_DIAGNOSIS_MAX_STEPS: int = 6    # 诊断 Agent 最大工具调用轮数
+    AI_DIAGNOSIS_TIMEOUT: int = 240    # 单次诊断总超时（秒）
+    AI_TOOL_RESULT_MAX_CHARS: int = 2000  # 单条工具结果注入上下文的最大长度
+
+    # RAG（知识增强）
+    AI_EMBED_PROVIDER: str = "ollama"
+    AI_EMBED_MODEL: str = "bge-m3:latest"
+    AI_EMBED_BASE_URL: str = "http://127.0.0.1:11434"
+    AI_EMBED_DIM: int = 1024
+    AI_RAG_TOP_K: int = 5
+    AI_RAG_CHUNK_SIZE: int = 600
+    AI_RAG_CHUNK_OVERLAP: int = 80
+    AI_RAG_REINDEX_ON_START: bool = False   # 启动时自动补齐未索引文章
+
+    # ── P3 处置层 ────────────────────────────────────────────────────
+    CHATOPS_ENABLED: bool = False
+    CHATOPS_TOKEN: str = ""            # 入站回调校验串（飞书 Verification Token）
+    CHATOPS_REQUIRE_BINDING: bool = True  # 未绑定 open_id 一律拒绝
+    CHATOPS_TIMEOUT: int = 60
+
+    INSPECTION_ENABLED: bool = True
+    INSPECTION_HOUR: int = 9           # 每日巡检触发小时（本地时区）
+    INSPECTION_PUSH_CHANNEL_ID: int = 0  # 巡检报告推送的告警渠道 ID，0 = 不推送
+
+    # 容量预测阈值（无磁盘总量指标，用绝对占用预警）
+    CAPACITY_WARN_MB: float = 20480.0    # 20GB
+    CAPACITY_CRIT_MB: float = 51200.0    # 50GB
+
     class Config:
         env_file = ".env"
         case_sensitive = True
@@ -54,15 +111,31 @@ class Settings(BaseSettings):
 settings = Settings()
 
 # P0 启动检查：密钥配置警告
+def _env_file_value(env_file: str, key: str) -> str:
+    """读取 .env 中某个键的值（.env 由 pydantic 消费，不会进 os.environ，故需直接读文件）"""
+    try:
+        with open(env_file, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, _, v = line.partition("=")
+                if k.strip() == key:
+                    return v.strip().strip("\"'").strip()
+    except OSError:
+        return ""
+    return ""
+
+
 def _warn_insecure_defaults():
     import os
     env_file = os.path.join(os.path.dirname(__file__), "..", ".env")
-    has_env = os.path.exists(env_file)
 
-    if not has_env or not os.environ.get("SECRET_KEY"):
+    secret = os.environ.get("SECRET_KEY") or _env_file_value(env_file, "SECRET_KEY")
+    if not secret:
         logger.warning(
-            "⚠️  [SECURITY] SECRET_KEY 未从环境变量读取，使用随机临时密钥。"
-            "重启服务后所有 JWT token 将失效！生产环境请在 .env 中设置固定 SECRET_KEY。"
+            "⚠️  [SECURITY] SECRET_KEY 未从环境变量或 .env 读取，使用随机临时密钥。"
+            "重启服务后所有 JWT token 将失效！生产环境请在 backend/.env 中设置固定 SECRET_KEY。"
         )
     if not settings.ENCRYPTION_KEY:
         logger.warning(

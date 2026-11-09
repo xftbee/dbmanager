@@ -1,6 +1,7 @@
 import io
 import csv
 import json
+import re
 import time
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, BackgroundTasks, Request
 from fastapi.responses import StreamingResponse
@@ -21,6 +22,9 @@ from services.favorite_service import FavoriteService
 from services.workflow_service import WorkflowService
 from services.masking_service import MaskingService
 from core.security import get_current_user
+from core.sql_safety import (
+    ensure_readonly_sql, strip_sql_comments, validate_identifier, SqlSafetyError,
+)
 from models.user import User
 from models.connection import DbConnection
 from models.instance import DbInstance
@@ -51,6 +55,54 @@ def _check_redis_command_safety(sql: str):
     # 防止多命令
     if "\n" in sql and any(line.strip() for line in sql.split("\n")[1:]):
         raise HTTPException(status_code=400, detail="Redis 不支持一次执行多条命令")
+
+
+# ── 写语句判定（P0-3：read 权限只读）──────────────────────────────
+_READONLY_FIRST = ("select", "show", "describe", "desc", "explain", "with", "use")
+
+# Redis 只读命令白名单：不在其中的命令一律视为写操作
+_REDIS_READONLY = {
+    "GET", "MGET", "STRLEN", "EXISTS", "TTL", "PTTL", "TYPE", "DBSIZE", "INFO", "PING",
+    "HGET", "HGETALL", "HMGET", "HKEYS", "HVALS", "HLEN", "HEXISTS",
+    "LRANGE", "LLEN", "LINDEX", "SMEMBERS", "SCARD", "SISMEMBER",
+    "ZRANGE", "ZRANGEBYSCORE", "ZSCORE", "ZCARD", "ZCOUNT",
+    "SCAN", "SSCAN", "HSCAN", "ZSCAN",
+}
+
+
+def _is_write_sql(sql: str) -> bool:
+    """去注释后首关键字不是只读前缀 → 视为写语句（INSERT/UPDATE/DDL 等）"""
+    text = strip_sql_comments(sql).strip()
+    return not text.lower().startswith(_READONLY_FIRST)
+
+
+def _is_write_command(sql: str, db_type: str) -> bool:
+    """按数据库类型判定是否为写操作（Redis 用命令白名单，其余用 SQL 首关键字）"""
+    if (db_type or "").lower() == "redis":
+        cmd = (sql or "").strip().split()[0].upper() if (sql or "").strip() else ""
+        return cmd not in _REDIS_READONLY
+    return _is_write_sql(sql)
+
+
+async def _guard_write_permission(
+    db, current_user: User, conn, instance, database: str,
+):
+    """
+    写操作统一防护：
+    - readonly 角色一律拒绝
+    - 实例路径：非管理员需要 write 类型权限
+    - 旧连接路径：仅创建者或管理员（旧连接无权限体系）
+    """
+    if current_user.role == "readonly":
+        raise HTTPException(status_code=403, detail="只读角色不允许执行写操作")
+    if current_user.role == "admin":
+        return
+    if instance is not None:
+        if not await PermissionService.check_user_write_access(db, current_user.id, instance.id, database):
+            raise HTTPException(status_code=403, detail="您对该数据库只有只读权限，写操作需申请 write 权限")
+    else:
+        if getattr(conn, "created_by", None) != current_user.id:
+            raise HTTPException(status_code=403, detail="您没有权限对此连接执行写操作")
 
 
 def get_executor_by_type(db_type: str):
@@ -92,12 +144,18 @@ async def execute_query(
         conn = instance
         conn_type = "instance"
     else:
-        # 旧版：基于连接的查询（兼容性）
+        # 旧版：基于连接的查询（兼容性）——仅创建者或管理员可用（IDOR 防护）
         conn = await ConnectionService.get_connection(db, body.connection_id)
         if not conn:
             raise HTTPException(status_code=404, detail="实例或连接不存在")
+        if current_user.role != "admin" and getattr(conn, "created_by", None) != current_user.id:
+            raise HTTPException(status_code=403, detail="您没有权限使用此连接")
         password = ConnectionService.get_decrypted_password(conn)
         conn_type = "connection"
+
+    # P0-3：写语句需要 write 权限（readonly 角色全局禁写）
+    if _is_write_command(body.sql, getattr(conn, "db_type", "")):
+        await _guard_write_permission(db, current_user, conn, instance, body.database or conn.database)
 
     client_ip = request.client.host if request.client else None
 
@@ -231,7 +289,16 @@ async def export_data(
         conn = await ConnectionService.get_connection(db, body.connection_id)
         if not conn:
             raise HTTPException(status_code=404, detail="连接不存在")
+        # 旧连接仅创建者或管理员可用（IDOR 防护）
+        if current_user.role != "admin" and getattr(conn, "created_by", None) != current_user.id:
+            raise HTTPException(status_code=403, detail="您没有权限使用此连接")
         password = ConnectionService.get_decrypted_password(conn)
+
+    # P0 修复（2026-11-03）：导出仅允许只读语句，堵住绕过工单审批执行 DML/DDL 的通道
+    try:
+        body.sql = ensure_readonly_sql(body.sql, "导出 SQL")
+    except SqlSafetyError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
     try:
         if conn.db_type in ("mysql", "tidb", "oceanbase", "starrocks", "doris"):
@@ -385,6 +452,9 @@ async def import_data(
         conn = await ConnectionService.get_connection(db, connection_id)
         if not conn:
             raise HTTPException(status_code=404, detail="连接不存在")
+        # 旧连接仅创建者或管理员可用（IDOR 防护）
+        if current_user.role != "admin" and getattr(conn, "created_by", None) != current_user.id:
+            raise HTTPException(status_code=403, detail="您没有权限使用此连接")
         password = ConnectionService.get_decrypted_password(conn)
 
     if conn.db_type not in ("mysql", "postgresql", "tidb", "oceanbase", "opengauss"):
@@ -395,12 +465,20 @@ async def import_data(
         if not await PermissionService.check_user_access(db, current_user.id, instance.id, database):
             raise HTTPException(status_code=403, detail="无权访问此数据库")
 
+    # P0-3：导入是写操作，统一走写权限防护
+    await _guard_write_permission(db, current_user, conn, instance, database)
+
     # P1 修复：表名/数据库名白名单校验（防 SQL 注入）
     import re as _re
     if not _re.match(r'^[a-zA-Z0-9_]+$', table):
         raise HTTPException(status_code=400, detail="表名只能包含字母、数字和下划线")
     if not _re.match(r'^[a-zA-Z0-9_]+$', database):
         raise HTTPException(status_code=400, detail="数据库名只能包含字母、数字和下划线")
+
+    # P0 修复：先看 Content-Length，超限直接拒绝（避免先读 10MB+ 进内存）
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > 10 * 1024 * 1024 + 4096:
+        raise HTTPException(status_code=413, detail="文件大小不能超过 10MB")
 
     # 读取文件内容
     content_bytes = await file.read()
@@ -429,6 +507,11 @@ async def import_data(
 
         if not rows:
             raise ValueError("文件内容为空")
+
+        # P1 修复：列名白名单校验（列名会拼进 INSERT/\"col\"，防注入）
+        for c in columns:
+            if not c or not re.fullmatch(r"[A-Za-z0-9_$]+", str(c)):
+                raise ValueError(f"列名不合法：{c!r}（只允许字母、数字、下划线）")
 
         # 构建批量 INSERT SQL 并执行
         import aiomysql
