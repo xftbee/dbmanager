@@ -230,7 +230,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, inject } from 'vue'
+import { ref, computed, inject, watch } from 'vue'
 import { Database, Archive, Rows3, Layers, Settings, Search, Play, Eye, RefreshCw } from 'lucide-vue-next'
 import { opsApi } from '@/api/ops'
 import { queryApi } from '@/api'
@@ -380,8 +380,6 @@ async function cancelArchive() {
   }
 }
 
-import { queryApi } from '@/api'
-import { watch } from 'vue'
 watch(selectedInstanceId, () => {
   loadDatabases()
 }, { immediate: true })

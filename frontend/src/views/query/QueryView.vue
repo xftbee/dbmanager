@@ -115,7 +115,7 @@
         </button>
 
         <!-- Submit to Workflow -->
-        <button @click="() => { if (activeTab?.sql?.trim()) { workflowSql = activeTab.sql; workflowConnectionId = activeTab.connectionId; workflowDatabase = activeTab.database; workflowTitle = '工单'; showWorkflowDialog = true } }"
+        <button @click="() => { if (activeTab?.sql?.trim()) { workflowSql = activeTab.sql; workflowConnectionId = activeTab.connectionId; workflowDatabase = activeTab.database ?? ''; workflowTitle = '工单'; showWorkflowDialog = true } }"
           class="flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs text-orange-400
                  hover:text-orange-300 hover:bg-orange-500/10 transition-all duration-150"
           style="border: 1px solid rgba(255,165,0,0.3)">

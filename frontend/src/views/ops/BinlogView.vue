@@ -465,8 +465,8 @@ async function loadBinlogFiles() {
 
     const res: any = await opsApi.listBinlogFiles(instId)
     binlogFiles.value = res?.files || []
-    currentLogFile.value = data.current_log_file || ''
-    totalSize.value = data.total_size || 0
+    currentLogFile.value = res?.current_log_file || ''
+    totalSize.value = res?.total_size || 0
     if (binlogFiles.value.length > 0 && !selectedFile.value) {
       selectedFile.value = currentLogFile.value || binlogFiles.value[0]?.Log_name || ''
     }

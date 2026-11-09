@@ -29,3 +29,7 @@ env/
 
 # AIOps 本地数据（VictoriaMetrics 存储目录等）
 .data/
+
+# 前端构建缓存（不应入库）
+frontend/tsconfig.app.tsbuildinfo
+frontend/tsconfig.node.tsbuildinfo

@@ -666,7 +666,7 @@ const loadProcesses = async () => {
 const loadSessions = async () => {
   if (!selectedInstanceId.value || activeTab.value !== 'sessions') return
   try {
-    const res = await monitorApi.getSessions(selectedInstanceId.value, sessionKeyword.value || undefined, stateFilter.value || undefined)
+    const res: any = await monitorApi.getSessions(selectedInstanceId.value, sessionKeyword.value || undefined, stateFilter.value || undefined)
     sessions.value = res.items || []
   } catch (e) {
     console.error('加载会话失败', e)
@@ -676,7 +676,7 @@ const loadSessions = async () => {
 const loadSlowQueries = async () => {
   if (!selectedInstanceId.value || activeTab.value !== 'slow-queries') return
   try {
-    const res = await monitorApi.getSlowQueries(selectedInstanceId.value, slowMinTime.value, 200)
+    const res: any = await monitorApi.getSlowQueries(selectedInstanceId.value, slowMinTime.value, 200)
     slowQueries.value = res.items || []
   } catch (e) {
     console.error('加载慢查询失败', e)
@@ -686,7 +686,7 @@ const loadSlowQueries = async () => {
 const loadTransactions = async () => {
   if (!selectedInstanceId.value || activeTab.value !== 'transactions') return
   try {
-    const res = await monitorApi.getTransactions(selectedInstanceId.value, transMinDuration.value)
+    const res: any = await monitorApi.getTransactions(selectedInstanceId.value, transMinDuration.value)
     transactions.value = res.items || []
   } catch (e) {
     console.error('加载长事务失败', e)
