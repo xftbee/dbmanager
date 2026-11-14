@@ -167,6 +167,16 @@ class BackupService:
                     task.completed_at = datetime.now()
                     await db.commit()
 
+                from services.change_service import ChangeService
+                await ChangeService.record_change(
+                    source="backup",
+                    title=f"备份完成：{instance.name} / {database_name or '全部库'}",
+                    instance_id=instance_id,
+                    instance_name=instance.name,
+                    detail={"database": database_name, "backup_type": backup_type,
+                            "file": filename, "file_size": file_size, "checksum": checksum},
+                    trace_id=f"backup#{task_id}",
+                )
                 return {"status": "success", "file_path": filepath, "file_size": file_size, "checksum": checksum}
 
             except Exception as e:
@@ -177,6 +187,16 @@ class BackupService:
                     task.error_message = str(e)[:500]
                     task.completed_at = datetime.now()
                     await db.commit()
+
+                from services.change_service import ChangeService
+                await ChangeService.record_change(
+                    source="backup",
+                    title=f"备份失败：{instance.name} / {database_name or '全部库'}",
+                    instance_id=instance_id,
+                    instance_name=instance.name,
+                    detail={"database": database_name, "backup_type": backup_type, "error": str(e)[:500]},
+                    trace_id=f"backup#{task_id}",
+                )
                 return {"status": "failed", "error": str(e)}
 
     # ─────────────────────────────────────────────────────────

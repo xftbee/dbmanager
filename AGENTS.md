@@ -12,10 +12,10 @@
 | 技术栈 | Vue 3 + TypeScript + Tailwind CSS v4 / FastAPI + SQLAlchemy 2.0 (async) + MySQL |
 | Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
 | Node | 22.x |
-| 后端 API 路由 | 180 条 /api/v1（22 个 endpoint 模块）+ /metrics + /api/health |
-| Service 服务 | 50 个文件 |
-| ORM 模型 | 30 张表（15 个模型文件） |
-| Pydantic Schema | 14 个文件 |
+| 后端 API 路由 | 183 条 /api/v1（23 个 endpoint 模块）+ /metrics + /api/health |
+| Service 服务 | 51 个文件 |
+| ORM 模型 | 31 张表（15 个模型文件） |
+| Pydantic Schema | 15 个文件 |
 | 前端页面 | 44 个页面（49 个 .vue：views 44 + components 4 + App.vue） |
 | 前端 API 层 | 14 个 TypeScript 文件 |
 | Pinia Store | 4 个 |
@@ -143,11 +143,11 @@ curl http://localhost:8000/api/health
 │                                                           │
 │  api/v1/router.py (prefix=/api/v1)                        │
 │      │                                                    │
-│  api/v1/endpoints/ (22 模块, 180 路由)                    │
+│  api/v1/endpoints/ (23 模块, 183 路由)                    │
 │      │                                                    │
 │  services/ (50 服务, 核心业务逻辑)                        │
 │      │                                                    │
-│  models/ (15 文件, 30 张 ORM 表)                          │
+│  models/ (15 文件, 31 张 ORM 表)                          │
 │      │                                                    │
 │  db/database.py (SQLAlchemy 2.0 async, aiomysql)          │
 │                                                           │
@@ -200,6 +200,15 @@ HTTP Request
   ├── health_score       按需     5 维加权（连接/慢查询/锁/磁盘/复制）→ 实例徽章
   └── capacity_service   按需     日聚合线性回归 → 容量预测与耗尽日
 
+【变更时间轴】change_events（RCA 的第三事实源）
+  埋点（独立 session 写入，失败只记日志、不阻断主流程）：
+    workflow_service.execute  → source=workflow   （工单执行成功/失败）
+    remediation_service.execute → source=remediation
+    backup_service.execute    → source=backup     （成功/失败）
+    instances.update          → source=config     （字段 diff，密码不参与）
+    POST /changes             → source=manual     （发版/扩容/主从切换等平台外动作）
+  → rca_service 按「来源权重 × 时间接近度」打分，越近越可疑
+
 【智能层】P2 诊断 / P3 处置
   llm_provider ──→ Ollama / OpenAI 兼容（超时降级 + 模型改名自动回退）
         │
@@ -239,14 +248,14 @@ dbmanager/
 │   ├── main.py                  # ★ FastAPI 入口（sys.path 注入 + lifespan + 中间件）
 │   ├── mcp_server.py            # ★ MCP Server（stdio JSON-RPC，复用只读工具集）
 │   ├── requirements.txt         # Python 依赖（版本已锁定）
-│   ├── init_db.sql              # 完整建表脚本（30 张表）
+│   ├── init_db.sql              # 完整建表脚本（31 张表）
 │   ├── start_prod.sh            # 生产启动脚本（多 Worker）
 │   ├── Dockerfile               # 后端 Docker
 │   ├── .env                     # 环境变量（不提交 git）
 │   ├── .env.example             # 环境变量模板
 │   │
 │   ├── api/v1/                  # API 路由层
-│   │   ├── router.py            # ★ 路由注册中心（22 个模块）
+│   │   ├── router.py            # ★ 路由注册中心（23 个模块）
 │   │   └── endpoints/           # 23 个 endpoint 文件
 │   │       ├── auth.py          # 认证（3 路由）
 │   │       ├── users.py         # 用户管理（7 路由）
@@ -270,9 +279,10 @@ dbmanager/
 │   │       ├── backup.py        # 备份恢复（12 路由）
 │   │       ├── alert.py         # 告警中心：规则/事件/渠道（15 路由）
 │   │       ├── aiops.py         # ★ AIOps：诊断/RCA/容量/慢SQL归因/变更风险/处置/巡检（21 路由）
-│   │       └── chatops.py       # ChatOps 回调与身份绑定（5 路由）
+│   │       ├── chatops.py       # ChatOps 回调与身份绑定（5 路由）
+│   │       └── changes.py       # ★ 变更时间轴：列表/来源枚举/人工登记（3 路由）
 │   │
-│   ├── services/                # ★ 业务逻辑层（50 个文件）
+│   ├── services/                # ★ 业务逻辑层（51 个文件）
 │   │   ├── db_executor.py       # ★ 多数据库执行器（MySQL/PG/MongoDB/Redis/CK/DM8）
 │   │   ├── user_service.py     # 用户服务
 │   │   ├── instance_service.py  # 实例管理（含密码加密/解密）

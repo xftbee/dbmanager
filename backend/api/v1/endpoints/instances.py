@@ -146,7 +146,31 @@ async def update_instance(
     if not instance:
         raise HTTPException(status_code=404, detail="实例不存在")
     _check_instance_ownership(instance, current_user)
+    # 变更前快照，用于 diff（密码不参与比较，也不进时间轴）
+    _WATCH_FIELDS = ("name", "db_type", "host", "port", "database", "username",
+                     "group_name", "limit", "description")
+    before = {f: getattr(instance, f, None) for f in _WATCH_FIELDS}
+
     updated = await InstanceService.update_instance(db, instance_id, body)
+    # 必须先提交：change_events 有指向 db_instances 的外键，埋点用独立 session 写入时
+    # 会对该实例行加共享锁，若本事务仍持有排他锁就会等锁直到超时
+    await db.commit()
+
+    # 参数变更写入统一变更时间轴（失败不影响主流程）
+    from services.change_service import ChangeService
+    after = {f: getattr(updated, f, None) for f in _WATCH_FIELDS}
+    diff = {f: {"before": before[f], "after": after[f]} for f in _WATCH_FIELDS if before[f] != after[f]}
+    if diff:
+        await ChangeService.record_change(
+            source="config",
+            title=f"实例「{after.get('name') or instance_id}」参数变更：" + "、".join(diff.keys()),
+            instance_id=instance_id,
+            instance_name=after.get("name"),
+            detail={"changes": diff},
+            trace_id=f"instance#{instance_id}",
+            operator_id=current_user.id,
+            operator_name=current_user.username,
+        )
     return updated
 
 

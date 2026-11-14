@@ -321,6 +321,7 @@ class RemediationService:
             await db.flush()
             await cls._audit(db, user, "aiops_action_execute", row, "success",
                              f"执行成功：{row.title}", sql_text=row.command)
+            await cls._record_change(row, inst, "succeeded", detail, user)
             return {"executed": True, "detail": detail, "action": cls.to_dict(row)}
         except Exception as e:  # noqa: BLE001
             logger.warning(f"处置动作执行失败 {action_id}: {e}")
@@ -330,8 +331,30 @@ class RemediationService:
             await db.flush()
             await cls._audit(db, user, "aiops_action_execute", row, "error",
                              f"执行失败：{e}", sql_text=row.command)
+            await cls._record_change(row, inst, "failed", {"error": str(e)[:500]}, user)
             return {"executed": False, "error": str(e)[:500], "action": cls.to_dict(row),
                     "elapsed_ms": int((datetime.now() - started).total_seconds() * 1000)}
+
+    @classmethod
+    async def _record_change(cls, row: AIRemediationAction, inst: Any, status: str,
+                             detail: Dict[str, Any], user: User) -> None:
+        """处置动作写入统一变更时间轴（失败只记日志）"""
+        from services.change_service import ChangeService
+        await ChangeService.record_change(
+            source="remediation",
+            title=f"处置动作 #{row.id} {row.title}（{status}）",
+            instance_id=row.instance_id,
+            instance_name=getattr(inst, "name", None),
+            detail={
+                "action_type": row.action_type,
+                "command": row.command,
+                "status": status,
+                "result": detail,
+            },
+            trace_id=f"remediation#{row.id}",
+            operator_id=getattr(user, "id", None),
+            operator_name=getattr(user, "username", None),
+        )
 
     @classmethod
     async def _run(cls, row: AIRemediationAction, inst: Any, password: Optional[str],

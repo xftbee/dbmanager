@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import math
+import json
 import time
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
@@ -24,7 +25,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.alert import AlertEvent
 from models.user import User
-from models.workflow import SqlWorkflow
 from services.instance_service import InstanceService
 from services.permission_service import PermissionService
 from services.vm_client import TREND_METRICS, VMClient, VMClientError, build_trend_promql
@@ -217,37 +217,67 @@ class RCAService:
                 "event": f"[{ev.level}] {ev.message or ev.metric}",
             })
 
-        # ── 3. 变更事件（工单）────────────────────────────────────
-        changes = (await db.execute(
-            select(SqlWorkflow).where(and_(
-                SqlWorkflow.instance_id == instance_id,
-                SqlWorkflow.executed_at >= start - timedelta(hours=2),
-                SqlWorkflow.executed_at <= end + timedelta(minutes=5),
-            ))
-        )).scalars().all()
+        # ── 3. 变更事件（统一时间轴 change_events）────────────────
+        # 不再只查工单：参数变更/备份/处置/人工登记都在同一条时间轴上，
+        # 否则"什么变了"永远只看到 DDL 那一小块。
+        from services.change_service import ChangeService, SOURCE_LABELS
+
+        change_rows = await ChangeService.changes_between(
+            db, instance_id, start, end, lookback_hours=2
+        )
+
+        # 不同来源对故障的解释力不同：DDL/参数变更最可疑，备份通常只是噪声
+        SOURCE_WEIGHT = {
+            "workflow": 0.70,
+            "config": 0.68,
+            "remediation": 0.62,
+            "manual": 0.55,
+            "replication": 0.50,
+            "scale": 0.45,
+            "backup": 0.28,
+        }
 
         change_items = []
-        for wf in changes:
+        for ch in change_rows:
+            try:
+                detail = json.loads(ch.detail) if ch.detail else {}
+            except (TypeError, ValueError):
+                detail = {"raw": ch.detail}
+
+            label = SOURCE_LABELS.get(ch.source, ch.source)
+            weight = SOURCE_WEIGHT.get(ch.source, 0.4)
+            ts = ch.occurred_at.strftime("%H:%M") if ch.occurred_at else ""
+
             change_items.append({
-                "id": wf.id,
-                "title": wf.title,
-                "sql_type": wf.sql_type,
-                "risk_level": wf.risk_level,
-                "status": wf.status,
-                "executed_at": wf.executed_at.strftime("%H:%M") if wf.executed_at else None,
-                "sql": (wf.sql_content or "")[:300],
+                "id": ch.id,
+                "source": ch.source,
+                "source_label": label,
+                "title": ch.title,
+                "detail": detail,
+                "operator_name": ch.operator_name,
+                "occurred_at": ch.occurred_at.strftime("%Y-%m-%d %H:%M") if ch.occurred_at else None,
             })
+
+            # 变更越接近异常出现时间，越可能是元凶：2 小时内线性递减
+            minutes_before = (
+                (end - ch.occurred_at).total_seconds() / 60 if ch.occurred_at else 999
+            )
+            proximity = max(0.0, 1 - minutes_before / 120) if minutes_before >= 0 else 0.0
+            score = round(min(0.95, weight * (0.6 + 0.4 * proximity)), 2)
+
             suspects.append({
                 "kind": "change",
-                "title": f"窗口内有变更执行：{wf.title}",
-                "detail": f"{wf.sql_type} / 风险 {wf.risk_level} / 状态 {wf.status}。变更后 30 分钟内出现异常时优先怀疑变更",
-                "score": 0.7,
-                "evidence": [f"workflow#{wf.id}"],
+                "title": f"窗口内有变更：{ch.title}",
+                "detail": f"{label}"
+                          + (f" / 操作人 {ch.operator_name}" if ch.operator_name else "")
+                          + "。变更后 2 小时内出现异常时优先怀疑变更",
+                "score": score,
+                "evidence": [f"change_event#{ch.id} {ch.source}"],
             })
             timeline.append({
-                "ts": wf.executed_at.strftime("%H:%M") if wf.executed_at else "",
+                "ts": ts,
                 "type": "change",
-                "event": f"执行变更 {wf.title}",
+                "event": f"[{label}] {ch.title}",
             })
 
         # ── 4. 汇总 ───────────────────────────────────────────────

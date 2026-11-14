@@ -595,7 +595,7 @@ audit: submit 3 / approve 3 / execute success 1 / execute error 2 / reject 1
 > 本阶段三步是同一件事的三个面——让「异常」能挂到「**什么变了、影响到谁、宿主机怎么样**」，
 > 补完后现有 RCA 的价值直接翻倍。
 
-### Step 20 · 统一变更事件时间轴（change_events）
+### Step 20 · 统一变更事件时间轴（change_events）✅ 已完成（2026-11-14）
 
 **目标**：RCA 的第 3 事实源从「只查 `sql_workflows`」升级为全平台统一变更流。
 
@@ -607,31 +607,43 @@ change_events     -- id, instance_id(可空=平台级事件), source(workflow/re
                   -- 索引：(instance_id, occurred_at)、(source, occurred_at)
 ```
 
-**埋点清单**（写入点全部挂在既有状态流转处，不新增进程）
+**实际产出**
+| 文件 | 内容 |
+|---|---|
+| `backend/models/change.py` | `ChangeEvent`；`instance_id` 可空 + `ON DELETE SET NULL`（实例删除后保留历史） |
+| `backend/services/change_service.py` | `record_change()` 独立 session fire-and-forget（失败只记日志）；`list_changes()`；`changes_between()`（RCA 用，含窗口前 2h 预热期） |
+| `backend/api/v1/endpoints/changes.py` | `GET /changes`（分页/实例/来源/小时）、`GET /changes/sources`、`POST /changes`（人工登记） |
+| `backend/services/rca_service.py` | 第 3 事实源改查 `change_events`；按「来源权重 × 时间接近度」打分（工单 0.70 / 参数 0.68 / 处置 0.62 / 备份 0.28） |
+| `frontend/src/views/aiops/DiagnosisView.vue` | RCA Tab 新增「窗口内变更」卡片（来源徽章 + 操作人 + 时间），时间线已有 `change` 黄色标记 |
+
+**埋点清单**（全部挂在既有状态流转处，不新增进程）
 
 | source | 挂载点 | 时机 |
 |---|---|---|
-| workflow | `workflow_service` 状态流转 | 工单执行成功 / 审批通过 |
-| remediation | `remediation_service.execute()` | 处置动作 succeeded（含 custom_sql / kill_session） |
-| backup | `scheduler_service` / `backup_service` | 备份任务完成或失败 |
-| config | `instances.py` 更新实例 | 对比新旧字段 diff，有变化才写（记录改了什么参数） |
-| manual | 新增 `POST /api/v1/changes` | 运维人员在 UI 手工登记发版/扩容/主从切换 |
+| workflow | `workflow_service.execute_workflow` | 执行成功 / 失败都记，含影响行数与结果 |
+| remediation | `remediation_service._record_change` | 处置动作 succeeded / failed |
+| backup | `backup_service.execute_backup` | 备份成功 / 失败 |
+| config | `instances.py::update_instance` | 9 个字段 diff，有变化才写（密码不参与比较也不入库） |
+| manual | `POST /changes` | 运维人员登记发版/扩容/主从切换 |
 
-**改造点**
-| 文件 | 改动 |
-|---|---|
-| `backend/models/change.py`（新增） | `ChangeEvent` ORM |
-| `backend/services/change_service.py`（新增） | `record_change()`（失败只记日志，不阻断主流程）+ 分页查询 |
-| `backend/services/rca_service.py` | 第 3 源改为查 `change_events`（trace_id 反查工单补详情）；输出 suspects 证据带 source 标签 |
-| `backend/api/v1/endpoints/changes.py`（新增） | 手工登记 + 列表查询（走 `PermissionService` IDOR 校验） |
-| `frontend/src/views/aiops/DiagnosisView.vue` | RCA Tab 时间轴上叠变更事件（不同 source 不同标记），点击下钻 detail |
+**两个实测踩到的坑（已修）**
+| 现象 | 根因 | 修复 |
+|---|---|---|
+| `POST /changes` 500「写入后读取失败」 | 端点在**本请求事务**里回读刚由另一 session 提交的行，MySQL REPEATABLE READ 快照看不到 | `record_change` 直接返回序列化结果，端点回显该结果，不再回读 |
+| `PUT /instances/{id}` 挂住直到 20s 超时 | 事务未提交仍持有 `db_instances` 行排他锁；埋点用独立 session 插 `change_events`，外键检查要对父行加共享锁 → 等锁 | 端点先 `await db.commit()` 再埋点（代码里加了注释说明原因） |
 
-**验收**
+另：`occurred_at` 统一用**本地朴素时间**（`datetime.now()`），不能用 UTC——RCA 窗口用本地时间，混用会差 8 小时导致变更事件落在窗口外。
+
+**验收（实跑）**
 ```
-1. 执行一条 DDL 工单 → change_events 自动出现 source=workflow 记录
-2. 手工 POST /changes 登记一次「发版」→ 记录出现
-3. 构造含变更的 30min 窗口调 RCA → suspects 中出现带 source=workflow 的证据项
-4. 空窗口调 RCA → 不虚构变更证据（沿用「无数据如实说明」原则）
+GET /changes/sources      → 7 个来源
+POST /changes             → 200，occurred_at 与本地时间一致（09:10:57）
+工单 #1 审批（DB 置 APPROVED）→ 执行 SUCCESS
+change_events             → manual / workflow(trace workflow#1) / config(instance#1, 含 before-after diff)
+GET /aiops/rca?instance_id=1&window_minutes=60
+  → changes 2 条；suspects: workflow 0.70、manual 0.55；timeline 两条 [SQL 工单]/[人工登记]
+  → conclusion「最可能的原因：窗口内有变更：OTHER 工单 #1…（置信度 0.7）」
+compileall 通过；vue-tsc -b 通过
 ```
 
 **回滚**：逐个注释埋点；表保留无害。

@@ -697,4 +697,28 @@ CREATE TABLE `chatops_users` (
   CONSTRAINT `fk_chatops_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='ChatOps 身份绑定';
 
+-- ----------------------------
+-- Table: change_events (统一变更时间轴)
+-- ----------------------------
+DROP TABLE IF EXISTS `change_events`;
+CREATE TABLE `change_events` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `instance_id` INT NULL COMMENT '可空=平台级变更；实例删除后置空以保留历史',
+  `instance_name` VARCHAR(100) COMMENT '冗余，实例改名/删除后仍可读',
+  `source` VARCHAR(20) NOT NULL COMMENT 'workflow/remediation/backup/config/scale/replication/manual',
+  `title` VARCHAR(200) NOT NULL,
+  `detail` TEXT COMMENT 'JSON：sql / diff / 影响行数 / 文件等',
+  `trace_id` VARCHAR(64) COMMENT '来源主键，如 workflow#12',
+  `operator_id` INT NULL,
+  `operator_name` VARCHAR(50),
+  `occurred_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '业务发生时间',
+  `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  INDEX `ix_change_events_instance_id` (`instance_id`),
+  INDEX `ix_change_events_source` (`source`),
+  INDEX `ix_change_events_instance_time` (`instance_id`, `occurred_at`),
+  INDEX `ix_change_events_source_time` (`source`, `occurred_at`),
+  CONSTRAINT `fk_change_instance` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_change_operator` FOREIGN KEY (`operator_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='统一变更时间轴（RCA 事实源）';
+
 SET FOREIGN_KEY_CHECKS = 1;

@@ -183,12 +183,14 @@ class WorkflowService:
             await db.flush()
             raise ValueError("实例不存在")
 
+        affected_rows = 0
         try:
             from services.instance_service import InstanceService
             from services.db_executor import MySQLExecutor
             password = InstanceService.get_decrypted_password(instance)
             result = await MySQLExecutor.execute_query(instance, password, wf.database_name, wf.sql_content)
             rows = result.get("affected_rows", 0) or 0
+            affected_rows = rows
             wf.status = "SUCCESS"
             wf.execution_result = f"执行成功，影响行数: {rows}"
             wf.executed_at = datetime.now(timezone.utc)
@@ -196,6 +198,26 @@ class WorkflowService:
             wf.status = "FAILED"
             wf.execution_result = f"执行失败: {str(e)}"
         await db.flush()
+
+        # 写入统一变更时间轴（RCA 的事实源之一）。埋点失败不影响工单结果
+        from services.change_service import ChangeService
+        await ChangeService.record_change(
+            source="workflow",
+            title=f"{wf.sql_type} 工单 #{wf.id} {wf.title}",
+            instance_id=wf.instance_id,
+            instance_name=getattr(instance, "name", None),
+            detail={
+                "sql": wf.sql_content,
+                "sql_type": wf.sql_type,
+                "risk_level": wf.risk_level,
+                "status": wf.status,
+                "database": wf.database_name,
+                "affected_rows": affected_rows,
+                "result": wf.execution_result,
+            },
+            trace_id=f"workflow#{wf.id}",
+            operator_id=executor_id,
+        )
         return wf
 
     @staticmethod
