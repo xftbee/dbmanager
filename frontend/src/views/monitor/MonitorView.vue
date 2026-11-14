@@ -100,9 +100,12 @@
           <select v-model="trendMetric"
             class="px-3 py-1.5 text-xs rounded-lg text-gray-300 focus:outline-none appearance-none"
             style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1)">
-            <option v-for="m in trendMetricOptions" :key="m.key" :value="m.key" style="background: #1a2744">
-              {{ m.label }}
-            </option>
+            <optgroup v-for="g in trendMetricGroups" :key="g.label" :label="g.label"
+              style="background: #1a2744; color: #8b9bb4">
+              <option v-for="m in g.items" :key="m.key" :value="m.key" style="background: #1a2744">
+                {{ m.label }}
+              </option>
+            </optgroup>
           </select>
           <div class="flex rounded-lg overflow-hidden"
             style="border: 1px solid rgba(255,255,255,0.1)">
@@ -694,15 +697,32 @@ const loadTransactions = async () => {
 }
 
 // ── 趋势 Tab ──────────────────────────────────────────────
-const trendMetricOptions = [
-  { key: 'qps', label: 'QPS' },
-  { key: 'connections', label: '连接数' },
-  { key: 'threads_running', label: '活跃线程' },
-  { key: 'slow_queries_rate', label: '慢查询速率' },
-  { key: 'buffer_pool_hit_ratio', label: '缓冲池命中率' },
-  { key: 'lock_waits', label: '锁等待' },
-  { key: 'disk_used', label: '磁盘占用' },
-  { key: 'up', label: '连通性' },
+// 宿主机指标只有「与采集器同机部署」的实例有数据，远程实例选到会显示空曲线
+const trendMetricGroups = [
+  {
+    label: '数据库指标',
+    items: [
+      { key: 'qps', label: 'QPS' },
+      { key: 'connections', label: '连接数' },
+      { key: 'threads_running', label: '活跃线程' },
+      { key: 'slow_queries_rate', label: '慢查询速率' },
+      { key: 'buffer_pool_hit_ratio', label: '缓冲池命中率' },
+      { key: 'lock_waits', label: '锁等待' },
+      { key: 'disk_used', label: '磁盘占用' },
+      { key: 'up', label: '连通性' },
+    ],
+  },
+  {
+    label: '宿主机指标（仅本机实例）',
+    items: [
+      { key: 'host_cpu', label: '宿主机 CPU' },
+      { key: 'host_iowait', label: '宿主机 iowait' },
+      { key: 'host_mem', label: '宿主机内存' },
+      { key: 'host_disk_used', label: '宿主机磁盘使用率' },
+      { key: 'host_disk_read', label: '宿主机磁盘读吞吐' },
+      { key: 'host_disk_write', label: '宿主机磁盘写吞吐' },
+    ],
+  },
 ]
 const trendRangeOptions = [
   { key: '1h', label: '1 小时' },

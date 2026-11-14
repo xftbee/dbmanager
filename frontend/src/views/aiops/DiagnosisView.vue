@@ -210,6 +210,8 @@
           </p>
         </div>
 
+        <!-- 右栏：变更 / 宿主机水位 / 时间线 -->
+        <div class="space-y-3">
         <div v-if="rca.changes?.length" class="rounded-xl overflow-hidden"
           style="border: 1px solid rgba(255,255,255,0.07)">
           <div class="px-3 py-2.5 flex items-center justify-between"
@@ -233,6 +235,32 @@
           </div>
         </div>
 
+        <!-- 宿主机水位：只有与采集器同机的实例才有数据 -->
+        <div v-if="rca.host?.supported && hostMetricList.length" class="rounded-xl overflow-hidden"
+          style="border: 1px solid rgba(255,255,255,0.07)">
+          <div class="px-3 py-2.5 flex items-center justify-between"
+            style="background:#0d1117; border-bottom:1px solid rgba(255,255,255,0.07)">
+            <span class="text-xs font-semibold text-gray-300">宿主机水位</span>
+            <span class="text-[10px] text-gray-600">窗口均值 / 峰值</span>
+          </div>
+          <div class="p-3 space-y-2.5">
+            <div v-for="m in hostMetricList" :key="m.key">
+              <div class="flex items-center justify-between text-[10px] mb-1">
+                <span class="text-gray-500">{{ m.title }}</span>
+                <span class="font-mono text-gray-300">{{ fmtHostValue(m) }}</span>
+              </div>
+              <div class="h-1 rounded overflow-hidden" style="background: rgba(255,255,255,0.08)">
+                <div class="h-full rounded transition-all"
+                  :style="`width:${hostGaugePct(m)}%; background:${hostGaugeColor(m)}`" />
+              </div>
+            </div>
+          </div>
+        </div>
+        <p v-else-if="rca.host && !rca.host.supported"
+          class="text-[10px] text-gray-600 leading-relaxed px-1">
+          {{ rca.host.reason }}
+        </p>
+
         <div class="rounded-xl overflow-hidden" style="border: 1px solid rgba(255,255,255,0.07)">
           <div class="px-3 py-2.5 text-xs font-semibold text-gray-300" style="background:#0d1117; border-bottom:1px solid rgba(255,255,255,0.07)">
             时间线
@@ -245,6 +273,7 @@
             </div>
             <p v-if="!rca.timeline.length" class="text-[11px] text-gray-600 text-center py-4">无事件</p>
           </div>
+        </div>
         </div>
       </div>
       <div v-else class="text-center py-10 text-xs text-gray-600">{{ rcaLoading ? '分析中…' : '选择实例后自动分析' }}</div>
@@ -352,7 +381,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { Stethoscope, Sparkles, Loader2 } from 'lucide-vue-next'
-import { aiopsApi, type AiOpsStatus, type DiagnoseResult, type DiagnosisReportBrief, type RcaResult, type CapacityResult, type SlowSqlResult } from '../../api/aiops'
+import { aiopsApi, type AiOpsStatus, type DiagnoseResult, type DiagnosisReportBrief, type RcaResult, type RcaHostMetric, type CapacityResult, type SlowSqlResult } from '../../api/aiops'
 import http from '../../api/http'
 
 const tabs = [
@@ -409,10 +438,60 @@ function levelBg(level: string) {
 }
 function riskColor(r: string) { return ({ low: '#00d9a5', medium: '#f0b429', high: '#ff8c42', critical: '#ff4d4f' } as any)[r] || '#9ca3af' }
 function riskBg(r: string) { return ({ low: 'rgba(0,217,165,0.12)', medium: 'rgba(240,180,41,0.12)', high: 'rgba(255,140,66,0.12)', critical: 'rgba(255,77,79,0.12)' } as any)[r] || 'rgba(255,255,255,0.06)' }
-function kindColor(k: string) { return k === 'alert' ? '#ff4d4f' : k === 'change' ? '#f0b429' : '#7db8ff' }
-function kindBg(k: string) { return k === 'alert' ? 'rgba(255,77,79,0.12)' : k === 'change' ? 'rgba(240,180,41,0.12)' : 'rgba(30,144,255,0.12)' }
-function kindText(k: string) { return k === 'alert' ? '告警' : k === 'change' ? '变更' : '指标' }
+function kindColor(k: string) {
+  return k === 'alert' ? '#ff4d4f'
+    : k === 'change' ? '#f0b429'
+    : k === 'topology' ? '#00d9a5'
+    : k === 'host' ? '#c084fc'
+    : '#7db8ff'
+}
+function kindBg(k: string) {
+  return k === 'alert' ? 'rgba(255,77,79,0.12)'
+    : k === 'change' ? 'rgba(240,180,41,0.12)'
+    : k === 'topology' ? 'rgba(0,217,165,0.12)'
+    : k === 'host' ? 'rgba(192,132,252,0.12)'
+    : 'rgba(30,144,255,0.12)'
+}
+function kindText(k: string) {
+  return k === 'alert' ? '告警'
+    : k === 'change' ? '变更'
+    : k === 'topology' ? '拓扑'
+    : k === 'host' ? '宿主机'
+    : '指标'
+}
 function scoreColor(s: number) { return s >= 0.8 ? '#ff4d4f' : s >= 0.6 ? '#f0b429' : '#7db8ff' }
+
+// ── 宿主机水位卡片 ──
+// 只展示百分比类与吞吐类，B/s 归一化到「相对 100MB/s」的条宽
+const hostMetricList = computed(() => {
+  const m = rca.value?.host?.metrics || {}
+  return Object.entries(m).map(([key, v]) => ({ key, ...(v as RcaHostMetric) }))
+})
+
+function fmtHostValue(m: any) {
+  const max = typeof m.max === 'number' ? m.max : null
+  const avg = typeof m.avg === 'number' ? m.avg : null
+  if (max === null && avg === null) return '—'
+  if (m.unit === 'B/s') {
+    const fmt = (v: number) => (v >= 1048576 ? `${(v / 1048576).toFixed(1)} MB/s` : `${(v / 1024).toFixed(0)} KB/s`)
+    return max === null ? fmt(avg!) : `${avg === null ? '—' : fmt(avg)} / ${fmt(max)}`
+  }
+  return max === null ? `${avg}%` : `${avg === null ? '—' : avg}% / ${max}%`
+}
+
+function hostGaugePct(m: any) {
+  const max = typeof m.max === 'number' ? m.max : 0
+  // 吞吐类按 100MB/s 上限折算，百分比类直接用原值
+  const pct = m.unit === 'B/s' ? (max / (100 * 1048576)) * 100 : max
+  return Math.min(100, Math.max(0, Math.round(pct)))
+}
+
+function hostGaugeColor(m: any) {
+  const pct = hostGaugePct(m)
+  if (pct >= 90) return '#ff4d4f'
+  if (pct >= 70) return '#f0b429'
+  return '#00d9a5'
+}
 
 // ── 数据加载 ──
 async function loadBasics() {

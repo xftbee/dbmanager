@@ -41,6 +41,9 @@ HISTORY_DAYS = 7
 STEP = "300s"
 
 # 参与基线检测的指标（up 不适用：它是 0/1 状态量）
+# host_* 只在本机部署的实例上有数据，远程实例自动 skipped，不会误报。
+# 注意 macOS/Windows 的 iowait 恒为 0，该序列实际只在 Linux 上产生价值；
+# 因此同时纳入 host_cpu / host_mem，保证「宿主机资源类异常」在各平台都可检出。
 BASELINE_METRICS = [
     "qps",
     "connections",
@@ -48,6 +51,9 @@ BASELINE_METRICS = [
     "lock_waits",
     "buffer_pool_hit_ratio",
     "disk_used",
+    "host_cpu",
+    "host_iowait",
+    "host_mem",
 ]
 
 

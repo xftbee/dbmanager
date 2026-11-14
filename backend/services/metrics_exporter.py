@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import aiomysql
 
 from models.connection import DbConnection
+from services.host_metrics import HOST_HELP, is_local_host, sample_host_metrics
 
 logger = logging.getLogger(__name__)
 
@@ -239,5 +240,15 @@ class MetricsExporter:
         for name, value in values.items():
             mtype = "counter" if name.endswith("_total") else "gauge"
             emit(name, mtype, _HELP.get(name, name), value)
+
+        # ── 宿主机层指标（仅与 exporter 同机的实例）─────────────────
+        # 远程实例不输出 dbm_host_*：没有 agent 就采不到，编一个 0 会污染基线告警。
+        # 单独 try 包裹，主机采集失败绝不影响已经渲染好的 DB 指标。
+        if is_local_host(getattr(instance, "host", None)):
+            try:
+                for name, value in sample_host_metrics().items():
+                    emit(name, "gauge", HOST_HELP.get(name, name), value)
+            except Exception as e:  # noqa: BLE001
+                logger.debug("宿主机指标渲染失败 instance=%s: %s", instance_id, e)
 
         return "\n".join(lines) + "\n"

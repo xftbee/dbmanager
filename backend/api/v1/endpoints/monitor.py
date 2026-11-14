@@ -339,7 +339,7 @@ async def get_overview(
 @router.get("/trend")
 async def get_trend(
     instance_id: int = Query(..., description="实例ID"),
-    metric: str = Query("qps", description="指标语义名 (qps/connections/threads_running/slow_queries_rate/buffer_pool_hit_ratio/lock_waits/disk_used/up)"),
+    metric: str = Query("qps", description="指标语义名 (qps/connections/threads_running/slow_queries_rate/buffer_pool_hit_ratio/lock_waits/disk_used/up/host_cpu/host_iowait/host_mem/host_disk_used/host_disk_read/host_disk_write)"),
     range: str = Query("1h", description="时间范围 (1h/24h/7d)"),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),

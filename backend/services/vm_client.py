@@ -155,6 +155,37 @@ TREND_METRICS: Dict[str, Dict[str, str]] = {
         "unit": "bool",
         "title": "实例连通性",
     },
+    # ── 宿主机层（仅本机部署的实例有数据，远程实例返回空曲线）──
+    "host_cpu": {
+        "promql": 'dbm_host_cpu_percent{{instance_id="{iid}"}}',
+        "unit": "%",
+        "title": "宿主机 CPU 使用率",
+    },
+    "host_iowait": {
+        "promql": 'dbm_host_iowait_percent{{instance_id="{iid}"}}',
+        "unit": "%",
+        "title": "宿主机 iowait 占比",
+    },
+    "host_mem": {
+        "promql": 'dbm_host_mem_used_percent{{instance_id="{iid}"}}',
+        "unit": "%",
+        "title": "宿主机内存使用率",
+    },
+    "host_disk_used": {
+        "promql": 'dbm_host_disk_used_percent{{instance_id="{iid}"}}',
+        "unit": "%",
+        "title": "宿主机磁盘使用率",
+    },
+    "host_disk_write": {
+        "promql": 'dbm_host_disk_io_write_bytes_per_sec{{instance_id="{iid}"}}',
+        "unit": "B/s",
+        "title": "宿主机磁盘写入吞吐",
+    },
+    "host_disk_read": {
+        "promql": 'dbm_host_disk_io_read_bytes_per_sec{{instance_id="{iid}"}}',
+        "unit": "B/s",
+        "title": "宿主机磁盘读取吞吐",
+    },
 }
 
 # 区间范围 → (start_offset 秒, step)

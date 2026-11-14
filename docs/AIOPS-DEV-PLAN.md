@@ -5,7 +5,7 @@
 >
 > 分支：`aiops-dev`
 > 创建日期：2026-10-31
-> 状态：P1-P3 已完成（Step 1-19）；P4 已完成 20-21，剩 Step 22（主机层指标）
+> 状态：P1-P4 全部完成（Step 1-22，2026-11-14 收官）
 
 ---
 
@@ -68,6 +68,9 @@ git checkout main && git merge --no-ff aiops-dev -m "feat: AIOps MVP (P0+P1)"
 | 14 | 增加 `serves_app` 关系类型 | **只留 replica_of / cluster_member_of，应用名降级为 `app_name` 标签** | 应用不是实例，作为父节点会让树里混进非数据库节点，所有递归都要额外判类型 |
 | 15 | 沿用 `datetime.now(timezone.utc)` 写告警事件 | **统一改本地朴素时间** | MySQL DATETIME 无时区，存 UTC 会让事件比界面早 8 小时，RCA 窗口过滤直接命中不到最近告警（静默失效） |
 | 16 | 每条规则命中就立即通知 | **两阶段：轮末统一合并后再通知** | 先通知再合并等于没合并；Webhook 实际仍收到 N 条，值班人照样被刷屏 |
+| 17 | `dbm_host_*` 速率指标由 VM `rate()` 派生 | **exporter 侧直接算速率 gauge（字节/秒）** | psutil 给的是开机累计值，进程重启就跳变，当 counter 用会让 rate 出现负值尖峰；exporter 自算速率不依赖抓取间隔，PromQL 也不用再包一层 |
+| 18 | 只加 `dbm_host_iowait_percent` 作为磁盘瓶颈信号 | **同时纳入 `host_cpu` / `host_mem` 基线检测与 RCA** | iowait 是 Linux 独有字段，macOS/Windows 上恒为 0（本项目开发机就是 macOS），只靠它等于该规则在开发环境永远不触发 |
+| 19 | RCA 主机维度沿用 z-score | **改绝对水位阈值（85% CPU / 90% 内存 / 90% 磁盘 / 15% iowait）** | z-score 只说明"和平时不一样"：CPU 常年 20% 的机器涨到 40% 是 10σ 却完全不值得排查，而"快撑不住"必须靠绝对值判断 |
 
 ### 归档：为将来保留的两个可选项
 - `brew install prometheus` — 若日后要迁回纯 Prometheus 生态
@@ -592,7 +595,7 @@ audit: submit 3 / approve 3 / execute success 1 / execute error 2 / reject 1
 
 ---
 
-## 8. P4 观测深度增强（Step 20-21 ✅ / Step 22 待开工）
+## 8. P4 观测深度增强（Step 20-22 全部完成 ✅）
 
 > 背景（2026-11-07 缺口评审）：P1-P3 的采集→检测→诊断→处置链路已跑通，但仍是「单库、
 > 单指标、单机」的 AIOps。三个最严重缺口：变更源不全、无拓扑、无主机层视角。
@@ -703,56 +706,84 @@ curl GET /api/v1/topology/1/affected-scope → blast_radius=1，downstream 含�
 
 ---
 
-### Step 22 · 主机层指标采集（dbm_host_*）
+### Step 22 · 主机层指标采集（dbm_host_*）✅ 已完成（2026-11-14）
 
 **目标**：补齐宿主机视角，让「数据库慢」能归因到磁盘 IO / 内存 / CPU。
 
-**选型决策**：不引入 node_exporter（多一个进程、且与「只有 VM 一个外部组件」原则冲突）。
-在 `metrics_exporter.py` 内用 **psutil** 采集本机主机指标。**MVP 只采与 exporter 同机部署的实例**
-（本机 MySQL 即命中）；远程实例不输出 `dbm_host_*` series（下游按「无数据按满分/不参与判定」处理，
-与健康分现有降级策略一致），后续需要时再接 node_exporter，不改本层代码。
+**选型决策**：不引入 node_exporter（多一个进程、多一份配置，且与「外部组件只有 VictoriaMetrics」
+原则冲突）。改用 **psutil** 在 exporter 进程内采本机。**只采与 exporter 同机部署的实例**——
+远程主机需要 SSH/agent，与「直连不建隧道」的约定冲突；远程实例不输出 `dbm_host_*` series，
+下游（趋势/基线/RCA）按「无数据不参与判定」处理，不会误报。日后要覆盖远程直接接 node_exporter，
+本层代码不用改。
 
-**新增指标**
-| 指标名 | 含义 |
+**新增指标（8 项）**
+
+| 指标名 | 口径 | 备注 |
+|---|---|---|
+| `dbm_host_cpu_percent` | `(total - idle - iowait) / total`，两次采样差值 | 差值窗口 <1s 时跳过，避免抖动 |
+| `dbm_host_iowait_percent` | `iowait / total` | **仅 Linux 有该字段**，macOS/Windows 恒为 0 |
+| `dbm_host_mem_used_percent` | `psutil.virtual_memory().percent` | 含 cache/buffer |
+| `dbm_host_disk_io_read_bytes_per_sec` | 全盘累计读字节差值 / dt | exporter 侧算速率，不用 `rate()` |
+| `dbm_host_disk_io_write_bytes_per_sec` | 全盘累计写字节差值 / dt | 同上 |
+| `dbm_host_disk_used_percent` | 数据分区使用率 | macOS 取 `/System/Volumes/Data`，不是只读的 `/` |
+| `dbm_host_net_bytes_recv_per_sec` | 全网卡累计接收字节差值 / dt | |
+| `dbm_host_net_bytes_sent_per_sec` | 全网卡累计发送字节差值 / dt | |
+
+**实施结果**
+
+| 文件 | 实际做法 |
 |---|---|
-| `dbm_host_cpu_percent` | CPU 使用率（含 user/system） |
-| `dbm_host_iowait_percent` | iowait 占比（磁盘瓶颈首要信号） |
-| `dbm_host_mem_used_percent` | 内存使用率 |
-| `dbm_host_disk_io_read_bytes_per_sec` / `..._write_...` | 数据盘读写吞吐（速率由 VM `rate()` 派生） |
-| `dbm_host_disk_used_percent` | 数据盘使用率（相对 `disk_used_bytes` 更直观） |
-| `dbm_host_net_bytes_recv_per_sec` / `..._sent_...` | 网络吞吐 |
+| `backend/services/host_metrics.py`（新增） | `_HostSampler` 单例带基线，两次采样算 CPU/速率；`is_local_host()` 判本机（回环 + 本机 IP + 主机名，`gethostbyname_ex` 收集网卡地址）；`HOST_HELP` 指标说明；psutil 缺失时整层静默降级 |
+| `backend/services/metrics_exporter.py` | `render()` 末尾追加：`is_local_host(instance.host)` 时才 emit `dbm_host_*`，单独 try 包裹——主机采集失败绝不影响已渲染的 DB 指标 |
+| `backend/services/vm_client.py` | `TREND_METRICS` 新增 `host_cpu` / `host_iowait` / `host_mem` / `host_disk_used` / `host_disk_read` / `host_disk_write` 六个语义名 |
+| `backend/services/anomaly_detector.py` | `BASELINE_METRICS` 追加 `host_cpu` / `host_iowait` / `host_mem`（远程实例自动 skipped） |
+| `backend/services/rca_service.py` | `RCA_METRICS` 纳入 5 个 host 指标；新增 `_host_evidence()`——**绝对水位**判定（iowait≥15% / mem≥90% / cpu≥85% / 磁盘≥90% / 写入 >20MB/s 且超基线 3 倍），产出 `kind=host` 嫌疑与时间线事件，结果写入返回值 `host` 字段 |
+| `backend/core/config.py` | `HOST_METRICS_ENABLED`（开关）、`HOST_DISK_MOUNT`（观测分区，留空自动选） |
+| `backend/requirements.txt` | `psutil==6.1.1` |
+| `frontend/src/views/monitor/MonitorView.vue` | 趋势指标下拉改为 `optgroup` 分组：数据库指标 8 项 + 宿主机指标 6 项 |
+| `frontend/src/api/aiops.ts` | `RcaResult` 增加 `host` / `topology` 字段，`RcaSuspect.kind` 补 `topology`/`host` |
+| `frontend/src/views/aiops/DiagnosisView.vue` | RCA 右栏新增「宿主机水位」卡片（均值/峰值 + 水位条，>90% 红 / >70% 黄）；远程实例显示降级原因；`kindText` 补「拓扑」「宿主机」徽章 |
+| `backend/tests/host_metrics_regression.py`（新增） | 42 项回归 |
 
-**改造点**
-| 文件 | 改动 |
-|---|---|
-| `backend/requirements.txt` | 新增 `psutil`（锁定版本） |
-| `backend/services/metrics_exporter.py` | `_collect_host()` 分支：实例 host 为 `127.0.0.1`/`localhost` 时输出 `dbm_host_*`，否则跳过（失败输出 warning 日志，不影响 DB 指标） |
-| `backend/services/vm_client.py` | `TREND_METRICS` 增加 `host_cpu` / `host_iowait` / `host_mem` 三项 |
-| `backend/services/anomaly_detector.py` | 参与指标追加 `host_iowait` |
-| `backend/services/rca_service.py` | 新增主机维度的嫌疑规则：iowait 高 →「宿主机磁盘 IO 瓶颈」；mem 高 →「内存不足可能引发 swap」 |
-| `frontend/src/views/monitor/MonitorView.vue` | 趋势 Tab 指标下拉自动获得新项（跟随 TREND_METRICS） |
-
-**刻意不做**（本步）：健康分不加主机维度——加维度要动 5 维权重和所有已发布口径，等 Step 20-22
-稳定后单独决策（记入变更记录）。
-
-**验收**
+**验收（实测 2026-11-14）**
 ```
-1. VM 中出现 dbm_host_* series（仅 instance_id=1，远程实例无）
-2. 后台跑 60s CPU 压测（yes > /dev/null）→ dbm_host_cpu_percent 明显抬升
-3. 人为制造 iowait 峰值后调 RCA → suspects 出现「宿主机磁盘 IO 瓶颈」证据
-4. 移除 psutil 采集分支编译仍通过（采集失败不影响 /metrics 整体输出）
+1. /metrics?target=1  → 8 条 dbm_host_*（cpu 55.82 / mem 79.8 / disk 47.1 / 速率类齐全）
+   远程实例          → 0 条 dbm_host_*，dbm_up 仍正常输出
+2. VM 查询           → dbm_host_cpu_percent{instance_id="1"} 有值，无其它实例 series
+3. CPU 压测（4×yes） → 38.85% → 77~82%，压测结束回落 50.8%；VM 抓到 99.87%
+   压测期间调 /aiops/rca?window_minutes=15
+      → suspects: [host 0.66 宿主机 CPU 饱和（峰值 99.9%）]
+      → timeline: 「宿主机 CPU 峰值 99.9%」
+      → conclusion：「最可能的原因：宿主机 CPU 饱和（峰值 99.9%）。瓶颈在宿主机资源而非 SQL 本身…」
+4. tests/host_metrics_regression.py → 42/42（本机判定 8、采样 5、渲染边界 4、开关 2、
+   RCA 宿主证据 11、降级 5、语义层 7）
+5. security_regression 29/29、topology_regression 19/19 未回归
+6. vue-tsc -b 通过、vite build 通过、compileall 通过
 ```
 
-**回滚**：删 psutil 依赖 + 注释 `_collect_host` 分支。
+**实施中修正的三个点**
+1. `dbm_host_*_bytes_per_sec` 若输出累计 counter 交给 VM `rate()`，进程重启会跳变产生负值尖峰；
+   改为 exporter 侧用两次采样差值算速率 gauge（决策 #17）。
+2. macOS 的 `psutil.cpu_times()` 没有 `iowait` 字段（实测 `has iowait: False`），只做 iowait 规则
+   等于该规则在开发机上永不触发；因此 `host_cpu` / `host_mem` 也一并纳入基线与 RCA（决策 #18）。
+3. macOS 的 `/` 是只读系统卷（使用率恒定 5.x%，无意义），磁盘使用率改为优先取
+   `/System/Volumes/Data`（实测 47.1% 才反映真实占用），可用 `HOST_DISK_MOUNT` 覆盖。
+
+**刻意不做**（本步）：健康分不加主机维度——加维度要动 5 维权重和所有已发布口径，
+且主机指标只覆盖同机实例，会让「有主机数据」与「没主机数据」的实例评分不可比。等稳定后单独决策。
+
+**回滚**：置 `HOST_METRICS_ENABLED=false` 即停止输出（保留代码）；彻底回退则注释
+`metrics_exporter.render()` 末尾的 host 分支 + 移除 psutil 依赖。
 
 ---
 
-### P4 合并前检查单（新增）
+### P4 合并前检查单（✅ 2026-11-14 全部通过）
 
-- [x] Step 20 / 21 各一个原子提交，`change_events` / `instance_topology` 已同步进 `init_db.sql`（空库重建 32 张表）
-- [ ] 所有新埋点「失败只记日志不阻断主流程」（遵循禁止死循环重试约定）
-- [ ] `changes` / `topology` 新端点全部过 `get_current_user` + IDOR 校验（沿用安全基线）
-- [ ] RCA 新证据源在无数据时如实降级，不虚构
-- [ ] MCP 工具 SPECS 同步（`get_topology` 进 tools/list，前后端能力不漂移）
-- [ ] `python -m compileall` + `npm run build` + `vue-tsc` 通过
-- [ ] `AGENTS.md` 同步：表数 30→32、路由数、工具 9→10、新配置项
+- [x] Step 20 / 21 / 22 各一个原子提交，`change_events` / `instance_topology` 已同步进 `init_db.sql`（空库重建 32 张表；Step 22 无新表）
+- [x] 所有新埋点「失败只记日志不阻断主流程」（遵循禁止死循环重试约定）：`record_change` 独立 session fire-and-forget、风暴合并失败不影响本轮检测、主机采集失败不影响 `/metrics`
+- [x] `changes` / `topology` 新端点全部过 `get_current_user` + IDOR 校验，写操作仅 admin（沿用安全基线）
+- [x] RCA 新证据源（变更 / 拓扑 / 宿主机）在无数据时如实降级，不虚构
+- [x] MCP 工具 SPECS 同步（`get_topology` 进 tools/list，前后端能力不漂移）
+- [x] `python -m compileall` + `vue-tsc -b` + `vite build` 通过（2709 模块）
+- [x] `AGENTS.md` 同步：表数 30→32、路由数 189、工具 9→10、新增 `HOST_METRICS_ENABLED` / `HOST_DISK_MOUNT` 配置项
+- [x] Step 22 新增回归脚本 `tests/host_metrics_regression.py`（42 项），既有 `security_regression` 29/29、`topology_regression` 19/19 未回归

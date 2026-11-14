@@ -189,7 +189,8 @@ HTTP Request
 
 ```
 【采集层】
-  metrics_exporter（15 个 dbm_* 指标：12 业务 + 3 采集状态，multi-target）
+  metrics_exporter（23 个 dbm_* 指标：12 业务 + 3 采集状态 + 8 宿主机，multi-target）
+    └─ dbm_host_* 只对「与 exporter 同机」的实例输出（psutil 采本机，远程不采不伪造）
         │  GET /metrics?target=<instance_id>   ← METRICS_TOKEN + IP 白名单
         ▼
   VictoriaMetrics :8428  ←── vm_client.py 走 PromQL 回查（TREND_METRICS 语义映射）
@@ -198,7 +199,7 @@ HTTP Request
   ├── rule_evaluator     每 30s   阈值规则 + for_seconds 状态机 → alert_events
   │                              （两阶段：评估 → 风暴合并 → 只通知未被抑制的事件）
   ├── anomaly_detector   每 5min  7d 同时段 μ/σ 基线 → alert_events(source=baseline)
-  │                              （轮末同样参与风暴合并）
+  │                              （9 指标 = 6 DB + host_cpu/host_iowait/host_mem；轮末同样参与风暴合并）
   ├── 风暴合并（alert_service）    同拓扑子树 10min 内 firing ≥3 → 1 条 source=topology
   │                              集群事件（level 取最高），子事件 status=suppressed
   ├── health_score       按需     5 维加权（连接/慢查询/锁/磁盘/复制）→ 实例徽章
@@ -216,6 +217,14 @@ HTTP Request
     instances.update          → source=config     （字段 diff，密码不参与）
     POST /changes             → source=manual     （发版/扩容/主从切换等平台外动作）
   → rca_service 按「来源权重 × 时间接近度」打分，越近越可疑
+
+【宿主机视角】dbm_host_*（RCA 的第五事实源）
+  只采同机实例：host_metrics.py 用 psutil 两次采样差值算 CPU/iowait/内存/磁盘/网络
+  → rca_service._host_evidence 用**绝对水位**判定（不是 z-score）：
+     iowait≥15% → 磁盘 IO 瓶颈(.70/.78)   mem≥90% → swap 风险(.64/.72)
+     cpu≥85% → CPU 饱和(.66)              disk≥90% → 空间不足(.70/.80)
+     写入 >20MB/s 且超自身基线 3 倍 → 写入突增(.58)
+  远程实例 supported=False + reason，如实降级不虚构
 
 【智能层】P2 诊断 / P3 处置
   llm_provider ──→ Ollama / OpenAI 兼容（超时降级 + 模型改名自动回退）
@@ -334,7 +343,8 @@ dbmanager/
 │   │   ├── rag_service.py      # RAG：分块 + embedding + 余弦检索
 │   │   ├── aiops_tools.py      # ★ 9 个只读工具注册表（Agent 与 MCP 共用）
 │   │   ├── diagnosis_agent.py  # ★ 多步工具调用诊断 Agent
-│   │   ├── rca_service.py      # 根因分析（窗口 vs 基线 z-score）
+│   │   ├── rca_service.py      # 根因分析（窗口 vs 基线 z-score + 宿主机绝对水位）
+│   │   ├── host_metrics.py     # ★ 宿主机层指标（psutil，仅同机实例）
 │   │   ├── capacity_service.py # 容量预测（日聚合线性回归）
 │   │   ├── slow_query_attribution.py # 慢 SQL 归因（by digest）
 │   │   ├── remediation_service.py    # 处置动作状态机 + 审批 + 审计
@@ -343,7 +353,7 @@ dbmanager/
 │   │   ├── chatops_service.py  # ChatOps 指令处理
 │   │   └── ...
 │   │
-│   ├── models/                  # SQLAlchemy ORM（15 文件, 30 张表）
+│   ├── models/                  # SQLAlchemy ORM（16 文件, 32 张表）
 │   │   ├── user.py             # User
 │   │   ├── instance.py         # DbInstance, InstanceDatabase, InstanceTable
 │   │   ├── connection.py       # DbConnection
@@ -568,7 +578,8 @@ dbmanager/
 | **新增处置动作** | `services/remediation_service.py`（`MANUAL_ONLY` / 风险分级 / 执行分支） |
 | **新增巡检项** | `services/inspection_service.py`（指标采集段，勿依赖 LLM） |
 | **新增 ChatOps 指令** | `services/chatops_service.py` 的 `_dispatch()` 分支 |
-| **调整时序指标** | `services/metrics_exporter.py`（导出）+ `vm_client.py` 的 `TREND_METRICS`（语义映射） |
+| **调整时序指标** | `services/metrics_exporter.py`（导出）+ `vm_client.py` 的 `TREND_METRICS`（语义映射）+ `MonitorView.vue` 的 `trendMetricGroups`（前端下拉） |
+| **新增宿主机指标** | `services/host_metrics.py`（psutil 采集 + `HOST_HELP`）+ `vm_client.py` 语义名 + `rca_service._host_evidence` 阈值 |
 
 ---
 
@@ -715,9 +726,10 @@ monitor_service / metrics_exporter  →  GET /metrics?target=N  →  VictoriaMet
 
 | 组件 | 位置 | 说明 |
 |------|------|------|
-| 指标导出器 | `services/metrics_exporter.py` | multi-target 模式，输出 15 个 `dbm_*` 指标（12 业务 + `dbm_up`/`dbm_scrape_duration_seconds`/`dbm_exporter_errors_total`）；采集失败只输出 `dbm_up 0` 不抛 500 |
+| 指标导出器 | `services/metrics_exporter.py` | multi-target 模式，输出 12 业务 + 3 采集状态（`dbm_up`/`dbm_scrape_duration_seconds`/`dbm_exporter_errors_total`）+ 同机实例的 8 个 `dbm_host_*`；采集失败只输出 `dbm_up 0` 不抛 500 |
+| 宿主机采集 | `services/host_metrics.py` | psutil 采本机，`_HostSampler` 单例带基线算差值；`is_local_host()` 判同机；`HOST_METRICS_ENABLED` 可整层关闭；psutil 缺失静默降级 |
 | 采集端点 | `api/v1/endpoints/metrics.py` | `GET /metrics`（**注册在 `main.py`，不走 `/api/v1` 前缀**），IP 白名单 + `METRICS_TOKEN` |
-| 时序查询 | `services/vm_client.py` | `TREND_METRICS` 语义名→PromQL 映射（9 个指标），`RANGE_PRESETS` 1h/24h/7d |
+| 时序查询 | `services/vm_client.py` | `TREND_METRICS` 语义名→PromQL 映射（15 个：9 数据库 + 6 宿主机），`RANGE_PRESETS` 1h/24h/7d |
 | 趋势 API | `GET /monitor/trend` | VM 不可用时降级空曲线 + `degraded:true` |
 | 健康分 | `services/health_score.py` | 连接 25/慢查询 20/锁等待 20/磁盘 20/复制 15，批量查询避免 N+1 |
 | 规则评估 | `services/rule_evaluator.py` | 每 30s；`for_seconds` 语义用 `first_hit_at` + `pending` 实现 |
@@ -816,7 +828,7 @@ monitor_service / metrics_exporter  →  GET /metrics?target=N  →  VictoriaMet
 | 能力 | 接口 | 实现 |
 |------|------|------|
 | 自然语言诊断 | `POST /aiops/diagnose` | `services/diagnosis_agent.py`，最多 6 轮工具调用 |
-| 根因分析 | `GET /aiops/rca` | `services/rca_service.py`，窗口 vs 7d 同时段 z-score |
+| 根因分析 | `GET /aiops/rca` | `services/rca_service.py`，窗口 vs 7d 同时段 z-score；第 5 证据源 `_host_evidence` 用绝对水位判宿主瓶颈 |
 | 容量预测 | `GET /aiops/capacity/{id}` | `services/capacity_service.py`，日聚合线性回归 |
 | 慢 SQL 归因 | `GET /aiops/slow-sql` | `services/slow_query_attribution.py`，performance_schema by digest |
 | 变更风险 | `POST /aiops/change-risk` | `services/change_risk_service.py`，DDL 算法判定 + 表体量 + 长事务 |
@@ -1074,6 +1086,8 @@ LOGIN_LOCKOUT_SECONDS=900
 METRICS_TOKEN=<random-token>
 METRICS_ALLOWED_IPS=127.0.0.1,::1
 VM_BASE_URL=http://127.0.0.1:8428
+HOST_METRICS_ENABLED=true                             # 宿主机层 dbm_host_* 总开关（false 则整层不输出）
+HOST_DISK_MOUNT=                                      # 磁盘使用率观测分区，留空自动选（macOS→/System/Volumes/Data）
 
 # AI Provider（P2 诊断层）
 AI_PROVIDER=ollama                                    # ollama/openai/deepseek/zhipu/qwen/custom

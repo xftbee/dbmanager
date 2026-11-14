@@ -54,6 +54,12 @@ class Settings(BaseSettings):
     METRICS_DISK_CACHE_TTL: int = 300   # 磁盘用量查询缓存（秒），避免频繁扫 information_schema
     METRICS_SCRAPE_TIMEOUT: int = 5     # 单次采集超时（秒）
 
+    # AIOps · 宿主机层指标（psutil 采本机，远程实例不采）
+    # 开关：关闭后 /metrics 不再输出 dbm_host_*（例如多实例共用宿主时想只看 DB 指标）
+    HOST_METRICS_ENABLED: bool = True
+    # 磁盘使用率观测的分区，留空则自动选（macOS 优先 /System/Volumes/Data，Linux/Windows 选根分区）
+    HOST_DISK_MOUNT: str = ""
+
     # VictoriaMetrics 地址（趋势查询 / 告警评估使用）
     VM_BASE_URL: str = "http://127.0.0.1:8428"
     VM_QUERY_TIMEOUT: int = 10

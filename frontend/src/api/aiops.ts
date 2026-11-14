@@ -63,11 +63,26 @@ export interface DiagnosisReportBrief {
 }
 
 export interface RcaSuspect {
-  kind: 'metric' | 'alert' | 'change'
+  kind: 'metric' | 'alert' | 'change' | 'topology' | 'host'
   title: string
   detail: string
   score: number
   evidence: string[]
+}
+
+export interface RcaHostMetric {
+  title: string
+  last: number | null
+  avg: number | null
+  max: number | null
+  baseline: number | null
+  unit: string
+}
+
+export interface RcaHostInfo {
+  supported: boolean
+  reason?: string | null
+  metrics: Record<string, RcaHostMetric>
 }
 
 export interface RcaResult {
@@ -79,6 +94,8 @@ export interface RcaResult {
   anomalies: any[]
   alerts: any[]
   changes: any[]
+  topology?: any
+  host?: RcaHostInfo
   suspects: RcaSuspect[]
   timeline: { ts: string; type: string; event: string }[]
   conclusion: string
