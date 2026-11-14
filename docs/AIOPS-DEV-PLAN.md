@@ -5,7 +5,7 @@
 >
 > 分支：`aiops-dev`
 > 创建日期：2026-10-31
-> 状态：P1-P3 已完成（Step 1-19）；P4 观测深度增强待开工（Step 20-22）
+> 状态：P1-P3 已完成（Step 1-19）；P4 已完成 20-21，剩 Step 22（主机层指标）
 
 ---
 
@@ -64,6 +64,10 @@ git checkout main && git merge --no-ff aiops-dev -m "feat: AIOps MVP (P0+P1)"
 | 10 | 各实例告警独立分发 | **按拓扑关系做风暴合并** | 无拓扑时 10 个实例同时报警就是 10 条工单；有了主从/集群关系才能算爆炸半径、收敛关联告警 |
 | 11 | 以为数据库指标够用 | **补主机层 `dbm_host_*` 指标** | 数据库变慢一半原因在宿主机（iowait/内存）；只有 DB 指标时诊断到顶是「慢查询多了」 |
 | 12 | 远程实例主机指标也想采 | **MVP 只采与 exporter 同机的主机** | 远程主机需 SSH/agent，复杂度高且与「直连不建隧道」约定冲突；文档明示后续可用 node_exporter 补 |
+| 13 | 拓扑用多父 DAG（一个实例挂多个父） | **单父树 + `instance_id` UNIQUE** | 告警收敛与爆炸半径都依赖「唯一归属」；多父会让「这条告警算谁的子树」产生二义，收敛结果随遍历顺序漂移 |
+| 14 | 增加 `serves_app` 关系类型 | **只留 replica_of / cluster_member_of，应用名降级为 `app_name` 标签** | 应用不是实例，作为父节点会让树里混进非数据库节点，所有递归都要额外判类型 |
+| 15 | 沿用 `datetime.now(timezone.utc)` 写告警事件 | **统一改本地朴素时间** | MySQL DATETIME 无时区，存 UTC 会让事件比界面早 8 小时，RCA 窗口过滤直接命中不到最近告警（静默失效） |
+| 16 | 每条规则命中就立即通知 | **两阶段：轮末统一合并后再通知** | 先通知再合并等于没合并；Webhook 实际仍收到 N 条，值班人照样被刷屏 |
 
 ### 归档：为将来保留的两个可选项
 - `brew install prometheus` — 若日后要迁回纯 Prometheus 生态
@@ -588,7 +592,7 @@ audit: submit 3 / approve 3 / execute success 1 / execute error 2 / reject 1
 
 ---
 
-## 8. P4 观测深度增强（Step 20-22，待开工）
+## 8. P4 观测深度增强（Step 20-21 ✅ / Step 22 待开工）
 
 > 背景（2026-11-07 缺口评审）：P1-P3 的采集→检测→诊断→处置链路已跑通，但仍是「单库、
 > 单指标、单机」的 AIOps。三个最严重缺口：变更源不全、无拓扑、无主机层视角。
@@ -650,37 +654,52 @@ compileall 通过；vue-tsc -b 通过
 
 ---
 
-### Step 21 · 轻量 CMDB / 实例拓扑
+### Step 21 · 轻量 CMDB / 实例拓扑 ✅ 已完成（2026-11-14）
 
 **目标**：具备爆炸半径计算与关联告警收敛能力。
 
-**数据表**
+**数据表**（已同步 `init_db.sql`）
 ```sql
-instance_topology -- id, instance_id, parent_instance_id(可空), relation_type
-                  --   (replica_of / cluster_member_of / serves_app), app_name(可空), enabled
-                  -- 约束：parent 必须是已存在实例；禁止成环（写入时沿 parent 链校验）
+instance_topology -- id, instance_id(唯一), parent_instance_id, relation_type
+                  --   (replica_of / cluster_member_of), app_name(业务标签), note, enabled
+                  -- 约束：instance_id UNIQUE（一个实例只有一个父）；禁止成环（写入时沿 parent 链校验）
 ```
 
-**改造点**
-| 文件 | 改动 |
+**实施结果**
+
+| 文件 | 实际做法 |
 |---|---|
-| `backend/models/topology.py`（新增） | `InstanceTopology` ORM |
-| `backend/services/topology_service.py`（新增） | 关系 CRUD、成环校验、`get_subtree(instance_id)` / `get_cluster_members()` / `get_affected_scope()`（爆炸半径） |
-| `backend/api/v1/endpoints/topology.py`（新增） | GET/PUT `/instances/{id}/topology`（编辑仅 admin，普通用户只读） |
-| `backend/services/alert_service.py` | **风暴合并**：同一拓扑子树 10min 内 firing ≥ 3 条 → 合并为 1 条集群级事件（level 取最高），子事件 status 置 `suppressed`（事件模型需加该状态） |
-| `backend/services/rca_service.py` | 新增第 5 证据源：父实例/同集群成员异常（父库 down 导致从库延迟，是最高频根因） |
-| `backend/services/aiops_tools.py` | 新增第 10 个工具 `get_topology(instance_id)`（同步进 MCP SPECS，能力不漂移） |
-| `frontend/src/views/connections/InstancesView.vue` | 顶部按拓扑分组展示（主从缩进列表，先不做画布） |
+| `backend/models/topology.py`（新增） | `InstanceTopology`：`instance_id` 加 UNIQUE，保证拓扑是**树**而不是图（多父会让「告警算谁子树」二义） |
+| `backend/services/topology_service.py`（新增） | CRUD + `get_root` / `get_parent_chain` / `get_subtree` / `get_cluster_members` / `get_affected_scope` / `forest`；成环校验沿 parent 链上溯，`MAX_DEPTH=12` 兜底 |
+| `backend/api/v1/endpoints/topology.py`（新增） | `GET /topology`（森林）、`GET /topology/relation-types`、`GET /topology/{id}`、`GET /topology/{id}/affected-scope`、`PUT/DELETE /topology/{id}`（**写操作仅 admin**）。比原计划的 `/instances/{id}/topology` 更内聚，不改 instances 路由 |
+| `backend/services/alert_service.py` | 风暴合并：同子树 10min 内 `firing` ≥ 3 → 建 1 条 `source=topology` 集群事件（挂根节点，level 取最高），子事件置 `suppressed` 并加 `[已合并→#id]` 前缀；`release_storm()` 在子树无 firing 时收尾父事件 |
+| `backend/services/rule_evaluator.py` | 改为**两阶段**：先评估全部规则（不通知）→ 统一风暴合并 → 只通知未被抑制的事件。否则同轮前几条已经推出去，「合并成 1 条」就是空话 |
+| `backend/services/anomaly_detector.py` | 轮末同样参与合并（主库 down 会同时打出多条基线异常） |
+| `backend/services/rca_service.py` | 新增拓扑证据源：`ancestor` 0.85 / `sibling` 0.60 / `downstream` 0.35，邻居 `dbm_up=0` 额外 +0.08（软件硬证据），结果写入 `topology` 字段与 suspects(kind=topology) |
+| `backend/services/aiops_tools.py` | 第 10 个只读工具 `get_topology`，非 admin 自动裁剪不可访问的邻居（MCP 复用同一注册表，无需改 mcp_server.py） |
+| `frontend/src/views/connections/InstancesView.vue` | 顶部「平铺 / 拓扑」切换：拓扑视图为主从缩进列表 + 关系徽章，行内「拓扑」按钮打开编辑弹窗（选父节点 / 关系类型 / 业务标签 / 解除） |
+| `frontend/src/api/topology.ts`（新增） | forest / detail / upsert / remove / relationTypes |
 
-**验收**
+**验收（实测）**
 ```
-1. 建 localmysql → test_instance 的 replica_of 关系（成环写入被 400 拒绝）
-2. 人为让父库 dbm_up=0 → 集群级合并事件 1 条，子告警 suppressed，Webhook 只收 1 条
-3. get_affected_scope(父实例) 返回含从库的影响面列表
-4. 诊断 Agent 提问「从库为什么延迟」时工具轨迹中出现 get_topology 调用
+./backend/tests/topology_regression.py    → 19/19 通过（关系幂等、自引用、成环、子树、爆炸半径、森林、
+                                             合并、10min 桶去重、无拓扑不合并、release 收尾）
+./backend/tests/alert_storm_e2e.py        → 9/9 通过（真实跑 RuleEvaluator.evaluate_once：
+                                             3 条规则命中 → 只 1 条集群事件、子事件 suppressed、
+                                             本轮 notified=0、第二轮 created=0 不重复刷事件）
+curl PUT /api/v1/topology/1 成环          → 400「关系成环：目标父节点是当前实例的后代」
+curl GET /api/v1/topology                 → 森林正确分组（主库带从库缩进）
+curl GET /api/v1/topology/1/affected-scope → blast_radius=1，downstream 含从库
 ```
 
-**回滚**：清空 `instance_topology` 即恢复各实例独立告警。
+**实施中修正的三个既有缺陷**
+1. `alert_events.fired_at` 存的是 UTC（`datetime.now(timezone.utc)`），而 RCA 窗口用本地时间 → 最近告警永远匹配不上窗口，等于「告警维度静默失效」。已统一为本地朴素时间（与 Step 20 的 `change_events` 一致）。
+2. 合并后子事件是 `suppressed`，若不算「未关闭」，下一轮评估会为同一 `dedup_key` 再建一条 → 每 30s 刷一条。已把 `suppressed` 并入 `ACTIVE_STATUSES`。
+3. 原设计让 `_evaluate_rule` 自行通知；改为返回待通知列表，由轮末统一发，保证「Webhook 只收 1 条」。
+
+**刻意不做**：`serves_app` 关系类型。应用不是实例，硬塞进实例树会出现「父节点不是数据库」的脏模型；改为 `app_name` 业务标签，既能筛选又不破坏树结构。
+
+**回滚**：清空 `instance_topology`（或把 `enabled` 置 0）即恢复各实例独立告警，其余代码无需回退。
 
 ---
 
@@ -730,7 +749,7 @@ instance_topology -- id, instance_id, parent_instance_id(可空), relation_type
 
 ### P4 合并前检查单（新增）
 
-- [ ] Step 20-22 各一个原子提交，`change_events` / `instance_topology` 同步进 `init_db.sql`（空库重建 32 张表）
+- [x] Step 20 / 21 各一个原子提交，`change_events` / `instance_topology` 已同步进 `init_db.sql`（空库重建 32 张表）
 - [ ] 所有新埋点「失败只记日志不阻断主流程」（遵循禁止死循环重试约定）
 - [ ] `changes` / `topology` 新端点全部过 `get_current_user` + IDOR 校验（沿用安全基线）
 - [ ] RCA 新证据源在无数据时如实降级，不虚构

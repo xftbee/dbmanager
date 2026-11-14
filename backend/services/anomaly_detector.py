@@ -52,13 +52,14 @@ BASELINE_METRICS = [
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc)
+    """本地朴素时间，与 alert_events 列口径一致（写 UTC 会早 8 小时）"""
+    return datetime.now()
 
 
 def _as_aware(dt: Optional[datetime]) -> Optional[datetime]:
     if dt is None:
         return None
-    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone().replace(tzinfo=None) if dt.tzinfo else dt
 
 
 def _sigma_level(dev: float) -> str:
@@ -81,6 +82,7 @@ class AnomalyDetector:
             from models.instance import DbInstance
             instances = list((await db.execute(select(DbInstance))).scalars().all())
 
+            anomalous_instances = []
             for inst in instances:
                 target = targets.get(inst.id)
                 if target is not None and not target.enabled:
@@ -95,6 +97,8 @@ class AnomalyDetector:
                         elif action == "anomaly":
                             result["anomalies"] += 1
                             result["created"] += 1
+                            if inst.id not in anomalous_instances:
+                                anomalous_instances.append(inst.id)
                         elif action == "resolved":
                             result["resolved"] += 1
                     except VMClientError as e:
@@ -103,6 +107,14 @@ class AnomalyDetector:
                     except Exception as e:
                         result["errors"] += 1
                         logger.warning("基线检测异常 %s/%s: %s", inst.id, metric, e)
+
+            # 基线告警同样参与风暴合并：主库 down 会同时打出多条基线异常
+            if anomalous_instances:
+                try:
+                    merged = await AlertService.merge_storms_for(db, anomalous_instances)
+                    result["merged"] = sum(1 for m in merged if not m.get("deduplicated"))
+                except Exception as e:  # noqa: BLE001 - 合并失败不影响检测结果落库
+                    logger.warning("基线风暴合并失败: %s", e)
 
             await db.commit()
 

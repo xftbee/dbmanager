@@ -721,4 +721,26 @@ CREATE TABLE `change_events` (
   CONSTRAINT `fk_change_operator` FOREIGN KEY (`operator_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='统一变更时间轴（RCA 事实源）';
 
+-- ----------------------------
+-- Table: instance_topology (轻量 CMDB / 实例拓扑)
+-- ----------------------------
+DROP TABLE IF EXISTS `instance_topology`;
+CREATE TABLE `instance_topology` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `instance_id` INT NOT NULL COMMENT '子节点；唯一，保证拓扑是树而不是图',
+  `parent_instance_id` INT NOT NULL COMMENT '父节点（主库 / 集群代表节点）',
+  `relation_type` VARCHAR(30) NOT NULL DEFAULT 'replica_of' COMMENT 'replica_of / cluster_member_of',
+  `app_name` VARCHAR(100) COMMENT '业务标签：该实例服务的应用名，不参与树结构',
+  `note` TEXT,
+  `enabled` TINYINT(1) NOT NULL DEFAULT 1 COMMENT '0=从拓扑摘除（告警不再按子树合并）',
+  `created_by` INT NULL,
+  `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY `uq_topology_instance` (`instance_id`),
+  INDEX `ix_topology_parent` (`parent_instance_id`, `relation_type`),
+  CONSTRAINT `fk_topology_instance` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_topology_parent` FOREIGN KEY (`parent_instance_id`) REFERENCES `db_instances` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_topology_creator` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='实例拓扑（告警收敛 / 爆炸半径）';
+
 SET FOREIGN_KEY_CHECKS = 1;

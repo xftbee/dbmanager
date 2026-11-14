@@ -19,7 +19,7 @@
 """
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import select
 
@@ -49,14 +49,18 @@ def _compare(value: float, operator: str, threshold: float) -> bool:
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc)
+    """本地朴素时间：与 alert_events 列（MySQL DATETIME 无时区）口径一致。
+
+    之前写 UTC 会让事件时间比界面早 8 小时，RCA 的窗口查询直接匹配不上。
+    """
+    return datetime.now()
 
 
-def _as_aware(dt: Optional[datetime]) -> Optional[datetime]:
-    """MySQL DATETIME 读回是 naive，统一按 UTC 处理避免比较报错"""
+def _as_naive(dt: Optional[datetime]) -> Optional[datetime]:
+    """MySQL DATETIME 读回可能是 naive，也可能带 tz；统一成本地朴素时间"""
     if dt is None:
         return None
-    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone().replace(tzinfo=None) if dt.tzinfo else dt
 
 
 class RuleEvaluator:
@@ -80,16 +84,24 @@ class RuleEvaluator:
                 for t in (await db.execute(select(MetricTarget))).scalars().all()
             }
 
+            to_notify: List[Tuple[AlertRule, AlertEvent]] = []
+            fired_instances: List[int] = []
+            resolved_instances: List[int] = []
+
             for rule in rules:
                 target = targets.get(rule.instance_id)
                 if target is not None and not target.enabled:
                     continue
                 result["rules"] += 1
                 try:
-                    act = await cls._evaluate_rule(db, rule)
-                    for k in ("matched", "created", "fired", "resolved", "notified"):
+                    act = await cls._evaluate_rule(db, rule, to_notify)
+                    for k in ("matched", "created", "fired", "resolved"):
                         if act.get(k):
                             result[k] += act[k]
+                    if act.get("fired"):
+                        fired_instances.append(rule.instance_id)
+                    if act.get("resolved"):
+                        resolved_instances.append(rule.instance_id)
                 except VMClientError as e:
                     result["errors"] += 1
                     logger.warning("规则 %s 评估失败（VM 不可用）: %s", rule.id, e)
@@ -97,12 +109,30 @@ class RuleEvaluator:
                     result["errors"] += 1
                     logger.error("规则 %s 评估异常: %s", rule.id, e, exc_info=True)
 
+            # 风暴合并必须在通知之前：否则同一轮里前几条已经推给值班人，
+            # 「合并成 1 条」就只是一句空话（Webhook 实际收到 3 条）。
+            if fired_instances:
+                await AlertService.merge_storms_for(db, fired_instances)
+
+            for rule, event in to_notify:
+                if event.status == "suppressed":     # 已被集群事件覆盖，不再单发
+                    continue
+                result["notified"] += await cls._notify(db, rule, event)
+
+            # 子树内已无 firing：收尾集群级事件，避免父事件永远 firing
+            for iid in dict.fromkeys(resolved_instances):
+                try:
+                    await AlertService.release_storm(db, iid)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("集群事件收尾失败 %s: %s", iid, e)
+
             await db.commit()
 
         return result
 
     @classmethod
-    async def _evaluate_rule(cls, db, rule: AlertRule) -> Dict[str, int]:
+    async def _evaluate_rule(cls, db, rule: AlertRule,
+                             to_notify: List[Tuple[AlertRule, AlertEvent]]) -> Dict[str, int]:
         """评估单条规则，返回本轮动作计数"""
         act = {"matched": 0, "created": 0, "fired": 0, "resolved": 0, "notified": 0}
 
@@ -156,19 +186,19 @@ class RuleEvaluator:
             act["created"] = 1
             if immediate:
                 act["fired"] = 1
-                act["notified"] = await cls._notify(db, rule, event)
+                to_notify.append((rule, event))   # 延迟到风暴合并之后再通知
             return act
 
         # 已有未关闭事件
         active.metric_value = value
         if active.status == "pending":
-            first_hit = _as_aware(active.first_hit_at) or _as_aware(active.fired_at) or _now()
+            first_hit = _as_naive(active.first_hit_at) or _as_naive(active.fired_at) or _now()
             if (_now() - first_hit).total_seconds() >= (rule.for_seconds or 0):
                 active.status = "firing"
                 active.fired_at = _now()
                 await db.flush()
                 act["fired"] = 1
-                act["notified"] = await cls._notify(db, rule, active)
+                to_notify.append((rule, active))
         # firing / ack 状态：不重复通知，避免告警风暴
         return act
 

@@ -6,8 +6,9 @@
 
     1. 指标异常（VictoriaMetrics 区间数据 → 基线 z-score）
     2. 告警事件（alert_events，阈值告警 + 基线异常）
-    3. 变更事件（sql_workflows 中在窗口内执行/审批的工单）
-    4. 当前现场（锁等待 / 慢查询 / 长事务，若窗口覆盖当前时刻）
+    3. 变更事件（change_events 统一时间轴：工单/参数/备份/处置/人工登记）
+    4. 拓扑证据（父实例与同集群成员的同窗口告警 / up=0）
+    5. 当前现场（锁等待 / 慢查询 / 长事务，若窗口覆盖当前时刻）
 
 输出：时间线 + 疑似根因列表（带分值与证据），供前端下钻；LLM 只用来润色叙述。
 """
@@ -280,7 +281,19 @@ class RCAService:
                 "event": f"[{label}] {ch.title}",
             })
 
-        # ── 4. 汇总 ───────────────────────────────────────────────
+        # ── 4. 拓扑证据（父实例 / 同集群成员）────────────────────
+        # 从库延迟最常见的原因不是它自己，而是主库出问题；没有拓扑时
+        # RCA 只能在单实例里打转，会把"主库磁盘打满"误判成"从库 IO 有问题"。
+        topology_info: Dict[str, Any] = {}
+        try:
+            topology_info = await cls._topology_evidence(
+                db, instance_id, start, end, suspects, timeline, warnings
+            )
+        except Exception as e:  # noqa: BLE001 - 拓扑异常不能让 RCA 整体失败
+            logger.warning("拓扑证据收集失败 instance=%s: %s", instance_id, e)
+            warnings.append(f"拓扑证据不可用: {str(e)[:80]}")
+
+        # ── 5. 汇总 ───────────────────────────────────────────────
         suspects.sort(key=lambda s: s["score"], reverse=True)
         timeline.sort(key=lambda t: t["ts"] or "")
 
@@ -306,10 +319,139 @@ class RCAService:
             "anomalies": anomalies,
             "alerts": alerts,
             "changes": change_items,
+            "topology": topology_info,
             "suspects": suspects,
             "timeline": timeline[:40],
             "conclusion": conclusion,
             "warnings": warnings,
+        }
+
+    @classmethod
+    async def _topology_evidence(
+        cls,
+        db: AsyncSession,
+        instance_id: int,
+        start: datetime,
+        end: datetime,
+        suspects: List[Dict[str, Any]],
+        timeline: List[Dict[str, Any]],
+        warnings: List[str],
+    ) -> Dict[str, Any]:
+        """
+        第 4 类事实源：拓扑邻居的同窗口异常。
+
+        判定规则（按解释力排序）：
+            ancestor  （父/主库）异常 → 0.85：从库延迟、连接打满基本都能被主库解释
+            sibling   （同集群兄弟）异常 → 0.60：共同上游故障，作为辅证
+            downstream（从库）异常 → 0.35：主库的问题通常不体现在从库告警上
+        另外单独查邻居的 `up` 指标：邻居 0 值说明是可达性故障，比阈值告警更硬。
+        """
+        from models.instance import DbInstance
+        from services.topology_service import TopologyService
+
+        root = await TopologyService.get_root(db, instance_id)
+        ancestors = await TopologyService.get_parent_chain(db, instance_id)
+        siblings = await TopologyService.get_cluster_members(db, instance_id)
+        downstream = await TopologyService.get_subtree(db, instance_id)
+
+        role_of: Dict[int, str] = {}
+        for i in ancestors:
+            role_of[i] = "ancestor"
+        for i in siblings:
+            role_of.setdefault(i, "sibling")
+        for i in downstream:
+            role_of.setdefault(i, "downstream")
+
+        if not role_of:
+            return {"has_topology": False, "root_instance_id": root, "peers": []}
+
+        peers = list(role_of)
+        name_rows = (await db.execute(
+            select(DbInstance.id, DbInstance.name).where(DbInstance.id.in_(peers + [instance_id]))
+        )).all()
+        names = {int(i): n for i, n in name_rows}
+
+        # 邻居在窗口内的告警
+        peer_alerts = (await db.execute(
+            select(AlertEvent).where(and_(
+                AlertEvent.instance_id.in_(peers),
+                AlertEvent.fired_at >= start,
+                AlertEvent.fired_at <= end,
+                AlertEvent.status.in_(("firing", "ack", "suppressed")),
+            )).order_by(AlertEvent.fired_at)
+        )).scalars().all()
+
+        alerts_by_instance: Dict[int, List[AlertEvent]] = {}
+        for ev in peer_alerts:
+            alerts_by_instance.setdefault(int(ev.instance_id), []).append(ev)
+
+        # 邻居 up 指标（唯一能证明"对方直接挂了"的硬证据）
+        up_map: Dict[int, Optional[float]] = {}
+        try:
+            if await VMClient.is_available():
+                for pid in peers:
+                    series = await VMClient.query(build_trend_promql("up", pid))
+                    try:
+                        up_map[pid] = float(series[0]["value"][1]) if series else None
+                    except (KeyError, IndexError, TypeError, ValueError):
+                        up_map[pid] = None
+            else:
+                warnings.append("指标库不可用，拓扑邻居可达性未校验")
+        except VMClientError as e:  # noqa: BLE001
+            warnings.append(f"邻居 up 查询失败: {str(e)[:60]}")
+
+        role_label = {"ancestor": "上游（主库/父节点）", "sibling": "同集群成员", "downstream": "下游从库"}
+        base_score = {"ancestor": 0.85, "sibling": 0.60, "downstream": 0.35}
+
+        peer_items: List[Dict[str, Any]] = []
+        for pid in peers:
+            role = role_of[pid]
+            evs = alerts_by_instance.get(pid, [])
+            up = up_map.get(pid)
+            item = {
+                "instance_id": pid,
+                "name": names.get(pid, f"#{pid}"),
+                "role": role,
+                "role_label": role_label[role],
+                "alert_count": len(evs),
+                "up": up,
+                "top_alert": (evs[0].message or evs[0].metric)[:160] if evs else None,
+            }
+            peer_items.append(item)
+
+            if up is not None and up <= 0:
+                suspects.append({
+                    "kind": "topology",
+                    "title": f"{role_label[role]} {item['name']} 不可达（dbm_up=0）",
+                    "detail": f"{item['name']} 的采集指标 up=0，说明该实例已失联。"
+                              f"本实例的异常很可能由其引发，优先恢复 {item['name']}",
+                    "score": round(min(0.95, base_score[role] + 0.08), 2),
+                    "evidence": [f"topology#{pid} up=0"],
+                })
+                timeline.append({"ts": end.strftime("%H:%M"), "type": "topology",
+                                 "event": f"{role_label[role]} {item['name']} 不可达（up=0）"})
+
+            if evs:
+                lv = {"critical": 0.95, "warning": 0.65, "info": 0.35}.get(evs[0].level, 0.5)
+                suspects.append({
+                    "kind": "topology",
+                    "title": f"{role_label[role]} {item['name']} 同时段有 {len(evs)} 条告警",
+                    "detail": f"同窗口内 {item['name']} 触发告警：{item['top_alert']}。"
+                              f"拓扑上本实例隶属于它，需先判断是否为同一故障扩散",
+                    "score": round(min(0.92, base_score[role] * lv + 0.12), 2),
+                    "evidence": [f"topology#{pid}", f"alert_event#{evs[0].id}"],
+                })
+                timeline.append({
+                    "ts": evs[0].fired_at.strftime("%H:%M") if evs[0].fired_at else "",
+                    "type": "topology",
+                    "event": f"{role_label[role]} {item['name']} 告警：{(evs[0].message or evs[0].metric)[:60]}",
+                })
+
+        return {
+            "has_topology": True,
+            "root_instance_id": root,
+            "root_name": names.get(root, f"#{root}"),
+            "peers": peer_items,
         }
 
     @staticmethod
@@ -333,6 +475,8 @@ class RCAService:
         parts = []
         top = suspects[0]
         parts.append(f"最可能的原因：{top['title']}（置信度 {top['score']}）。")
+        if top["kind"] == "topology":
+            parts.append("该实例隶属于告警的上游节点，按「上游故障扩散」处理，恢复上游后复检本实例。")
         if changes and any(s["kind"] == "change" for s in suspects[:2]):
             parts.append("窗口内存在变更执行，建议先对比变更前后的指标曲线，必要时回滚。")
         if anomalies:

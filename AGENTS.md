@@ -12,9 +12,9 @@
 | 技术栈 | Vue 3 + TypeScript + Tailwind CSS v4 / FastAPI + SQLAlchemy 2.0 (async) + MySQL |
 | Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
 | Node | 22.x |
-| 后端 API 路由 | 183 条 /api/v1（23 个 endpoint 模块）+ /metrics + /api/health |
+| 后端 API 路由 | 189 条 /api/v1（24 个 endpoint 模块）+ /metrics + /api/health |
 | Service 服务 | 51 个文件 |
-| ORM 模型 | 31 张表（15 个模型文件） |
+| ORM 模型 | 32 张表（16 个模型文件） |
 | Pydantic Schema | 15 个文件 |
 | 前端页面 | 44 个页面（49 个 .vue：views 44 + components 4 + App.vue） |
 | 前端 API 层 | 14 个 TypeScript 文件 |
@@ -143,11 +143,11 @@ curl http://localhost:8000/api/health
 │                                                           │
 │  api/v1/router.py (prefix=/api/v1)                        │
 │      │                                                    │
-│  api/v1/endpoints/ (23 模块, 183 路由)                    │
+│  api/v1/endpoints/ (24 模块, 189 路由)                    │
 │      │                                                    │
 │  services/ (50 服务, 核心业务逻辑)                        │
 │      │                                                    │
-│  models/ (15 文件, 31 张 ORM 表)                          │
+│  models/ (16 文件, 32 张 ORM 表)                          │
 │      │                                                    │
 │  db/database.py (SQLAlchemy 2.0 async, aiomysql)          │
 │                                                           │
@@ -196,9 +196,17 @@ HTTP Request
 
 【分析层】APScheduler 常驻 + 按需
   ├── rule_evaluator     每 30s   阈值规则 + for_seconds 状态机 → alert_events
+  │                              （两阶段：评估 → 风暴合并 → 只通知未被抑制的事件）
   ├── anomaly_detector   每 5min  7d 同时段 μ/σ 基线 → alert_events(source=baseline)
+  │                              （轮末同样参与风暴合并）
+  ├── 风暴合并（alert_service）    同拓扑子树 10min 内 firing ≥3 → 1 条 source=topology
+  │                              集群事件（level 取最高），子事件 status=suppressed
   ├── health_score       按需     5 维加权（连接/慢查询/锁/磁盘/复制）→ 实例徽章
   └── capacity_service   按需     日聚合线性回归 → 容量预测与耗尽日
+
+【实例拓扑】instance_topology（轻量 CMDB，单父树）
+  replica_of / cluster_member_of + app_name 业务标签；写入沿 parent 链校验成环
+  → 爆炸半径（get_affected_scope），告警收敛，RCA 父实例证据源（ancestor .85/sibling .60）
 
 【变更时间轴】change_events（RCA 的第三事实源）
   埋点（独立 session 写入，失败只记日志、不阻断主流程）：
@@ -248,15 +256,15 @@ dbmanager/
 │   ├── main.py                  # ★ FastAPI 入口（sys.path 注入 + lifespan + 中间件）
 │   ├── mcp_server.py            # ★ MCP Server（stdio JSON-RPC，复用只读工具集）
 │   ├── requirements.txt         # Python 依赖（版本已锁定）
-│   ├── init_db.sql              # 完整建表脚本（31 张表）
+│   ├── init_db.sql              # 完整建表脚本（32 张表）
 │   ├── start_prod.sh            # 生产启动脚本（多 Worker）
 │   ├── Dockerfile               # 后端 Docker
 │   ├── .env                     # 环境变量（不提交 git）
 │   ├── .env.example             # 环境变量模板
 │   │
 │   ├── api/v1/                  # API 路由层
-│   │   ├── router.py            # ★ 路由注册中心（23 个模块）
-│   │   └── endpoints/           # 23 个 endpoint 文件
+│   │   ├── router.py            # ★ 路由注册中心（24 个模块）
+│   │   └── endpoints/           # 24 个 endpoint 文件
 │   │       ├── auth.py          # 认证（3 路由）
 │   │       ├── users.py         # 用户管理（7 路由）
 │   │       ├── instances.py     # 实例管理（12 路由）
@@ -280,7 +288,8 @@ dbmanager/
 │   │       ├── alert.py         # 告警中心：规则/事件/渠道（15 路由）
 │   │       ├── aiops.py         # ★ AIOps：诊断/RCA/容量/慢SQL归因/变更风险/处置/巡检（21 路由）
 │   │       ├── chatops.py       # ChatOps 回调与身份绑定（5 路由）
-│   │       └── changes.py       # ★ 变更时间轴：列表/来源枚举/人工登记（3 路由）
+│   │       ├── changes.py       # ★ 变更时间轴：列表/来源枚举/人工登记（3 路由）
+│   │       └── topology.py      # ★ 实例拓扑：森林/详情/爆炸半径/关系编辑（6 路由）
 │   │
 │   ├── services/                # ★ 业务逻辑层（51 个文件）
 │   │   ├── db_executor.py       # ★ 多数据库执行器（MySQL/PG/MongoDB/Redis/CK/DM8）
@@ -811,14 +820,14 @@ monitor_service / metrics_exporter  →  GET /metrics?target=N  →  VictoriaMet
 | 容量预测 | `GET /aiops/capacity/{id}` | `services/capacity_service.py`，日聚合线性回归 |
 | 慢 SQL 归因 | `GET /aiops/slow-sql` | `services/slow_query_attribution.py`，performance_schema by digest |
 | 变更风险 | `POST /aiops/change-risk` | `services/change_risk_service.py`，DDL 算法判定 + 表体量 + 长事务 |
-| 工具体系 | `GET /aiops/tools` | `services/aiops_tools.py`，9 个只读工具，统一供 Agent 与 MCP 使用 |
+| 工具体系 | `GET /aiops/tools` | `services/aiops_tools.py`，10 个只读工具，统一供 Agent 与 MCP 使用 |
 
-#### 只读工具集（9 个，Agent 与 MCP 共用同一份 SPECS）
+#### 只读工具集（10 个，Agent 与 MCP 共用同一份 SPECS）
 
 ```
 list_instances        get_instance_health   get_metric_trend     get_active_sessions
-get_slow_queries      get_lock_waits        get_table_sizes      list_recent_alerts
-search_knowledge
+get_slow_queries      get_lock_waits        get_table_sizes      get_topology
+list_recent_alerts    search_knowledge
 ```
 
 - 每个工具入口先做 **IDOR 校验**（复用 `user_instance_access`），越权抛 `ToolError` 而非 500

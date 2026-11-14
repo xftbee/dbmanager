@@ -22,6 +22,7 @@ AIOps 只读工具集（诊断 Agent / MCP Server 共用）
     get_slow_queries        当前慢查询 Top-N
     get_lock_waits          锁等待链 / 阻塞源
     get_table_sizes         表空间 Top-N（大表、碎片率）
+    get_topology            拓扑关系（上游主库 / 下游从库 / 同集群兄弟 / 爆炸半径）
     list_recent_alerts      近 N 小时告警事件
     search_knowledge        知识库语义检索（RAG）
 """
@@ -469,6 +470,52 @@ async def get_table_sizes(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, A
         "top_tables": tables,
         "fragmentation": _trim_records(data.get("fragmentation"), 5, 120),
         "suggestions": [str(s)[:200] for s in (data.get("suggestions") or [])[:5]],
+    }
+
+
+# ── 工具：拓扑 ────────────────────────────────────────────────────────
+@tool(
+    "get_topology",
+    "查询实例的拓扑关系：上游父节点/主库、下游从库、同集群兄弟与爆炸半径。"
+    "排查「从库延迟」「集群一起告警」时先调用它，判断问题是否来自上游而不是本实例。",
+    {
+        "type": "object",
+        "properties": {"instance_id": {"type": "integer", "description": "实例 ID，省略则用会话默认实例"}},
+        "required": [],
+    },
+    requires_instance=True,
+)
+async def get_topology(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any]:
+    from services.topology_service import TopologyService
+
+    iid = _resolve_instance_id(ctx, args)
+    await ctx.ensure_access(iid)
+    scope = await TopologyService.get_affected_scope(ctx.db, iid)
+
+    has_topology = bool(scope.get("downstream") or scope.get("upstream") or scope.get("siblings"))
+
+    # 邻居名称补齐（受权限约束：只返回本人的可访问实例，避免越权泄露拓扑）
+    candidates = {x["instance_id"] for key in ("downstream", "upstream", "siblings")
+                  for x in scope.get(key) or []}
+    if ctx.user.role != "admin" and candidates:
+        allowed = set(await PermissionService.get_accessible_instance_ids(ctx.db, ctx.user.id))
+        for key in ("downstream", "upstream", "siblings"):
+            scope[key] = [x for x in scope.get(key) or [] if x["instance_id"] in allowed]
+        scope["blast_radius"] = len(scope.get("downstream") or [])
+
+    if not has_topology:
+        return {"instance_id": iid, "has_topology": False,
+                "message": "该实例未配置拓扑关系，告警按单实例处理"}
+
+    return {
+        "instance_id": iid,
+        "has_topology": True,
+        "relation_label": scope.get("relation_label"),
+        "parent_instance_id": scope.get("parent_instance_id"),
+        "upstream": scope.get("upstream") or [],
+        "downstream": scope.get("downstream") or [],
+        "siblings": scope.get("siblings") or [],
+        "blast_radius": scope.get("blast_radius", 0),
     }
 
 
