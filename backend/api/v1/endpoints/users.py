@@ -92,7 +92,8 @@ async def delete_user(
 ):
     if user_id == current_user.id:
         raise HTTPException(status_code=400, detail="不能删除自己")
-    success = await UserService.delete_user(db, user_id)
-    if not success:
-        raise HTTPException(status_code=404, detail="用户不存在")
+    ok, reason = await UserService.delete_user(db, user_id)
+    if not ok:
+        # 关联数据（审计日志/工单）阻止物理删除时返回 409，而不是静默假成功
+        raise HTTPException(status_code=404 if reason == "用户不存在" else 409, detail=reason)
     return {"message": "删除成功"}

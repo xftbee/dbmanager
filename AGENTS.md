@@ -1252,6 +1252,26 @@ qwen3.5 / deepseek-r1 默认返回 `thinking` 内容，长思考直接把 60s �
 另：模型被 `ollama rm` 或改名后，硬编码模型名会让整条链路 404。`llm_provider._pick_ollama_model()`
 在首选模型不存在时从 `/api/tags` 挑一个可用模型重试一次（实测回落 phi4-mini，2.7s 返回）。
 
+### 15. `get_db` 的 commit 在响应之后：外键报错会变成「假成功」
+
+`DELETE /users/{id}` 返回 `200 {"message":"删除成功"}`，用户却没删掉，日志里只有一行
+`IntegrityError: FK audit_logs.user_id`。
+
+原因：`get_db` 是 `yield` 依赖，`await session.commit()` 跑在**路由返回之后**的 teardown 阶段，
+此时响应已发出，外键冲突只能写日志。任何「删除/更新依赖外键约束」的写接口都有这个风险。
+
+**约定**：写操作若可能碰外键（删除用户、删实例、删知识库文章等），服务层必须
+`await db.flush()` 把冲突前移到路由内，捕获 `IntegrityError` 后回滚并返回明确错误；
+端点按原因给 404 / 409，禁止让用户看到「成功但没生效」。
+参照 `UserService.delete_user()`：有关联数据时返回 409 并提示改用 `is_active=false` 停用。
+
+### 16. 自测脚本：跨模块接线用 `p1_p4_e2e_acceptance.py`
+
+四套服务层回归（security / topology / alert_storm / host_metrics）管内部逻辑，
+`tests/p1_p4_e2e_acceptance.py` 管**跨模块接线**（74 项，全真实 HTTP，约 65s；
+`--fast` 跳过 LLM 约 1s，`--phase P1..P4` 单段跑）。
+它会自己清理产生的数据，扫出过上面第 15 条那个「假成功」Bug —— 改动写接口后建议跑一遍。
+
 ---
 
-*最后更新：2026-11-01*
+*最后更新：2026-11-17*

@@ -1,7 +1,8 @@
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from datetime import datetime
-from typing import Optional, List
+from typing import Optional, List, Tuple
 from models.user import User
 from schemas.user import UserCreate, UserUpdate
 from core.security import get_password_hash, verify_password
@@ -77,12 +78,24 @@ class UserService:
         return True
 
     @staticmethod
-    async def delete_user(db: AsyncSession, user_id: int) -> bool:
+    async def delete_user(db: AsyncSession, user_id: int) -> Tuple[bool, str]:
+        """删除用户，返回 (是否成功, 失败原因)。
+
+        **必须在本层 flush**：`get_db` 是在路由返回之后才 commit 的，
+        外键冲突（audit_logs.user_id / 工单申请人等引用了该用户）会延迟到
+        commit 阶段才抛，此时客户端早已拿到 200「删除成功」，实际却已回滚。
+        P1-P4 端到端验收就撞上了这个"假成功"。
+        """
         user = await UserService.get_user_by_id(db, user_id)
         if not user:
-            return False
+            return False, "用户不存在"
         await db.delete(user)
-        return True
+        try:
+            await db.flush()
+        except IntegrityError:
+            await db.rollback()
+            return False, "该用户存在审计日志或关联业务数据，不能物理删除；请改为停用账号（is_active=false）"
+        return True, ""
 
     @staticmethod
     async def ensure_admin_exists(db: AsyncSession):

@@ -5,7 +5,7 @@
 >
 > 分支：`aiops-dev`
 > 创建日期：2026-10-31
-> 状态：P1-P4 全部完成（Step 1-22，2026-11-14 收官）
+> 状态：P1-P4 全部完成（Step 1-22，2026-11-14 收官）；端到端验收 74/74 通过（Step 23，2026-11-17）
 
 ---
 
@@ -787,3 +787,69 @@ curl GET /api/v1/topology/1/affected-scope → blast_radius=1，downstream 含�
 - [x] `python -m compileall` + `vue-tsc -b` + `vite build` 通过（2709 模块）
 - [x] `AGENTS.md` 同步：表数 30→32、路由数 189、工具 9→10、新增 `HOST_METRICS_ENABLED` / `HOST_DISK_MOUNT` 配置项
 - [x] Step 22 新增回归脚本 `tests/host_metrics_regression.py`（42 项），既有 `security_regression` 29/29、`topology_regression` 19/19 未回归
+
+---
+
+## 9. P1-P4 端到端验收（Step 23 ✅ 2026-11-17）
+
+> 前面 Step 18/19 的验收按「接口能不能通」做冒烟，覆盖面广但不成链路。
+> 本次站在**用户视角**把 P1→P4 串起来跑一遍：采集 → 趋势 → 健康分 → 告警 →
+> 诊断 → 处置 → 变更/拓扑，每一步都要求「上一步的产物是下一步的输入」。
+
+### 脚本
+
+`backend/tests/p1_p4_e2e_acceptance.py`（**74 项检查**，全走真实 HTTP）
+
+```bash
+cd backend && source venv/bin/activate
+python tests/p1_p4_e2e_acceptance.py            # 全量，约 65s（含 2 次 LLM 调用）
+python tests/p1_p4_e2e_acceptance.py --fast     # 跳过 LLM 步骤，约 1s
+python tests/p1_p4_e2e_acceptance.py --phase P4 # 单段调试
+```
+
+与既有回归的分工：`security_regression`（越权/注入）、`topology_regression`（拓扑树/成环）、
+`alert_storm_e2e`（评估器→合并）、`host_metrics_regression`（主机采集）四个脚本管**服务层内部逻辑**，
+本脚本管**跨模块接线**，两者不重复。
+
+### 覆盖矩阵
+
+| 阶段 | 链路 | 检查数 |
+|---|---|---|
+| P0 环境 | `/metrics` 无 Token 401 → 带 Token 200 → 含 `dbm_up` + `dbm_host_*` → VM 有 series | 6 |
+| P1 观测 | `trend` 4 个指标有数据点 / 非法指标 400 → 健康分批量+5 维详情 → 规则 CRUD → 事件/统计/目标/渠道 → 基线检测真跑一轮 | 18 |
+| P2 诊断 | `status` 开关 → LLM/RAG/VM 三依赖 → 10 个工具 → RAG 命中 → 会话落库（user+assistant）→ RCA 结构+结论+host 证据 → 容量预测 → 慢 SQL → 诊断 Agent 落库 | 17 |
+| P3 处置 | 报告建议→动作 → 提交→**禁止自审批**→他人审批→执行 → 拒绝后禁止执行 → 删除有关联数据用户被拒 → DDL 风险 → 巡检生成/下载/列表 → ChatOps → MCP 协议+工具表 | 20 |
+| P4 深度 | 变更来源枚举 → 人工登记→过滤命中 → PUT 实例自动写 config 事件（含 before/after、不含密码）→ 拓扑森林/写关系/爆炸半径/成环拒绝/解除 → RCA 主机水位 | 13 |
+
+### 结果
+
+```
+P0: 6/6   P1: 18/18   P2: 17/17   P3: 20/20   P4: 13/13
+合计 74/74 通过，耗时 65.8s
+```
+
+配套回归同时复跑：`security 29/29`、`topology 19/19`、`alert_storm 9/9`、`host 42/42`。
+
+### 验收中发现并修复的 Bug（Step 23 唯一代码改动）
+
+**`DELETE /api/v1/users/{id}` 假成功**：接口返回 `200 {"message":"删除成功"}`，
+但用户实际没删掉，服务端日志里躺着一行 `IntegrityError: FK audit_logs.user_id`。
+
+- 根因：`get_db` 的 `commit()` 在**路由返回之后**才执行（yield 依赖的 teardown 阶段），
+  外键冲突在这个阶段才抛，此时响应已经发给客户端了。前端看到「删除成功、刷新还在」，
+  控制台也没有任何报错 —— 典型的静默失败。
+- 修复：`UserService.delete_user()` 内部 `await db.flush()` 把冲突前移，
+  捕获 `IntegrityError` 后回滚并返回原因；端点按原因给 `404`（不存在）/ `409`（有关联数据，
+  提示改用 `is_active=false` 停用）。
+- 顺带确认：`db.delete()` 在 SQLAlchemy 2.0 async 下必须 `await`，本仓库其余 14 处调用均为
+  `await db.delete(...)`，只有这一处漏了 flush 时机的问题。
+- 回归：脚本新增两项检查 —— 删除有审计记录的账号必须 409 且账号仍在，防止「假成功」回潮。
+
+### 验收过程中修掉的脚本级坑（非产品问题，记下来避免重犯）
+
+| 现象 | 原因 |
+|---|---|
+| `check(ok=A and B)` 的 `sum()` 报 `int + str` | Python `and` 返回操作数本身，`"low"` 被当布尔累加；`check()` 内统一 `bool()` 收敛 |
+| RCA `host.metrics.host_cpu.avg=None` | 单独跑 P4 时 P2 未执行，`ctx["rca"]` 为空；改为缺失时自行拉一次 |
+| AI 对健康实例「不给处置建议」导致 P3 正向链路跑不到 | 这是设计正确的行为（不虚构问题）。改为「报告建议→动作」用固定夹具报告验证，AI 生成建议的稳定性归 P2 |
+| 退出时 `RuntimeError: Event loop is closed` | 进程内独立事件循环建的会话未归还连接池；清理末尾 `await engine.dispose()` |
