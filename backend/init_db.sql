@@ -743,4 +743,25 @@ CREATE TABLE `instance_topology` (
   CONSTRAINT `fk_topology_creator` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='实例拓扑（告警收敛 / 爆炸半径）';
 
+-- ----------------------------
+-- Table: slo_definitions (SLO 目标 / 错误预算)
+-- ----------------------------
+DROP TABLE IF EXISTS `slo_definitions`;
+CREATE TABLE `slo_definitions` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `instance_id` INT NOT NULL,
+  `sli_type` VARCHAR(32) NOT NULL DEFAULT 'availability' COMMENT 'availability / slow_query_ratio',
+  `name` VARCHAR(100) COMMENT '展示名，默认取 SLI 类型标题',
+  `target` DOUBLE NOT NULL DEFAULT 99.9 COMMENT '目标百分比（99.9 表示 99.9%）',
+  `window_days` INT NOT NULL DEFAULT 30 COMMENT '错误预算统计窗口（天）',
+  `enabled` TINYINT(1) NOT NULL DEFAULT 1,
+  `created_by` INT NULL,
+  `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY `uq_slo_instance_sli` (`instance_id`, `sli_type`),
+  INDEX `ix_slo_instance` (`instance_id`),
+  CONSTRAINT `fk_slo_instance` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_slo_creator` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='SLO 目标（错误预算 / 燃烧率告警）';
+
 SET FOREIGN_KEY_CHECKS = 1;

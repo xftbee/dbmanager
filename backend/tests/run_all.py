@@ -75,6 +75,37 @@ def probe_env() -> Dict[str, bool]:
     }
 
 
+def _vm_fresh_samples() -> int:
+    """VM 里近 2 分钟的 dbm_up 样本数；0 表示后端刚重启、抓取还没跟上"""
+    try:
+        import httpx
+
+        with httpx.Client(timeout=5.0, trust_env=False) as c:
+            r = c.get(f"{VM_URL}/api/v1/query", params={"query": "count_over_time(dbm_up[2m])"})
+            result = (r.json() or {}).get("data", {}).get("result", [])
+        return int(sum(float(x["value"][1]) for x in result if x.get("value")))
+    except Exception:  # noqa: BLE001
+        return -1
+
+
+def warm_up_vm(max_wait: float = 45.0, step: float = 5.0) -> Optional[str]:
+    """L3 套件依赖「近 2 分钟有采集样本」。
+
+    后端刚重启时 VM 还没抓上来，规则评估全部 matched=0 —— 看起来像功能坏了，
+    其实只是没数据。这里有上限地等（默认 45s），等不到就带着告警继续，
+    绝不无限重试。
+    """
+    waited = 0.0
+    while waited <= max_wait:
+        n = _vm_fresh_samples()
+        if n > 0:
+            return None
+        time.sleep(step)
+        waited += step
+    return (f"VM 近 2 分钟无 dbm_up 样本（已等 {int(max_wait)}s）—— "
+            f"L3 链路套件结果可能失真，先确认后端 /metrics 被正常抓取")
+
+
 def ensure_venv() -> None:
     """用错解释器会缺 sqlalchemy/httpx，自动切到项目 venv 重跑一次。"""
     try:
@@ -129,6 +160,14 @@ def build_suites(full: bool) -> List[Dict]:
             "layer": "L2",
             "cmd": [py, str(tests / "host_metrics_regression.py")],
             "needs": [],
+            "timeout": 300,
+        },
+        {
+            "name": "slo",
+            "title": "SLO 错误预算回归（燃烧率/多窗口/告警闭环）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "slo_regression.py")],
+            "needs": ["mysql"],
             "timeout": 300,
         },
         {
@@ -230,6 +269,7 @@ def main() -> int:
     print("═" * 66)
 
     results: List[Dict] = []
+    warmed = False
     for suite in suites:
         if args.offline and suite["layer"] == "L3":
             results.append({"suite": suite, "status": SKIP_MARK, "elapsed": 0.0,
@@ -241,6 +281,18 @@ def main() -> int:
             results.append({"suite": suite, "status": SKIP_MARK, "elapsed": 0.0,
                             "detail": "未启动: " + "、".join(NEED_LABEL[m] for m in missing)})
             continue
+
+        # 第一次进 L3 之前确认时序库已有新鲜样本，否则规则评估会「全 0 命中」假失败
+        if suite["layer"] == "L3" and not warmed:
+            warmed = True
+            if env.get("vm") and env.get("backend"):
+                print("… 等待 VictoriaMetrics 采到新鲜样本", end="", flush=True)
+                warn = warm_up_vm()
+                if warn is None:
+                    print(" ✓")
+                else:
+                    print()
+                    print(f"  ⚠ {warn}")
 
         print(f"▶ [{suite['layer']}] {suite['title']} …", flush=True)
         status, elapsed, detail = run_suite(suite, log_dir)

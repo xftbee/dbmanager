@@ -1,5 +1,5 @@
 from fastapi import APIRouter
-from .endpoints import auth, users, connections, instances, query, audit, permissions, monitor, knowledge, ops, workflow, masking, dashboard, tablespace, lock, scheduler, ai, sensitive_data, backup, alert, aiops, chatops, changes, topology
+from .endpoints import auth, users, connections, instances, query, audit, permissions, monitor, knowledge, ops, workflow, masking, dashboard, tablespace, lock, scheduler, ai, sensitive_data, backup, alert, aiops, chatops, changes, topology, slo
 
 api_router = APIRouter(prefix="/api/v1")
 
@@ -27,5 +27,6 @@ api_router.include_router(aiops.router)       # AI 运维（诊断/根因/容量
 api_router.include_router(chatops.router)     # ChatOps 机器人回调与绑定
 api_router.include_router(changes.router)     # 变更时间轴（RCA 事实源）
 api_router.include_router(topology.router)    # 实例拓扑（轻量 CMDB / 告警收敛）
+api_router.include_router(slo.router)         # SLO 错误预算与燃烧率
 
 

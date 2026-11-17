@@ -12,9 +12,9 @@
 | 技术栈 | Vue 3 + TypeScript + Tailwind CSS v4 / FastAPI + SQLAlchemy 2.0 (async) + MySQL |
 | Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
 | Node | 22.x |
-| 后端 API 路由 | 189 条 /api/v1（24 个 endpoint 模块）+ /metrics + /api/health |
+| 后端 API 路由 | 194 条 /api/v1（25 个 endpoint 模块）+ /metrics + /api/health |
 | Service 服务 | 51 个文件 |
-| ORM 模型 | 32 张表（16 个模型文件） |
+| ORM 模型 | 33 张表（17 个模型文件） |
 | Pydantic Schema | 15 个文件 |
 | 前端页面 | 44 个页面（49 个 .vue：views 44 + components 4 + App.vue） |
 | 前端 API 层 | 14 个 TypeScript 文件 |
@@ -113,7 +113,7 @@ npm run build        # 构建到 dist/
 
 ```bash
 cd dbmanager/backend && source venv/bin/activate
-python tests/run_all.py            # 六个套件，约 35s（详见「踩坑记录」第 17 条）
+python tests/run_all.py            # 七个套件，约 45s（详见「踩坑记录」第 17 条）
 
 # 一次性启用 pre-push 钩子（新克隆必做，钩子文件本身随仓库分发）
 git config core.hooksPath .githooks
@@ -153,7 +153,7 @@ curl http://localhost:8000/api/health
 │                                                           │
 │  api/v1/router.py (prefix=/api/v1)                        │
 │      │                                                    │
-│  api/v1/endpoints/ (24 模块, 189 路由)                    │
+│  api/v1/endpoints/ (25 模块, 194 路由)                    │
 │      │                                                    │
 │  services/ (50 服务, 核心业务逻辑)                        │
 │      │                                                    │
@@ -210,10 +210,17 @@ HTTP Request
   │                              （两阶段：评估 → 风暴合并 → 只通知未被抑制的事件）
   ├── anomaly_detector   每 5min  7d 同时段 μ/σ 基线 → alert_events(source=baseline)
   │                              （9 指标 = 6 DB + host_cpu/host_iowait/host_mem；轮末同样参与风暴合并）
+  ├── slo_service        每 5min  错误预算燃烧率（多窗口多燃烧率）→ alert_events(source=slo)
+  │                              长窗口 1h/6h/3d + 短窗口 5m/30m/6h 双确认才告警；无数据不动事件
   ├── 风暴合并（alert_service）    同拓扑子树 10min 内 firing ≥3 → 1 条 source=topology
   │                              集群事件（level 取最高），子事件 status=suppressed
   ├── health_score       按需     5 维加权（连接/慢查询/锁/磁盘/复制）→ 实例徽章
   └── capacity_service   按需     日聚合线性回归 → 容量预测与耗尽日
+
+【SLO 错误预算】slo_definitions（实例 × SLI 唯一）
+  SLI 只用已有指标：availability=avg_over_time(dbm_up[w])、
+  slow_query_ratio=1-increase(slow)/increase(questions)；状态现算不落库，
+  燃烧率=错误率÷错误预算率，exhausted 优先级高于单次燃烧率档位
 
 【实例拓扑】instance_topology（轻量 CMDB，单父树）
   replica_of / cluster_member_of + app_name 业务标签；写入沿 parent 链校验成环
@@ -276,7 +283,7 @@ dbmanager/
 │   ├── main.py                  # ★ FastAPI 入口（sys.path 注入 + lifespan + 中间件）
 │   ├── mcp_server.py            # ★ MCP Server（stdio JSON-RPC，复用只读工具集）
 │   ├── requirements.txt         # Python 依赖（版本已锁定）
-│   ├── init_db.sql              # 完整建表脚本（32 张表）
+│   ├── init_db.sql              # 完整建表脚本（33 张表）
 │   ├── start_prod.sh            # 生产启动脚本（多 Worker）
 │   ├── Dockerfile               # 后端 Docker
 │   ├── .env                     # 环境变量（不提交 git）
@@ -286,12 +293,13 @@ dbmanager/
 │   │   ├── p1_p4_e2e_acceptance.py   # 74 项跨模块端到端（全真实 HTTP）
 │   │   ├── security_regression.py    # 越权/注入/重放
 │   │   ├── topology_regression.py    # 拓扑树/成环/风暴合并
+│   │   ├── slo_regression.py         # SLO 燃烧率/多窗口/告警闭环
 │   │   ├── alert_storm_e2e.py        # 真实评估器 → 合并接线
 │   │   └── host_metrics_regression.py # 宿主机指标采样与降级
 │   │
 │   ├── api/v1/                  # API 路由层
-│   │   ├── router.py            # ★ 路由注册中心（24 个模块）
-│   │   └── endpoints/           # 24 个 endpoint 文件
+│   │   ├── router.py            # ★ 路由注册中心（25 个模块）
+│   │   └── endpoints/           # 26 个 endpoint 文件（25 个已注册 + metrics 根级）
 │   │       ├── auth.py          # 认证（3 路由）
 │   │       ├── users.py         # 用户管理（7 路由）
 │   │       ├── instances.py     # 实例管理（12 路由）
@@ -371,7 +379,7 @@ dbmanager/
 │   │   ├── chatops_service.py  # ChatOps 指令处理
 │   │   └── ...
 │   │
-│   ├── models/                  # SQLAlchemy ORM（16 文件, 32 张表）
+│   ├── models/                  # SQLAlchemy ORM（17 文件, 33 张表）
 │   │   ├── user.py             # User
 │   │   ├── instance.py         # DbInstance, InstanceDatabase, InstanceTable
 │   │   ├── connection.py       # DbConnection
@@ -752,6 +760,7 @@ monitor_service / metrics_exporter  →  GET /metrics?target=N  →  VictoriaMet
 | 健康分 | `services/health_score.py` | 连接 25/慢查询 20/锁等待 20/磁盘 20/复制 15，批量查询避免 N+1 |
 | 规则评估 | `services/rule_evaluator.py` | 每 30s；`for_seconds` 语义用 `first_hit_at` + `pending` 实现 |
 | 基线检测 | `services/anomaly_detector.py` | 每 5min；7d 同时段 μ/σ，EWMA 平滑，>3σ 异常 |
+| SLO 错误预算 | `services/slo_service.py` | 每 5min；燃烧率 = 错误率 ÷ 预算率，长/短窗口双确认（1h+5m / 6h+30m / 3d+6h）；状态现算不落库 |
 | 通知 | `services/notify_service.py` | 飞书/企微/钉钉/通用 Webhook，URL 加密存储 |
 
 **VictoriaMetrics 启停**（必需，否则趋势图与告警全空）：
@@ -851,6 +860,8 @@ monitor_service / metrics_exporter  →  GET /metrics?target=N  →  VictoriaMet
 | 慢 SQL 归因 | `GET /aiops/slow-sql` | `services/slow_query_attribution.py`，performance_schema by digest |
 | 变更风险 | `POST /aiops/change-risk` | `services/change_risk_service.py`，DDL 算法判定 + 表体量 + 长事务 |
 | 工具体系 | `GET /aiops/tools` | `services/aiops_tools.py`，10 个只读工具，统一供 Agent 与 MCP 使用 |
+| SLO 目标 | `GET/PUT /aiops/slo` | `services/slo_service.py`；`instance_id + sli_type` 唯一，PUT 幂等；配额与窗口改仅 admin |
+| SLO 状态 | `GET /aiops/slo/{id}/status` | 现算，含 SLI / 预算剩余 / 三档燃烧率 / 预计耗尽小时 |
 
 #### 只读工具集（10 个，Agent 与 MCP 共用同一份 SPECS）
 
@@ -884,6 +895,7 @@ list_recent_alerts    search_knowledge
 |------|------|------|
 | 处置中心 | `/aiops/actions` | 建议 → 审批 → 执行 → 审计的状态机 |
 | 巡检报告 | `/aiops/inspection` | 每日 9 点定时 + 手动触发，Markdown 落库可下载 |
+| SLO 错误预算 | `/aiops/slo` | 每实例每 SLI 的目标、预算剩余、三档燃烧率 |
 
 - 状态机：`suggested → pending_approval → approved → executing → succeeded/failed`（+ rejected/skipped）
 - 高风险动作（`kill_session` / `custom_sql`）强制走工单审批；低风险（`analyze_table` / `collect_stats`）可直执行但仍落审计
@@ -917,7 +929,7 @@ MCP 对接（Claude Desktop / Cursor）：
 
 ## 数据库表结构
 
-共 **30 张表**，元数据库 MySQL。详细建表语句见 `backend/init_db.sql`。
+共 **33 张表**，元数据库 MySQL。详细建表语句见 `backend/init_db.sql`。
 
 | 表名 | ORM 模型 | 说明 |
 |------|---------|------|
@@ -951,12 +963,15 @@ MCP 对接（Claude Desktop / Cursor）：
 | `ai_remediation_actions` | AIRemediationAction | 处置动作状态机 + 审批/执行审计 |
 | `ai_inspection_reports` | AIInspectionReport | AI 巡检报告（Markdown 正文） |
 | `chatops_users` | ChatOpsUser | ChatOps 身份绑定（platform + open_id 唯一） |
+| `change_events` | ChangeEvent | 统一变更时间轴（workflow/remediation/backup/config/manual） |
+| `instance_topology` | InstanceTopology | 实例拓扑（单父树，instance_id 唯一） |
+| `slo_definitions` | SloDefinition | SLO 目标（instance_id + sli_type 唯一，错误预算） |
 
 ---
 
 ## API 端点列表
 
-后端共 **180 条 `/api/v1` 路由**（22 个模块），另有 `/api/health`、`/metrics` 两个根级端点。
+后端共 **194 条 `/api/v1` 路由**（25 个模块），另有 `/api/health`、`/metrics` 两个根级端点。
 
 | 模块 | 前缀 | 路由数 | 说明 |
 |------|------|--------|------|
@@ -982,6 +997,9 @@ MCP 对接（Claude Desktop / Cursor）：
 | alerts | `/alerts` | 15 | 规则 CRUD + 事件流 + ack/resolve + 渠道 + 测试推送 |
 | **aiops** | `/aiops` | **21** | **诊断 / RCA / 容量 / 慢SQL归因 / 变更风险 / 处置动作 / 巡检 / status / tools** |
 | **chatops** | `/chatops` | **5** | **webhook 回调 / 绑定 CRUD / 测试** |
+| **changes** | `/changes` | **3** | **变更时间轴：列表 / 来源枚举 / 人工登记** |
+| **topology** | `/topology` | **6** | **拓扑森林 / 详情 / 爆炸半径 / 关系编辑（写仅 admin）** |
+| **slo** | `/aiops/slo` | **5** | **SLO 目标 CRUD / SLI 枚举 / 实时状态（写仅 admin）** |
 | **health** | `/api/health` | **1** | **健康检查（根级）** |
 | **metrics** | `/metrics` | **1** | **Prometheus 抓取端点（根级，Token + IP 白名单）** |
 
@@ -989,7 +1007,7 @@ MCP 对接（Claude Desktop / Cursor）：
 
 ## 前端页面路由
 
-共 **28 条业务路由**，默认首页 `/query`。
+共 **29 条业务路由**，默认首页 `/query`。
 
 | 路径 | 页面 | 说明 |
 |------|------|------|
@@ -1020,6 +1038,7 @@ MCP 对接（Claude Desktop / Cursor）：
 | `/aiops/diagnosis` | DiagnosisView | AI 运维诊断（诊断 + 根因 + 容量 + 慢SQL归因） |
 | `/aiops/actions` | RemediationView | 处置中心（审批 → 执行 → 审计） |
 | `/aiops/inspection` | InspectionView | AI 巡检报告（Markdown 渲染 + 下载） |
+| `/aiops/slo` | SloView | SLO 错误预算（目标 CRUD + 实时状态 + 多窗口燃烧率） |
 
 路由守卫：
 - 未登录访问需认证页面 → 重定向 `/login`
@@ -1297,7 +1316,7 @@ qwen3.5 / deepseek-r1 默认返回 `thinking` 内容，长思考直接把 60s �
 
 ```bash
 cd backend && source venv/bin/activate
-python tests/run_all.py              # 全跑（跳过 LLM），约 35s
+python tests/run_all.py              # 全跑（跳过 LLM），约 45s
 python tests/run_all.py --full       # 含 LLM，约 70s
 python tests/run_all.py --offline    # 只跑 L1+L2（不碰 HTTP），约 5s
 python tests/run_all.py --strict     # 有跳过也算失败（钩子用这个）
@@ -1307,7 +1326,7 @@ python tests/run_all.py --only security,topology
 | 层 | 套件 | 依赖 |
 |---|---|---|
 | L1 | `compileall` | 无 |
-| L2 | security / topology / host 回归 | MySQL（进程内 ASGI，不占 8000 端口） |
+| L2 | security / topology / host / slo 回归 | MySQL（进程内 ASGI，不占 8000 端口） |
 | L3 | alert_storm、P0-P4 端到端 | MySQL + 后端 + VictoriaMetrics |
 
 `.githooks/pre-push` 是它的自动挡，**只在推送涉及 `backend/` 或 `frontend/` 时触发**：
@@ -1320,6 +1339,20 @@ python tests/run_all.py --only security,topology
 ```bash
 git config core.hooksPath .githooks
 ```
+
+### 18. `x or 默认值` 会把合法传入值 0 吃掉
+
+SLO 的 `PUT /aiops/slo` 原来写 `payload.get("target") or 默认值`，导致 `target=0`
+（用户明确要 0% 目标）被 falsy 短路成 99.9%，接口还返回 **200** —— 用户以为设了 0%，
+系统按 99.9% 判定预算，是最危险的那种「静默改口径」。`window_days=0` 同理。
+
+**约定**：可空数值参数一律显式判 `is None`，不要用 `or` 兜底；布尔参数用
+`True if v is None else bool(v)`。凡是有合法零值/空值语义的入参都要有对应的回归用例
+（`slo_regression.py` 留了 `target=0` / `window=0` 两条必须 400）。
+
+另：后端刚重启时 VM 还没采到新样本，L3 套件会出现「规则全部 matched=0」的假失败。
+`run_all.py` 现在进 L3 前会有上限地等新鲜样本（默认 45s，等不到就带告警继续），
+不要把它当成功能坏了。
 
 ---
 

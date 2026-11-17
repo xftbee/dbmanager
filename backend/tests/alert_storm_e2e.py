@@ -123,6 +123,12 @@ async def main() -> int:
 
     ok = sum(1 for r in results if r)
     print(f"\n通过 {ok}/{len(results)}")
+    # 显式归还连接池，否则解释器退出时 aiomysql 的 __del__ 会打 "Event loop is closed"
+    try:
+        from db.database import engine
+        await engine.dispose()
+    except Exception:  # noqa: BLE001
+        pass
     return 0 if ok == len(results) else 1
 
 

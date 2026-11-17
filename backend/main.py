@@ -60,6 +60,15 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"⚠️ 基线检测启动失败（不影响主服务）: {e}")
 
+    # 启动 SLO 燃烧率评估（每 5min 一轮；无 SLO 目标时直接空转返回）
+    try:
+        from services.slo_service import SloService
+        from db.database import AsyncSessionLocal as SloSessionFactory
+        if SloService.start(SloSessionFactory):
+            logger.info("✅ SLO 燃烧率评估已启动（每 5min）")
+    except Exception as e:
+        logger.warning(f"⚠️ SLO 评估启动失败（不影响主服务）: {e}")
+
     # 启动每日 AI 巡检（默认 09:00）
     try:
         from services.inspection_service import InspectionService

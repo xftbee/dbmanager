@@ -184,7 +184,7 @@ import { useRoute, useRouter } from 'vue-router'
 import {
   Database, Terminal, Table2, Download, Upload, ClipboardList, Users, Server, Shield,
   ChevronDown, LogOut, UserCog, Activity, BookOpen, Wrench, ClipboardCheck, EyeOff, Clock, GitFork,
-  Sparkles, Lightbulb, ScanSearch, HardDrive, MoreHorizontal, Stethoscope, ShieldCheck, FileText
+  Sparkles, Lightbulb, ScanSearch, HardDrive, MoreHorizontal, Stethoscope, ShieldCheck, FileText, Gauge
 } from 'lucide-vue-next'
 import { useAuthStore } from '../../stores/auth'
 import { useConnectionStore } from '../../stores/connections'
@@ -223,6 +223,7 @@ const moreNavItemsGroup2 = computed(() => [
   { path: '/aiops/diagnosis', label: 'AI 运维诊断', icon: Stethoscope },
   { path: '/aiops/actions', label: '处置中心', icon: ShieldCheck },
   { path: '/aiops/inspection', label: '巡检报告', icon: FileText },
+  { path: '/aiops/slo', label: 'SLO 错误预算', icon: Gauge },
   { path: '/knowledge', label: '知识库', icon: BookOpen },
   { path: '/ai-assistant', label: 'AI SQL 助手', icon: Sparkles },
   { path: '/sql-optimizer', label: 'SQL 优化器', icon: Lightbulb },
