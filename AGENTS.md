@@ -109,6 +109,16 @@ cd ../frontend
 npm run build        # 构建到 dist/
 ```
 
+### 自测（改完代码推之前跑）
+
+```bash
+cd dbmanager/backend && source venv/bin/activate
+python tests/run_all.py            # 六个套件，约 35s（详见「踩坑记录」第 17 条）
+
+# 一次性启用 pre-push 钩子（新克隆必做，钩子文件本身随仓库分发）
+git config core.hooksPath .githooks
+```
+
 ### 健康检查
 
 ```bash
@@ -260,6 +270,7 @@ dbmanager/
 ├── README.md
 ├── docker-compose.yml           # Docker 部署
 ├── .gitignore
+├── .githooks/pre-push           # ★ 改后端必跑（需一次性 git config core.hooksPath .githooks）
 │
 ├── backend/
 │   ├── main.py                  # ★ FastAPI 入口（sys.path 注入 + lifespan + 中间件）
@@ -270,6 +281,13 @@ dbmanager/
 │   ├── Dockerfile               # 后端 Docker
 │   ├── .env                     # 环境变量（不提交 git）
 │   ├── .env.example             # 环境变量模板
+│   ├── tests/                   # ★ 自测（run_all.py 为唯一入口，L1/L2/L3 分层）
+│   │   ├── run_all.py           # 统一入口：compileall + 4 套回归 + 端到端
+│   │   ├── p1_p4_e2e_acceptance.py   # 74 项跨模块端到端（全真实 HTTP）
+│   │   ├── security_regression.py    # 越权/注入/重放
+│   │   ├── topology_regression.py    # 拓扑树/成环/风暴合并
+│   │   ├── alert_storm_e2e.py        # 真实评估器 → 合并接线
+│   │   └── host_metrics_regression.py # 宿主机指标采样与降级
 │   │
 │   ├── api/v1/                  # API 路由层
 │   │   ├── router.py            # ★ 路由注册中心（24 个模块）
@@ -1268,9 +1286,40 @@ qwen3.5 / deepseek-r1 默认返回 `thinking` 内容，长思考直接把 60s �
 ### 16. 自测脚本：跨模块接线用 `p1_p4_e2e_acceptance.py`
 
 四套服务层回归（security / topology / alert_storm / host_metrics）管内部逻辑，
-`tests/p1_p4_e2e_acceptance.py` 管**跨模块接线**（74 项，全真实 HTTP，约 65s；
-`--fast` 跳过 LLM 约 1s，`--phase P1..P4` 单段跑）。
+`tests/p1_p4_e2e_acceptance.py` 管**跨模块接线**（74 项，全真实 HTTP，约 65s 含两次 LLM；
+`--fast` 跳到 25-40s，`--phase P1..P4` 单段跑）。
 它会自己清理产生的数据，扫出过上面第 15 条那个「假成功」Bug —— 改动写接口后建议跑一遍。
+
+### 17. 改后端必跑：`tests/run_all.py` + pre-push 钩子
+
+上面五个脚本各自为政，容易「只跑了自己记得的那个」。`backend/tests/run_all.py`
+是唯一入口，按依赖分层，服务没起就跳过并**明确告警「未验证」而不是静默通过**：
+
+```bash
+cd backend && source venv/bin/activate
+python tests/run_all.py              # 全跑（跳过 LLM），约 35s
+python tests/run_all.py --full       # 含 LLM，约 70s
+python tests/run_all.py --offline    # 只跑 L1+L2（不碰 HTTP），约 5s
+python tests/run_all.py --strict     # 有跳过也算失败（钩子用这个）
+python tests/run_all.py --only security,topology
+```
+
+| 层 | 套件 | 依赖 |
+|---|---|---|
+| L1 | `compileall` | 无 |
+| L2 | security / topology / host 回归 | MySQL（进程内 ASGI，不占 8000 端口） |
+| L3 | alert_storm、P0-P4 端到端 | MySQL + 后端 + VictoriaMetrics |
+
+`.githooks/pre-push` 是它的自动挡，**只在推送涉及 `backend/` 或 `frontend/` 时触发**：
+后端改动 → `run_all.py --strict`（服务不在线则降级 `--offline --strict` 并提示端到端未验证）；
+前端改动 → `vue-tsc -b`；纯文档/SQL 改动直接放行。`--strict` 的含义是「跳过的套件也算失败」，
+所以「服务没起」不会悄悄变成「验证通过」。临时绕过：`DBM_SKIP_HOOK=1 git push`。
+
+新克隆的仓库钩子不生效（`core.hooksPath` 不随仓库分发），需执行一次：
+
+```bash
+git config core.hooksPath .githooks
+```
 
 ---
 

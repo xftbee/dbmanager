@@ -5,7 +5,8 @@
 >
 > 分支：`aiops-dev`
 > 创建日期：2026-10-31
-> 状态：P1-P4 全部完成（Step 1-22，2026-11-14 收官）；端到端验收 74/74 通过（Step 23，2026-11-17）
+> 状态：P1-P4 全部完成（Step 1-22，2026-11-14 收官）；端到端验收 74/74 通过（Step 23，2026-11-17）；
+> 自测固化为「改后端必跑」（Step 24，2026-11-17）
 
 ---
 
@@ -853,3 +854,84 @@ P0: 6/6   P1: 18/18   P2: 17/17   P3: 20/20   P4: 13/13
 | RCA `host.metrics.host_cpu.avg=None` | 单独跑 P4 时 P2 未执行，`ctx["rca"]` 为空；改为缺失时自行拉一次 |
 | AI 对健康实例「不给处置建议」导致 P3 正向链路跑不到 | 这是设计正确的行为（不虚构问题）。改为「报告建议→动作」用固定夹具报告验证，AI 生成建议的稳定性归 P2 |
 | 退出时 `RuntimeError: Event loop is closed` | 进程内独立事件循环建的会话未归还连接池；清理末尾 `await engine.dispose()` |
+
+---
+
+## 10. 自测固化为「改后端必跑」（Step 24 ✅ 2026-11-17）
+
+> Step 23 证明了「跑一遍能抓到真 Bug」，但抓 Bug 的前提是**有人记得跑**。
+> 五个脚本各自为政、命令行各不相同、有一个还要求先把服务起齐 —— 这种门槛在实践中
+> 等于「不会跑」。本步把它降成一条命令 + 一道钩子。
+
+### 10.1 统一入口 `backend/tests/run_all.py`
+
+按「依赖多少」分三层，服务没起就跳过并**明确标注「未验证」**，绝不静默通过：
+
+| 层 | 套件 | 依赖 | 耗时 |
+|---|---|---|---|
+| L1 | `compileall` | 无 | 0.2s |
+| L2 | security（29）/ topology（19）/ host（42） | MySQL（进程内 ASGI，不占 8000） | ~5s |
+| L3 | alert_storm（9）/ P0-P4 端到端（74） | MySQL + 后端 + VictoriaMetrics | ~30s |
+
+```bash
+python tests/run_all.py              # 默认全跑、跳过 LLM，约 35s
+python tests/run_all.py --full       # 含两次 LLM 调用，约 70s
+python tests/run_all.py --offline    # 只 L1+L2，约 5s
+python tests/run_all.py --strict     # 有跳过也算失败
+python tests/run_all.py --only security,topology
+python tests/run_all.py --list
+```
+
+几个实现上的取舍：
+
+- **每套件独立子进程**：`security_regression.py` 会在 import 前设 `DEBUG=false`，
+  同进程串联会互相污染环境变量；子进程还能保证「一个套件崩了不影响其余」。
+- **自动切 venv**：入口自己 import 不到 `sqlalchemy` 时用 `os.execv` 换 `backend/venv/bin/python` 重跑，
+  避免「用系统 python 跑出一堆 ModuleNotFoundError」这种白费功夫的失败。
+- **失败日志落 `/tmp/dbm-tests/<suite>.log`**：终端只打摘要 + 日志路径，74 项输出不至于把屏幕刷掉。
+- **跳过必须显式**：汇总里单列「未验证（不是通过！）」，并给出重跑命令。
+
+### 10.2 钩子 `.githooks/pre-push`
+
+只有**推送涉及代码**时才触发（纯文档/SQL 改动直接放行，不让等 30 秒）：
+
+| 改动范围 | 动作 |
+|---|---|
+| `backend/**` | `run_all.py --strict`；后端或 VM 不在线 → `--offline --strict` + 醒目告警「端到端未验证」 |
+| `frontend/src/**`、`package.json`、`vite.config`、`tsconfig*` | `npx vue-tsc -b` |
+| 其他 | 跳过 |
+
+`--strict` 是这里的关键：没有它，「服务没起 → 全跳过 → 退出码 0」会让钩子变成摆设。
+
+启用（`core.hooksPath` 不随仓库分发，新克隆需执行一次）：
+
+```bash
+git config core.hooksPath .githooks
+```
+
+临时绕过：`DBM_SKIP_HOOK=1 git push`（钩子会打印一行提示，便于事后追查是谁跳过的）。
+
+### 10.3 顺带修掉的脚本缺陷
+
+`--fast` 模式跳过 P2 的诊断 Agent，自然产不出 `report_id`，P3 首项
+「从诊断报告生成处置动作」于是恒定失败（`P3: 19/20`）。这不是产品问题，是脚本把
+「上游被跳过」与「映射链路坏了」混为一谈。修法：`--fast` 下该项标 `skip` 并说明
+「同一映射改由夹具报告验证」——夹具报告那条检查本来就覆盖 `报告建议 → 动作`。
+
+> 这条正好是 Step 24 想解决的那类问题的缩影：**验收脚本自己也会静默失真**。
+> 所以 `run_all.py` 把「跳过」和「通过」在输出与退出码两个层面都分开了。
+
+### 10.4 验收
+
+```
+L1 静态        PASS  全部模块编译通过
+L2 安全         PASS  29/29
+L2 拓扑         PASS  19/19
+L2 宿主机       PASS  42/42
+L3 告警链路     PASS  9/9
+L3 P0-P4 端到端 PASS  74/74（--fast 模式 68/68，LLM 相关 6 项 skip）
+合计 6/6 套件通过，34.6s
+```
+
+钩子三条分支实测：①后端改动 + 服务在线 → 全跑，通过；②VM 不可达 → 降级离线 + `--strict` → **拦住推送**；
+③纯文档提交（`1a39fb2`）→ 直接放行。

@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""
+统一自测入口（Step 24）
+
+一条命令跑完全部回归，按「依赖多少」分层，服务没起就自动跳过对应层并明确告警，
+避免「以为跑过了其实跳过了」的静默失效。
+
+分层：
+    L1 静态      compileall（不依赖任何服务）
+    L2 离线      security_regression / topology_regression / host_metrics_regression
+                 （进程内 ASGI 或纯本地采样，只需要 MySQL 在跑）
+    L3 链路      alert_storm_e2e（评估器→合并，需要后端 + VM 在跑）
+                 p1_p4_e2e_acceptance（P0-P4 跨模块端到端，需要后端 + VM）
+
+用法：
+    cd backend && source venv/bin/activate
+    python tests/run_all.py              # 默认：全跑，跳过 LLM 步骤
+    python tests/run_all.py --full       # 含 LLM 调用（慢，约 70s）
+    python tests/run_all.py --offline    # 只跑 L1+L2，不碰 HTTP
+    python tests/run_all.py --only security,topology
+    python tests/run_all.py --strict     # 有套件被跳过也算失败（pre-push 用）
+    python tests/run_all.py --list       # 只列套件
+
+退出码：0 全通过；1 有失败（或 --strict 下有跳过）。
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+BACKEND = Path(__file__).resolve().parent.parent
+ROOT = BACKEND.parent
+
+BASE_URL = os.environ.get("DBM_BASE", "http://127.0.0.1:8000")
+VM_URL = os.environ.get("DBM_VM_BASE", "http://127.0.0.1:8428")
+MYSQL_HOST = os.environ.get("DBM_TEST_MYSQL_HOST", "127.0.0.1")
+MYSQL_PORT = int(os.environ.get("DBM_TEST_MYSQL_PORT", "3306"))
+
+FAIL_MARK = "FAIL"
+PASS_MARK = "PASS"
+SKIP_MARK = "SKIP"
+
+
+# ── 环境探测 ────────────────────────────────────────────────────────────────
+
+def _http_ok(url: str, timeout: float = 2.5) -> bool:
+    try:
+        import httpx
+
+        with httpx.Client(timeout=timeout, trust_env=False) as c:
+            return c.get(url).status_code < 500
+    except Exception:  # noqa: BLE001  探测失败即视为不可用
+        return False
+
+
+def _tcp_ok(host: str, port: int, timeout: float = 1.5) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def probe_env() -> Dict[str, bool]:
+    return {
+        "mysql": _tcp_ok(MYSQL_HOST, MYSQL_PORT),
+        "backend": _http_ok(f"{BASE_URL}/api/health"),
+        "vm": _http_ok(f"{VM_URL}/health"),
+    }
+
+
+def ensure_venv() -> None:
+    """用错解释器会缺 sqlalchemy/httpx，自动切到项目 venv 重跑一次。"""
+    try:
+        import httpx  # noqa: F401
+        import sqlalchemy  # noqa: F401
+        return
+    except Exception:  # noqa: BLE001
+        pass
+    venv_py = BACKEND / "venv" / "bin" / "python"
+    if venv_py.exists() and not os.environ.get("DBM_TEST_REEXEC"):
+        os.environ["DBM_TEST_REEXEC"] = "1"
+        os.execv(str(venv_py), [str(venv_py), str(Path(__file__).resolve()), *sys.argv[1:]])
+    print("✗ 当前解释器缺少依赖，且找不到 backend/venv/bin/python")
+    sys.exit(2)
+
+
+# ── 套件定义 ────────────────────────────────────────────────────────────────
+
+def build_suites(full: bool) -> List[Dict]:
+    py = sys.executable
+    tests = Path(__file__).resolve().parent
+    return [
+        {
+            "name": "static",
+            "title": "静态检查 compileall",
+            "layer": "L1",
+            "cmd": [py, "-m", "compileall", "-q", "services", "models", "api",
+                    "core", "main.py", "tests"],
+            "needs": [],
+            "timeout": 180,
+            "ok_note": "全部模块编译通过",
+        },
+        {
+            "name": "security",
+            "title": "安全回归（越权/注入/重放）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "security_regression.py")],
+            "needs": ["mysql"],
+            "timeout": 300,
+        },
+        {
+            "name": "topology",
+            "title": "拓扑回归（成环/爆炸半径/风暴合并）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "topology_regression.py")],
+            "needs": ["mysql"],
+            "timeout": 300,
+        },
+        {
+            "name": "host",
+            "title": "宿主机指标回归（psutil 采样/降级）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "host_metrics_regression.py")],
+            "needs": [],
+            "timeout": 300,
+        },
+        {
+            "name": "storm",
+            "title": "告警链路（评估器→风暴合并）",
+            "layer": "L3",
+            "cmd": [py, str(tests / "alert_storm_e2e.py")],
+            "needs": ["mysql", "backend", "vm"],
+            "timeout": 360,
+        },
+        {
+            "name": "acceptance",
+            "title": "P0-P4 端到端验收" + ("" if full else "（跳过 LLM）"),
+            "layer": "L3",
+            "cmd": [py, str(tests / "p1_p4_e2e_acceptance.py")] + ([] if full else ["--fast"]),
+            "needs": ["mysql", "backend", "vm"],
+            "timeout": 1800 if full else 600,
+        },
+    ]
+
+
+NEED_LABEL = {"mysql": f"MySQL {MYSQL_HOST}:{MYSQL_PORT}", "backend": f"后端 {BASE_URL}",
+              "vm": f"VictoriaMetrics {VM_URL}"}
+
+
+# ── 执行 ────────────────────────────────────────────────────────────────────
+
+def run_suite(suite: Dict, log_dir: Path) -> Tuple[str, float, str]:
+    """返回 (状态, 耗时, 摘要)。"""
+    started = time.time()
+    try:
+        proc = subprocess.run(
+            suite["cmd"], cwd=str(BACKEND), capture_output=True, text=True,
+            timeout=suite["timeout"],
+        )
+        out = (proc.stdout or "") + (proc.stderr or "")
+        code = proc.returncode
+    except subprocess.TimeoutExpired as exc:
+        out = ((exc.stdout or "") if isinstance(exc.stdout, str) else "") + f"\n[超时] >{suite['timeout']}s"
+        code = 124
+
+    elapsed = time.time() - started
+    log_path = log_dir / f"{suite['name']}.log"
+    log_path.write_text(out, encoding="utf-8", errors="replace")
+
+    summary = _summary_line(out) or ("超时" if code == 124 else f"exit={code}")
+    if code == 0:
+        return PASS_MARK, elapsed, suite.get("ok_note") or summary
+    return FAIL_MARK, elapsed, f"{summary}（日志 {log_path}）"
+
+
+def _summary_line(out: str) -> str:
+    """从输出里挑最能说明结果的最后一行（排除「失败项：」这类只剩标题的行）。"""
+    keys = ("合计", "结果", "通过", "总计", "PASS", "FAIL", "失败", "❌")
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        if len(ln) > 200 or ln.endswith(("：", ":")):
+            continue
+        if any(k in ln for k in keys):
+            return ln
+    return lines[-1][:160] if lines else ""
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="统一自测入口")
+    ap.add_argument("--full", action="store_true", help="包含 LLM 调用（慢）")
+    ap.add_argument("--offline", action="store_true", help="只跑 L1+L2，不访问 HTTP 服务")
+    ap.add_argument("--only", default="", help="只跑指定套件，逗号分隔")
+    ap.add_argument("--strict", action="store_true", help="有套件被跳过也返回非 0")
+    ap.add_argument("--list", action="store_true", help="列出套件后退出")
+    args = ap.parse_args()
+
+    ensure_venv()
+    suites = build_suites(args.full)
+
+    if args.list:
+        for s in suites:
+            print(f"  [{s['layer']}] {s['name']:<11} {s['title']}")
+        return 0
+
+    wanted = {x.strip() for x in args.only.split(",") if x.strip()}
+    if wanted:
+        suites = [s for s in suites if s["name"] in wanted]
+        unknown = wanted - {s["name"] for s in suites}
+        if unknown:
+            print(f"✗ 未知套件: {', '.join(sorted(unknown))}")
+            return 2
+
+    env = probe_env()
+    log_dir = Path(os.environ.get("DBM_TEST_LOG_DIR", "/tmp/dbm-tests"))
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    print("═" * 66)
+    print(f"DBManager 自测  |  MySQL {'✓' if env['mysql'] else '✗'}"
+          f"  后端 {'✓' if env['backend'] else '✗'}"
+          f"  VM {'✓' if env['vm'] else '✗'}"
+          f"  |  模式 {'全量(含LLM)' if args.full else '跳过LLM'}"
+          f"{' / 仅离线' if args.offline else ''}")
+    print("═" * 66)
+
+    results: List[Dict] = []
+    for suite in suites:
+        if args.offline and suite["layer"] == "L3":
+            results.append({"suite": suite, "status": SKIP_MARK, "elapsed": 0.0,
+                            "detail": "--offline 模式"})
+            continue
+
+        missing = [n for n in suite["needs"] if not env.get(n)]
+        if missing:
+            results.append({"suite": suite, "status": SKIP_MARK, "elapsed": 0.0,
+                            "detail": "未启动: " + "、".join(NEED_LABEL[m] for m in missing)})
+            continue
+
+        print(f"▶ [{suite['layer']}] {suite['title']} …", flush=True)
+        status, elapsed, detail = run_suite(suite, log_dir)
+        results.append({"suite": suite, "status": status, "elapsed": elapsed, "detail": detail})
+        mark = {"PASS": "✓", "FAIL": "✗"}.get(status, "-")
+        print(f"  {mark} {status} {elapsed:.1f}s  {detail}")
+
+    # ── 汇总 ────────────────────────────────────────────────────────────────
+    passed = [r for r in results if r["status"] == PASS_MARK]
+    failed = [r for r in results if r["status"] == FAIL_MARK]
+    skipped = [r for r in results if r["status"] == SKIP_MARK]
+    total_time = sum(r["elapsed"] for r in results)
+
+    print("─" * 66)
+    print(f"通过 {len(passed)} / 失败 {len(failed)} / 跳过 {len(skipped)}"
+          f"   总耗时 {total_time:.1f}s")
+    if failed:
+        print("\n失败套件:")
+        for r in failed:
+            print(f"  ✗ {r['suite']['name']:<11} {r['detail']}")
+    if skipped:
+        print("\n未验证（不是通过！）:")
+        for r in skipped:
+            print(f"  - {r['suite']['name']:<11} {r['detail']}")
+        print("  → 起服务后重跑: uvicorn main:app --port 8000 & ./victoria-metrics …")
+
+    if failed:
+        return 1
+    if skipped and args.strict:
+        print("\n✗ --strict：存在被跳过的套件")
+        return 1
+    print("\n✓ 全部通过" if not skipped else "\n✓ 已执行的套件全部通过")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

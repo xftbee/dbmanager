@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+#
+# pre-push：改后端必跑（Step 24）
+#
+# 只在这两种情况下拦住推送：
+#   · 本次推送涉及 backend/  → 跑 backend/tests/run_all.py
+#   · 本次推送涉及 frontend/ → 跑 vue-tsc 类型检查
+# 纯文档 / SQL / 配置改动不跑测试，避免没意义地等 30 秒。
+#
+# 服务（MySQL / 后端 / VictoriaMetrics）都在线时，run_all 会连 L3 端到端一起跑；
+# 有服务没起时降级为 L1+L2 离线层，并打出醒目告警——不假装验过了。
+#
+# 临时跳过：DBM_SKIP_HOOK=1 git push   或   git push --no-verify
+#
+set -u
+
+ZERO=0000000000000000000000000000000000000000
+ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+cd "$ROOT" || exit 0
+
+BASE_URL="${DBM_BASE:-http://127.0.0.1:8000}"
+VM_URL="${DBM_VM_BASE:-http://127.0.0.1:8428}"
+
+if [ "${DBM_SKIP_HOOK:-0}" = "1" ]; then
+  echo "[pre-push] DBM_SKIP_HOOK=1，跳过自测"
+  exit 0
+fi
+
+# ── 1. 收集本次推送涉及的文件 ────────────────────────────────────────────
+changed=""
+while read -r _local_ref local_sha _remote_ref remote_sha; do
+  [ -z "${local_sha:-}" ] && continue
+  [ "$local_sha" = "$ZERO" ] && continue          # 删除远端分支
+  if [ "${remote_sha:-$ZERO}" = "$ZERO" ]; then
+    # 新分支：取所有尚未推送到 origin 的提交
+    changed="$changed$(git log --name-only --pretty=format: "$local_sha" --not --remotes=origin 2>/dev/null)
+"
+  else
+    changed="$changed$(git diff --name-only "$remote_sha" "$local_sha" 2>/dev/null)
+"
+  fi
+done
+
+backend_changed=0
+frontend_changed=0
+echo "$changed" | grep -qE '^backend/' && backend_changed=1
+echo "$changed" | grep -qE '^frontend/(src/|package(-lock)?\.json|vite\.config|tsconfig)' && frontend_changed=1
+
+if [ "$backend_changed" = 0 ] && [ "$frontend_changed" = 0 ]; then
+  echo "[pre-push] 本次推送未涉及 backend/ 或 frontend/ 代码，跳过自测"
+  exit 0
+fi
+
+fail=0
+
+# ── 2. 后端：分层自测 ────────────────────────────────────────────────────
+if [ "$backend_changed" = 1 ]; then
+  PY="$ROOT/backend/venv/bin/python"
+  if [ ! -x "$PY" ]; then
+    echo "[pre-push] ⚠ 未找到 backend/venv/bin/python，跳过后端自测"
+    echo "           手动跑：cd backend && source venv/bin/activate && python tests/run_all.py"
+    fail=1
+  else
+    online=1
+    curl -s -m 2 --noproxy '*' "$BASE_URL/api/health" >/dev/null 2>&1 || online=0
+    curl -s -m 2 --noproxy '*' "$VM_URL/health"     >/dev/null 2>&1 || online=0
+
+    echo ""
+    echo "══════════════════════════════════════════════════════════════════"
+    echo "[pre-push] 后端有改动，执行自测"
+    echo "══════════════════════════════════════════════════════════════════"
+    if [ "$online" = 1 ]; then
+      ( cd "$ROOT/backend" && "$PY" tests/run_all.py --strict ) || fail=1
+    else
+      echo "[pre-push] ⚠ 后端或 VictoriaMetrics 未启动 → 只跑 L1+L2 离线层"
+      echo "           ★ 端到端链路（P0-P4）本次未验证，合并前请补齐"
+      ( cd "$ROOT/backend" && "$PY" tests/run_all.py --offline --strict ) || fail=1
+    fi
+  fi
+fi
+
+# ── 3. 前端：类型检查 ────────────────────────────────────────────────────
+if [ "$frontend_changed" = 1 ]; then
+  if [ -d "$ROOT/frontend/node_modules" ]; then
+    echo ""
+    echo "[pre-push] 前端有改动，执行 vue-tsc 类型检查"
+    if ( cd "$ROOT/frontend" && npx --no-install vue-tsc -b --pretty false ); then
+      echo "[pre-push] vue-tsc 通过"
+    else
+      echo "[pre-push] ✗ vue-tsc 有类型错误"
+      fail=1
+    fi
+  else
+    echo "[pre-push] ⚠ frontend/node_modules 不存在，跳过类型检查（先 npm install）"
+  fi
+fi
+
+# ── 4. 结论 ──────────────────────────────────────────────────────────────
+echo ""
+if [ "$fail" != 0 ]; then
+  echo "✗ [pre-push] 自测未通过，已阻止推送"
+  echo "  修好后重推；确认无关可临时跳过：DBM_SKIP_HOOK=1 git push"
+  echo "  失败日志：/tmp/dbm-tests/"
+  exit 1
+fi
+echo "✓ [pre-push] 自测通过"
+exit 0

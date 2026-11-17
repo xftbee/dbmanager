@@ -447,7 +447,8 @@ def phase_p2(api: Api, ctx: Dict[str, Any], fast: bool) -> None:
 # ══════════════════════════════════════════════════════════════════
 # P3 · 处置层
 # ══════════════════════════════════════════════════════════════════
-def phase_p3(api: Api, ctx: Dict[str, Any], standalone: bool = False) -> None:
+def phase_p3(api: Api, ctx: Dict[str, Any], standalone: bool = False,
+             fast: bool = False) -> None:
     section("P3 · 处置层（动作生命周期 → 风险预判 → 巡检 → ChatOps → MCP）")
 
     report_id = ctx.get("report_id")
@@ -472,6 +473,10 @@ def phase_p3(api: Api, ctx: Dict[str, Any], standalone: bool = False) -> None:
                   f"HTTP {code} {detail_msg[:80]}")
     elif standalone:
         skip("P3", "从诊断报告生成处置动作", "单独跑 P3 时无上游报告；用构造动作验证状态机")
+    elif fast:
+        # --fast 跳过了 P2 的诊断 Agent，自然没有 report_id。
+        # 此时不该判失败：同一段「报告建议 → 动作」映射下面用夹具报告验，覆盖不打折。
+        skip("P3", "从诊断报告生成处置动作", "--fast 跳过 P2 诊断；同一映射改由夹具报告验证")
     else:
         check("P3", "从诊断报告生成处置动作", False, "缺少 report_id（P2 诊断未产出报告）")
 
@@ -1009,7 +1014,7 @@ def main() -> int:
             phase_p2(api, ctx, args.fast)
         if args.phase in ("ALL", "P3"):
             ensure_approver(api, ctx)
-            phase_p3(api, ctx, standalone=args.phase == "P3")
+            phase_p3(api, ctx, standalone=args.phase == "P3", fast=args.fast)
         if args.phase in ("ALL", "P4"):
             phase_p4(api, ctx)
         if not args.keep:
