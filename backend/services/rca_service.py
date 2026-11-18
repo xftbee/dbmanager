@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.alert import AlertEvent
 from models.user import User
+from services.case_service import CaseService
 from services.instance_service import InstanceService
 from services.permission_service import PermissionService
 from services.vm_client import TREND_METRICS, VMClient, VMClientError, build_trend_promql
@@ -326,7 +327,7 @@ class RCAService:
         suspects = sorted(best.values(), key=lambda s: s["score"], reverse=True)[:6]
 
         conclusion = cls._conclude(suspects, anomalies, alerts, change_items, window_minutes)
-        return {
+        result = {
             "instance_id": instance_id,
             "instance_name": inst.name,
             "db_type": inst.db_type,
@@ -346,6 +347,10 @@ class RCAService:
             "conclusion": conclusion,
             "warnings": warnings,
         }
+
+        # 相似历史案例：attach_to_rca 内部已兜底，案例库故障不让诊断整体失败
+        result["similar_cases"] = await CaseService.attach_to_rca(db, user, instance_id, result)
+        return result
 
     @classmethod
     async def _topology_evidence(

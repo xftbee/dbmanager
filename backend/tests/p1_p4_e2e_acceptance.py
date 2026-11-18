@@ -394,6 +394,12 @@ def phase_p2(api: Api, ctx: Dict[str, Any], fast: bool) -> None:
     check("P2", "RCA 宿主机证据源（Step 22）", host.get("supported") is True,
           f"supported={host.get('supported')}, metrics={list((host.get('metrics') or {}).keys())}"
           if host else "无 host 字段")
+    blocks = (body or {}).get("similar_cases") or {}
+    check("P2", "RCA 带案例召回结果（Step 26）",
+          isinstance(blocks, dict) and "matched" in blocks
+          and isinstance(blocks.get("items"), list),
+          f"matched={blocks.get('matched')}, count={blocks.get('count')}, "
+          f"query_metrics={(blocks.get('query') or {}).get('metrics')}")
     ctx["rca"] = body
 
     # ── 容量预测 ────────────────────────────────────────────────

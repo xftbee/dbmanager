@@ -188,6 +188,46 @@
             <p v-for="(w, i) in rca.warnings" :key="i" class="text-[11px] text-yellow-500 mt-1">⚠ {{ w }}</p>
           </div>
 
+          <!-- 相似历史故障（案例库召回） -->
+          <div v-if="rca.similar_cases?.items?.length" class="rounded-xl overflow-hidden"
+            style="background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.07)">
+            <div class="px-4 py-2 flex items-center justify-between"
+              style="border-bottom: 1px solid rgba(255,255,255,0.06)">
+              <p class="text-[11px] text-gray-400">
+                历史相似故障 · {{ rca.similar_cases.items.length }} 条
+                <span class="text-gray-600">先看上次怎么修的，再决定这次怎么做</span>
+              </p>
+            </div>
+            <div class="p-3 space-y-2">
+              <div v-for="c in rca.similar_cases.items" :key="c.id" class="rounded-lg p-2.5"
+                style="background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.05)">
+                <div class="flex items-center gap-2 flex-wrap">
+                  <span class="text-[10px] px-1.5 py-0.5 rounded font-mono"
+                    :style="`color:${simColor(c.similarity || 0)}; background:${simColor(c.similarity || 0)}1a`">
+                    相似 {{ ((c.similarity || 0) * 100).toFixed(0) }}%
+                  </span>
+                  <span class="text-xs font-medium text-gray-200">{{ c.title }}</span>
+                  <span v-if="c.same_instance" class="text-[10px] px-1.5 py-0.5 rounded"
+                    style="color:#58a6ff; background:rgba(88,166,255,0.12)">同实例</span>
+                  <span class="text-[10px] text-gray-600">
+                    置信 {{ (c.confidence * 100).toFixed(0) }}% · 验证 {{ c.effective_count }}✓/{{ c.ineffective_count }}✗
+                  </span>
+                  <div class="flex-1"></div>
+                  <button class="text-[10px] px-1.5 py-0.5 rounded"
+                    style="color:#3fb950; background:rgba(63,185,80,0.1)" @click="voteCase(c, true)">有效</button>
+                  <button class="text-[10px] px-1.5 py-0.5 rounded"
+                    style="color:#f85149; background:rgba(248,81,73,0.1)" @click="voteCase(c, false)">无效</button>
+                </div>
+                <p v-if="c.root_cause" class="text-[11px] text-gray-400 mt-1">
+                  <span class="text-gray-600">根因 </span>{{ c.root_cause }}
+                </p>
+                <p v-if="c.resolution" class="text-[11px] text-green-400/80 mt-0.5">
+                  <span class="text-gray-600">上次处置 </span>{{ c.resolution }}
+                </p>
+              </div>
+            </div>
+          </div>
+
           <div v-for="(s, i) in rca.suspects" :key="i"
             class="rounded-xl p-3.5" style="background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.07)">
             <div class="flex items-center justify-between mb-1">
@@ -381,7 +421,8 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { Stethoscope, Sparkles, Loader2 } from 'lucide-vue-next'
-import { aiopsApi, type AiOpsStatus, type DiagnoseResult, type DiagnosisReportBrief, type RcaResult, type RcaHostMetric, type CapacityResult, type SlowSqlResult } from '../../api/aiops'
+import { aiopsApi, type AiOpsStatus, type DiagnoseResult, type DiagnosisReportBrief, type RcaResult, type RcaHostMetric, type CapacityResult, type SlowSqlResult, type SimilarCase } from '../../api/aiops'
+import { casesApi } from '../../api/cases'
 import http from '../../api/http'
 
 const tabs = [
@@ -451,6 +492,22 @@ function kindBg(k: string) {
     : k === 'topology' ? 'rgba(0,217,165,0.12)'
     : k === 'host' ? 'rgba(192,132,252,0.12)'
     : 'rgba(30,144,255,0.12)'
+}
+
+const simColor = (v: number) => (v >= 0.75 ? '#3fb950' : v >= 0.55 ? '#d29922' : '#8b949e')
+
+// 案例反馈：诊断现场就是最好的验证时机 —— 照着历史处置做完了，顺手告诉系统管不管用
+async function voteCase(c: SimilarCase, effective: boolean) {
+  try {
+    const updated = await casesApi.feedback(c.id, effective)
+    const list = rca.value?.similar_cases?.items
+    if (list) {
+      const idx = list.findIndex((x) => x.id === c.id)
+      if (idx >= 0) Object.assign(list[idx], updated)
+    }
+  } catch (e: any) {
+    console.warn('案例反馈失败', e?.response?.data?.detail || e?.message)
+  }
 }
 function kindText(k: string) {
   return k === 'alert' ? '告警'

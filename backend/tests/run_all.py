@@ -76,12 +76,19 @@ def probe_env() -> Dict[str, bool]:
 
 
 def _vm_fresh_samples() -> int:
-    """VM 里近 2 分钟的 dbm_up 样本数；0 表示后端刚重启、抓取还没跟上"""
+    """VM 里近 1 分钟已累积 ≥2 个抓取点的序列数。
+
+    注意不能只判「有样本」：趋势里的 qps / host_cpu 都是 rate()，单个样本
+    算不出速率，接口会返回 points=[] 且 degraded=false —— 看起来像趋势功能
+    坏了，其实只是后端刚重启还没抓够第二个点。这里直接按「能否算出速率」
+    判定就绪。
+    """
     try:
         import httpx
 
         with httpx.Client(timeout=5.0, trust_env=False) as c:
-            r = c.get(f"{VM_URL}/api/v1/query", params={"query": "count_over_time(dbm_up[2m])"})
+            r = c.get(f"{VM_URL}/api/v1/query",
+                      params={"query": "count_over_time(dbm_up[1m]) >= 2"})
             result = (r.json() or {}).get("data", {}).get("result", [])
         return int(sum(float(x["value"][1]) for x in result if x.get("value")))
     except Exception:  # noqa: BLE001
@@ -89,11 +96,11 @@ def _vm_fresh_samples() -> int:
 
 
 def warm_up_vm(max_wait: float = 45.0, step: float = 5.0) -> Optional[str]:
-    """L3 套件依赖「近 2 分钟有采集样本」。
+    """L3 套件依赖「近 1 分钟至少 2 个抓取点」。
 
-    后端刚重启时 VM 还没抓上来，规则评估全部 matched=0 —— 看起来像功能坏了，
-    其实只是没数据。这里有上限地等（默认 45s），等不到就带着告警继续，
-    绝不无限重试。
+    后端刚重启时 VM 还没抓上来，规则评估全部 matched=0、趋势 rate 全空 ——
+    看起来像功能坏了，其实只是没数据。这里有上限地等（默认 45s），等不到就
+    带着告警继续，绝不无限重试。
     """
     waited = 0.0
     while waited <= max_wait:
@@ -102,8 +109,9 @@ def warm_up_vm(max_wait: float = 45.0, step: float = 5.0) -> Optional[str]:
             return None
         time.sleep(step)
         waited += step
-    return (f"VM 近 2 分钟无 dbm_up 样本（已等 {int(max_wait)}s）—— "
-            f"L3 链路套件结果可能失真，先确认后端 /metrics 被正常抓取")
+    return (f"VM 近 1 分钟不足 2 个 dbm_up 抓取点（已等 {int(max_wait)}s）—— "
+            f"rate 类趋势指标会返回空数组，L3 套件结果可能失真，"
+            f"先确认后端 /metrics 被正常抓取")
 
 
 def ensure_venv() -> None:
@@ -167,6 +175,14 @@ def build_suites(full: bool) -> List[Dict]:
             "title": "SLO 错误预算回归（燃烧率/多窗口/告警闭环）",
             "layer": "L2",
             "cmd": [py, str(tests / "slo_regression.py")],
+            "needs": ["mysql"],
+            "timeout": 300,
+        },
+        {
+            "name": "case",
+            "title": "案例库回归（指纹/召回/反馈闭环）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "case_regression.py")],
             "needs": ["mysql"],
             "timeout": 300,
         },

@@ -12,9 +12,9 @@
 | 技术栈 | Vue 3 + TypeScript + Tailwind CSS v4 / FastAPI + SQLAlchemy 2.0 (async) + MySQL |
 | Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
 | Node | 22.x |
-| 后端 API 路由 | 194 条 /api/v1（25 个 endpoint 模块）+ /metrics + /api/health |
+| 后端 API 路由 | 203 条 /api/v1（26 个 endpoint 模块）+ /metrics + /api/health |
 | Service 服务 | 51 个文件 |
-| ORM 模型 | 33 张表（17 个模型文件） |
+| ORM 模型 | 34 张表（18 个模型文件） |
 | Pydantic Schema | 15 个文件 |
 | 前端页面 | 44 个页面（49 个 .vue：views 44 + components 4 + App.vue） |
 | 前端 API 层 | 14 个 TypeScript 文件 |
@@ -113,7 +113,7 @@ npm run build        # 构建到 dist/
 
 ```bash
 cd dbmanager/backend && source venv/bin/activate
-python tests/run_all.py            # 七个套件，约 45s（详见「踩坑记录」第 17 条）
+python tests/run_all.py            # 八个套件，约 50s（详见「踩坑记录」第 17 条）
 
 # 一次性启用 pre-push 钩子（新克隆必做，钩子文件本身随仓库分发）
 git config core.hooksPath .githooks
@@ -153,7 +153,7 @@ curl http://localhost:8000/api/health
 │                                                           │
 │  api/v1/router.py (prefix=/api/v1)                        │
 │      │                                                    │
-│  api/v1/endpoints/ (25 模块, 194 路由)                    │
+│  api/v1/endpoints/ (26 模块, 203 路由)                    │
 │      │                                                    │
 │  services/ (50 服务, 核心业务逻辑)                        │
 │      │                                                    │
@@ -216,6 +216,10 @@ HTTP Request
   │                              集群事件（level 取最高），子事件 status=suppressed
   ├── health_score       按需     5 维加权（连接/慢查询/锁/磁盘/复制）→ 实例徽章
   └── capacity_service   按需     日聚合线性回归 → 容量预测与耗尽日
+
+【故障案例库】incident_cases（实例 + 指纹唯一）
+  fingerprint = sha1(指标 ∪ 告警 ∪ 拓扑角色)，刻意不含叙述文本
+  confidence = (有效+1)/(有效+无效+2)，rank = similarity × (0.65+0.35×conf)
 
 【SLO 错误预算】slo_definitions（实例 × SLI 唯一）
   SLI 只用已有指标：availability=avg_over_time(dbm_up[w])、
@@ -283,7 +287,7 @@ dbmanager/
 │   ├── main.py                  # ★ FastAPI 入口（sys.path 注入 + lifespan + 中间件）
 │   ├── mcp_server.py            # ★ MCP Server（stdio JSON-RPC，复用只读工具集）
 │   ├── requirements.txt         # Python 依赖（版本已锁定）
-│   ├── init_db.sql              # 完整建表脚本（33 张表）
+│   ├── init_db.sql              # 完整建表脚本（34 张表）
 │   ├── start_prod.sh            # 生产启动脚本（多 Worker）
 │   ├── Dockerfile               # 后端 Docker
 │   ├── .env                     # 环境变量（不提交 git）
@@ -294,12 +298,13 @@ dbmanager/
 │   │   ├── security_regression.py    # 越权/注入/重放
 │   │   ├── topology_regression.py    # 拓扑树/成环/风暴合并
 │   │   ├── slo_regression.py         # SLO 燃烧率/多窗口/告警闭环
+│   │   ├── case_regression.py        # 案例库指纹/召回/反馈闭环
 │   │   ├── alert_storm_e2e.py        # 真实评估器 → 合并接线
 │   │   └── host_metrics_regression.py # 宿主机指标采样与降级
 │   │
 │   ├── api/v1/                  # API 路由层
-│   │   ├── router.py            # ★ 路由注册中心（25 个模块）
-│   │   └── endpoints/           # 26 个 endpoint 文件（25 个已注册 + metrics 根级）
+│   │   ├── router.py            # ★ 路由注册中心（26 个模块）
+│   │   └── endpoints/           # 27 个 endpoint 文件（26 个已注册 + metrics 根级）
 │   │       ├── auth.py          # 认证（3 路由）
 │   │       ├── users.py         # 用户管理（7 路由）
 │   │       ├── instances.py     # 实例管理（12 路由）
@@ -379,7 +384,7 @@ dbmanager/
 │   │   ├── chatops_service.py  # ChatOps 指令处理
 │   │   └── ...
 │   │
-│   ├── models/                  # SQLAlchemy ORM（17 文件, 33 张表）
+│   ├── models/                  # SQLAlchemy ORM（18 文件, 34 张表）
 │   │   ├── user.py             # User
 │   │   ├── instance.py         # DbInstance, InstanceDatabase, InstanceTable
 │   │   ├── connection.py       # DbConnection
@@ -451,9 +456,11 @@ dbmanager/
 │   │   │   ├── alert.ts        # 告警
 │   │   │   ├── explain.ts      # 执行计划
 │   │   │   ├── sensitiveData.ts # 敏感数据发现
-│   │   │   └── aiops.ts        # ★ AIOps（诊断/RCA/容量/慢SQL/变更风险/处置/巡检）
+│   │   │   ├── aiops.ts        # ★ AIOps（诊断/RCA/容量/慢SQL/变更风险/处置/巡检）
+│   │   │   ├── slo.ts          # SLO 目标与实时状态
+│   │   │   └── cases.ts        # 故障案例库（召回/反馈/from-rca）
 │   │   │
-│   │   ├── views/              # 页面组件（44 个 .vue, 17 子目录）
+│   │   ├── views/              # 页面组件（46 个 .vue, 17 子目录）
 │   │   │   ├── workspace/WorkspaceLayout.vue   # ★ 主布局（导航栏 + <router-view />）
 │   │   │   ├── auth/LoginView.vue              # 登录页
 │   │   │   ├── query/                          # SQL 查询（核心功能）
@@ -761,6 +768,7 @@ monitor_service / metrics_exporter  →  GET /metrics?target=N  →  VictoriaMet
 | 规则评估 | `services/rule_evaluator.py` | 每 30s；`for_seconds` 语义用 `first_hit_at` + `pending` 实现 |
 | 基线检测 | `services/anomaly_detector.py` | 每 5min；7d 同时段 μ/σ，EWMA 平滑，>3σ 异常 |
 | SLO 错误预算 | `services/slo_service.py` | 每 5min；燃烧率 = 错误率 ÷ 预算率，长/短窗口双确认（1h+5m / 6h+30m / 3d+6h）；状态现算不落库 |
+| 案例召回 | `services/case_service.py` | 非定时：`RCAService.analyze()` 末尾按签名召回 Top-3 历史案例，四维加权 Jaccard，异常时静默降级 |
 | 通知 | `services/notify_service.py` | 飞书/企微/钉钉/通用 Webhook，URL 加密存储 |
 
 **VictoriaMetrics 启停**（必需，否则趋势图与告警全空）：
@@ -862,6 +870,8 @@ monitor_service / metrics_exporter  →  GET /metrics?target=N  →  VictoriaMet
 | 工具体系 | `GET /aiops/tools` | `services/aiops_tools.py`，10 个只读工具，统一供 Agent 与 MCP 使用 |
 | SLO 目标 | `GET/PUT /aiops/slo` | `services/slo_service.py`；`instance_id + sli_type` 唯一，PUT 幂等；配额与窗口改仅 admin |
 | SLO 状态 | `GET /aiops/slo/{id}/status` | 现算，含 SLI / 预算剩余 / 三档燃烧率 / 预计耗尽小时 |
+| 案例召回 | `POST /aiops/cases/match` | `services/case_service.py`；四维加权 Jaccard（指标0.4/告警0.22/库类型0.12/角色0.08/实例0.08/文本0.1），`min_score` 默认 0.45 |
+| 案例沉淀 | `POST /aiops/cases`、`POST /aiops/cases/from-rca` | `(instance_id, fingerprint)` 唯一 → 重复沉淀走更新并返回 `created=false`；指纹只含指标/告警/角色，不含叙述文本 |
 
 #### 只读工具集（10 个，Agent 与 MCP 共用同一份 SPECS）
 
@@ -896,6 +906,7 @@ list_recent_alerts    search_knowledge
 | 处置中心 | `/aiops/actions` | 建议 → 审批 → 执行 → 审计的状态机 |
 | 巡检报告 | `/aiops/inspection` | 每日 9 点定时 + 手动触发，Markdown 落库可下载 |
 | SLO 错误预算 | `/aiops/slo` | 每实例每 SLI 的目标、预算剩余、三档燃烧率 |
+| 故障案例库 | `/aiops/cases` | 历史故障沉淀与召回，相似度/置信度双指标，诊断页可就地投票 |
 
 - 状态机：`suggested → pending_approval → approved → executing → succeeded/failed`（+ rejected/skipped）
 - 高风险动作（`kill_session` / `custom_sql`）强制走工单审批；低风险（`analyze_table` / `collect_stats`）可直执行但仍落审计
@@ -929,7 +940,7 @@ MCP 对接（Claude Desktop / Cursor）：
 
 ## 数据库表结构
 
-共 **33 张表**，元数据库 MySQL。详细建表语句见 `backend/init_db.sql`。
+共 **34 张表**，元数据库 MySQL。详细建表语句见 `backend/init_db.sql`。
 
 | 表名 | ORM 模型 | 说明 |
 |------|---------|------|
@@ -966,12 +977,13 @@ MCP 对接（Claude Desktop / Cursor）：
 | `change_events` | ChangeEvent | 统一变更时间轴（workflow/remediation/backup/config/manual） |
 | `instance_topology` | InstanceTopology | 实例拓扑（单父树，instance_id 唯一） |
 | `slo_definitions` | SloDefinition | SLO 目标（instance_id + sli_type 唯一，错误预算） |
+| `incident_cases` | IncidentCase | 故障案例库（签名指纹 + 现象/根因/处置 + 验证计数） |
 
 ---
 
 ## API 端点列表
 
-后端共 **194 条 `/api/v1` 路由**（25 个模块），另有 `/api/health`、`/metrics` 两个根级端点。
+后端共 **203 条 `/api/v1` 路由**（26 个模块），另有 `/api/health`、`/metrics` 两个根级端点。
 
 | 模块 | 前缀 | 路由数 | 说明 |
 |------|------|--------|------|
@@ -1000,6 +1012,7 @@ MCP 对接（Claude Desktop / Cursor）：
 | **changes** | `/changes` | **3** | **变更时间轴：列表 / 来源枚举 / 人工登记** |
 | **topology** | `/topology` | **6** | **拓扑森林 / 详情 / 爆炸半径 / 关系编辑（写仅 admin）** |
 | **slo** | `/aiops/slo` | **5** | **SLO 目标 CRUD / SLI 枚举 / 实时状态（写仅 admin）** |
+| **cases** | `/aiops/cases` | **8** | **故障案例库：列表/详情/沉淀/编辑/删除/反馈/match/from-rca** |
 | **health** | `/api/health` | **1** | **健康检查（根级）** |
 | **metrics** | `/metrics` | **1** | **Prometheus 抓取端点（根级，Token + IP 白名单）** |
 
@@ -1352,8 +1365,32 @@ SLO 的 `PUT /aiops/slo` 原来写 `payload.get("target") or 默认值`，导致
 
 另：后端刚重启时 VM 还没采到新样本，L3 套件会出现「规则全部 matched=0」的假失败。
 `run_all.py` 现在进 L3 前会有上限地等新鲜样本（默认 45s，等不到就带告警继续），
-不要把它当成功能坏了。
+不要把它当成功能坏了。**但「有样本」不等于「能算速率」**：首版只判
+`count_over_time(dbm_up[2m]) > 0`，重启后 5s 就满足，P1 的 `qps`/`host_cpu` 四个
+rate 类趋势返回 `points: []` 且 `degraded: false`，看起来像趋势接口坏了。现改为
+`count_over_time(dbm_up[1m]) >= 2`。
+
+### 19. `get_db` 的 teardown 提交会让「假成功」满天飞
+
+`get_db` 是 yield 依赖，`commit()` 发生在**路由返回之后**。端点里不显式提交时，
+客户端先收到 200，紧接的 GET 才可能读到旧状态或直接被外键冲突打成 500。
+
+- Step 23：`DELETE /users/{id}` 返回「删除成功」但用户还在；
+- Step 26：`POST /aiops/actions/{id}/execute` 返回 `executed=true`，状态仍是
+  `approved`，验收里「执行后立即 GET」必挂。
+
+**约定**：所有写端点（POST/PUT/DELETE）在 `return` 前 `await db.commit()`。
+Step 26 一次性补齐 `aiops.py` 的 8 个写端点。回归里已加「写后立刻读」的防回潮检查 ——
+只断言响应体是不够的，必须断言**下一次读**。
+
+### 20. 指纹唯一的表，测试签名必须与种子数据错开
+
+`incident_cases` 有 `(instance_id, fingerprint)` 唯一键，重复沉淀走更新。
+手工冒烟时造的演示案例与回归脚本用了同一组特征，`POST` 命中幂等分支，
+`created` 变 false、标题被改，5 条断言集体错位 —— 测的成了「幂等」而不是「创建」。
+**约定**：给带唯一键/指纹的表写回归，特征集合必须与种子数据不重叠，并留一条
+「同指纹二次提交必须 created=false」的显式用例。
 
 ---
 
-*最后更新：2026-11-17*
+*最后更新：2026-11-18*

@@ -40,6 +40,6 @@ async def get_db():
 async def init_db():
     from models import (user, connection, instance, permission, audit_log, query_favorite,
                         slow_query, knowledge, workflow, masking_rule, alert, ai, change,
-                        topology, slo)
+                        topology, slo, case)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)

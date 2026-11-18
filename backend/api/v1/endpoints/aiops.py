@@ -132,6 +132,7 @@ async def diagnose(
             persist=body.persist,
             ai_config=body.config,
         )
+        await db.commit()
         return report
     except Exception as e:  # noqa: BLE001
         logger.error(f"诊断失败: {e}", exc_info=True)
@@ -228,6 +229,7 @@ async def delete_report(
     if current_user.role != "admin" and row.created_by != current_user.id:
         raise HTTPException(status_code=403, detail="无权删除该报告")
     await db.delete(row)
+    await db.commit()
     return {"deleted": True}
 
 
@@ -311,6 +313,7 @@ async def create_actions_from_report(
 ):
     try:
         rows = await RemediationService.create_from_report(db, report_id, current_user)
+        await db.commit()
         return {"created": len(rows), "items": [RemediationService.to_dict(r) for r in rows]}
     except RemediationError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -356,6 +359,7 @@ async def submit_action(
 ):
     try:
         row = await RemediationService.submit(db, action_id, current_user)
+        await db.commit()
         return RemediationService.to_dict(row)
     except RemediationError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -370,6 +374,7 @@ async def approve_action(
 ):
     try:
         row = await RemediationService.approve(db, action_id, current_user, body.comment)
+        await db.commit()
         return RemediationService.to_dict(row)
     except RemediationError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -384,6 +389,7 @@ async def reject_action(
 ):
     try:
         row = await RemediationService.reject(db, action_id, current_user, body.comment)
+        await db.commit()
         return RemediationService.to_dict(row)
     except RemediationError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -397,7 +403,11 @@ async def execute_action(
 ):
     """执行处置动作（仅 admin，且必须已审批通过）"""
     try:
-        return await RemediationService.execute(db, action_id, current_user)
+        result = await RemediationService.execute(db, action_id, current_user)
+        # 必须在这里提交：状态机是 executing → succeeded/failed，
+        # 若等 get_db 的 teardown 提交，响应已返回，客户端紧接着 GET 会读到 approved。
+        await db.commit()
+        return result
     except RemediationError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -414,10 +424,12 @@ async def generate_inspection(
     if body.push and current_user.role != "admin":
         raise HTTPException(status_code=403, detail="仅管理员可推送巡检报告")
     try:
-        return await InspectionService.generate(
+        report = await InspectionService.generate(
             db, user=current_user, instance_id=body.instance_id,
             trigger="manual", use_ai=body.use_ai, push=body.push,
         )
+        await db.commit()
+        return report
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
 

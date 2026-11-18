@@ -100,6 +100,35 @@ export interface RcaResult {
   timeline: { ts: string; type: string; event: string }[]
   conclusion: string
   warnings: string[]
+  /** 相似历史案例（案例库召回，Step 26） */
+  similar_cases?: SimilarCases
+}
+
+export interface SimilarCase {
+  id: number
+  instance_id: number
+  title: string
+  symptom?: string | null
+  root_cause?: string | null
+  resolution?: string | null
+  confidence: number
+  effective_count: number
+  ineffective_count: number
+  hit_count: number
+  /** 相似度 0~1（四维加权 Jaccard） */
+  similarity?: number
+  rank_score?: number
+  same_instance?: boolean
+  parts?: Record<string, number>
+  signature?: Record<string, any>
+}
+
+export interface SimilarCases {
+  matched: boolean
+  query: Record<string, any>
+  items: SimilarCase[]
+  count: number
+  error?: string
 }
 
 export interface CapacitySeries {

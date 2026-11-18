@@ -48,6 +48,7 @@ const router = createRouter({
         { path: 'aiops/actions', name: 'AIOpsActions', component: () => import('../views/aiops/RemediationView.vue') },
         { path: 'aiops/inspection', name: 'AIOpsInspection', component: () => import('../views/aiops/InspectionView.vue') },
         { path: 'aiops/slo', name: 'AIOpsSlo', component: () => import('../views/aiops/SloView.vue') },
+        { path: 'aiops/cases', name: 'AIOpsCases', component: () => import('../views/aiops/CaseView.vue') },
       ]
     },
     { path: '/:pathMatch(.*)*', redirect: '/' }

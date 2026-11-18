@@ -764,4 +764,39 @@ CREATE TABLE `slo_definitions` (
   CONSTRAINT `fk_slo_creator` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='SLO 目标（错误预算 / 燃烧率告警）';
 
+-- ----------------------------
+-- Table: incident_cases (故障案例库)
+-- ----------------------------
+DROP TABLE IF EXISTS `incident_cases`;
+CREATE TABLE `incident_cases` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `instance_id` INT NOT NULL,
+  `db_type` VARCHAR(32) COMMENT '冗余库类型，跨实例召回用',
+  `title` VARCHAR(200) NOT NULL,
+  `symptom` TEXT COMMENT '现象：监控上看到了什么',
+  `root_cause` TEXT COMMENT '根因：为什么发生',
+  `resolution` TEXT COMMENT '处置：怎么修好的',
+  `signature` JSON COMMENT '特征签名 {metrics,alerts,roles,text}',
+  `fingerprint` VARCHAR(64) COMMENT '仅由三集合算出的 sha1，不含叙述',
+  `tags` JSON,
+  `source` VARCHAR(16) NOT NULL DEFAULT 'manual' COMMENT 'manual / rca',
+  `status` VARCHAR(16) NOT NULL DEFAULT 'active' COMMENT 'active / archived',
+  `hit_count` INT NOT NULL DEFAULT 0,
+  `effective_count` INT NOT NULL DEFAULT 0,
+  `ineffective_count` INT NOT NULL DEFAULT 0,
+  `last_hit_at` DATETIME NULL,
+  `verified_at` DATETIME NULL,
+  `source_alert_id` INT NULL,
+  `window_minutes` INT NULL,
+  `created_by` INT NULL,
+  `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY `uq_case_instance_fp` (`instance_id`, `fingerprint`),
+  INDEX `ix_case_instance` (`instance_id`),
+  INDEX `ix_case_dbtype` (`db_type`),
+  INDEX `ix_case_status` (`status`),
+  CONSTRAINT `fk_case_instance` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_case_creator` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='故障案例库（现象/根因/处置/验证）';
+
 SET FOREIGN_KEY_CHECKS = 1;
