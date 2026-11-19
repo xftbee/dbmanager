@@ -12,9 +12,9 @@
 | 技术栈 | Vue 3 + TypeScript + Tailwind CSS v4 / FastAPI + SQLAlchemy 2.0 (async) + MySQL |
 | Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
 | Node | 22.x |
-| 后端 API 路由 | 203 条 /api/v1（26 个 endpoint 模块）+ /metrics + /api/health |
+| 后端 API 路由 | 208 条 /api/v1（27 个 endpoint 模块）+ /metrics + /api/health |
 | Service 服务 | 51 个文件 |
-| ORM 模型 | 34 张表（18 个模型文件） |
+| ORM 模型 | 35 张表（19 个模型文件） |
 | Pydantic Schema | 15 个文件 |
 | 前端页面 | 44 个页面（49 个 .vue：views 44 + components 4 + App.vue） |
 | 前端 API 层 | 14 个 TypeScript 文件 |
@@ -113,7 +113,7 @@ npm run build        # 构建到 dist/
 
 ```bash
 cd dbmanager/backend && source venv/bin/activate
-python tests/run_all.py            # 八个套件，约 50s（详见「踩坑记录」第 17 条）
+python tests/run_all.py            # 九个套件，约 55s（详见「踩坑记录」第 17 条）
 
 # 一次性启用 pre-push 钩子（新克隆必做，钩子文件本身随仓库分发）
 git config core.hooksPath .githooks
@@ -153,7 +153,7 @@ curl http://localhost:8000/api/health
 │                                                           │
 │  api/v1/router.py (prefix=/api/v1)                        │
 │      │                                                    │
-│  api/v1/endpoints/ (26 模块, 203 路由)                    │
+│  api/v1/endpoints/ (27 模块, 208 路由)                    │
 │      │                                                    │
 │  services/ (50 服务, 核心业务逻辑)                        │
 │      │                                                    │
@@ -216,6 +216,10 @@ HTTP Request
   │                              集群事件（level 取最高），子事件 status=suppressed
   ├── health_score       按需     5 维加权（连接/慢查询/锁/磁盘/复制）→ 实例徽章
   └── capacity_service   按需     日聚合线性回归 → 容量预测与耗尽日
+
+【告警自动初诊】alert_triage_reports（event_id 唯一）
+  每 30s 扫 firing 且无初诊的告警 → RCA → 结论（不依赖 LLM）
+  confidence = min(0.95, 0.30+0.65×最可疑项分数)；同实例同指标 10min 冷却
 
 【故障案例库】incident_cases（实例 + 指纹唯一）
   fingerprint = sha1(指标 ∪ 告警 ∪ 拓扑角色)，刻意不含叙述文本
@@ -287,7 +291,7 @@ dbmanager/
 │   ├── main.py                  # ★ FastAPI 入口（sys.path 注入 + lifespan + 中间件）
 │   ├── mcp_server.py            # ★ MCP Server（stdio JSON-RPC，复用只读工具集）
 │   ├── requirements.txt         # Python 依赖（版本已锁定）
-│   ├── init_db.sql              # 完整建表脚本（34 张表）
+│   ├── init_db.sql              # 完整建表脚本（35 张表）
 │   ├── start_prod.sh            # 生产启动脚本（多 Worker）
 │   ├── Dockerfile               # 后端 Docker
 │   ├── .env                     # 环境变量（不提交 git）
@@ -299,12 +303,13 @@ dbmanager/
 │   │   ├── topology_regression.py    # 拓扑树/成环/风暴合并
 │   │   ├── slo_regression.py         # SLO 燃烧率/多窗口/告警闭环
 │   │   ├── case_regression.py        # 案例库指纹/召回/反馈闭环
+│   │   ├── triage_regression.py      # 自动初诊结论/冷却/失败留痕
 │   │   ├── alert_storm_e2e.py        # 真实评估器 → 合并接线
 │   │   └── host_metrics_regression.py # 宿主机指标采样与降级
 │   │
 │   ├── api/v1/                  # API 路由层
-│   │   ├── router.py            # ★ 路由注册中心（26 个模块）
-│   │   └── endpoints/           # 27 个 endpoint 文件（26 个已注册 + metrics 根级）
+│   │   ├── router.py            # ★ 路由注册中心（27 个模块）
+│   │   └── endpoints/           # 28 个 endpoint 文件（27 个已注册 + metrics 根级）
 │   │       ├── auth.py          # 认证（3 路由）
 │   │       ├── users.py         # 用户管理（7 路由）
 │   │       ├── instances.py     # 实例管理（12 路由）
@@ -384,7 +389,7 @@ dbmanager/
 │   │   ├── chatops_service.py  # ChatOps 指令处理
 │   │   └── ...
 │   │
-│   ├── models/                  # SQLAlchemy ORM（18 文件, 34 张表）
+│   ├── models/                  # SQLAlchemy ORM（19 文件, 35 张表）
 │   │   ├── user.py             # User
 │   │   ├── instance.py         # DbInstance, InstanceDatabase, InstanceTable
 │   │   ├── connection.py       # DbConnection
@@ -458,9 +463,10 @@ dbmanager/
 │   │   │   ├── sensitiveData.ts # 敏感数据发现
 │   │   │   ├── aiops.ts        # ★ AIOps（诊断/RCA/容量/慢SQL/变更风险/处置/巡检）
 │   │   │   ├── slo.ts          # SLO 目标与实时状态
-│   │   │   └── cases.ts        # 故障案例库（召回/反馈/from-rca）
+│   │   │   ├── cases.ts        # 故障案例库（召回/反馈/from-rca）
+│   │   │   └── triage.ts       # 告警自动初诊（列表/统计/触发/重跑）
 │   │   │
-│   │   ├── views/              # 页面组件（46 个 .vue, 17 子目录）
+│   │   ├── views/              # 页面组件（47 个 .vue, 17 子目录）
 │   │   │   ├── workspace/WorkspaceLayout.vue   # ★ 主布局（导航栏 + <router-view />）
 │   │   │   ├── auth/LoginView.vue              # 登录页
 │   │   │   ├── query/                          # SQL 查询（核心功能）
@@ -769,6 +775,7 @@ monitor_service / metrics_exporter  →  GET /metrics?target=N  →  VictoriaMet
 | 基线检测 | `services/anomaly_detector.py` | 每 5min；7d 同时段 μ/σ，EWMA 平滑，>3σ 异常 |
 | SLO 错误预算 | `services/slo_service.py` | 每 5min；燃烧率 = 错误率 ÷ 预算率，长/短窗口双确认（1h+5m / 6h+30m / 3d+6h）；状态现算不落库 |
 | 案例召回 | `services/case_service.py` | 非定时：`RCAService.analyze()` 末尾按签名召回 Top-3 历史案例，四维加权 Jaccard，异常时静默降级 |
+| 自动初诊 | `services/triage_service.py` | 每 30s 扫描「firing 且无初诊」的告警（回看 30min），单轮≤5、并发 2、90s 超时、同实例同指标 10min 冷却；失败不重试但落 error |
 | 通知 | `services/notify_service.py` | 飞书/企微/钉钉/通用 Webhook，URL 加密存储 |
 
 **VictoriaMetrics 启停**（必需，否则趋势图与告警全空）：
@@ -872,6 +879,7 @@ monitor_service / metrics_exporter  →  GET /metrics?target=N  →  VictoriaMet
 | SLO 状态 | `GET /aiops/slo/{id}/status` | 现算，含 SLI / 预算剩余 / 三档燃烧率 / 预计耗尽小时 |
 | 案例召回 | `POST /aiops/cases/match` | `services/case_service.py`；四维加权 Jaccard（指标0.4/告警0.22/库类型0.12/角色0.08/实例0.08/文本0.1），`min_score` 默认 0.45 |
 | 案例沉淀 | `POST /aiops/cases`、`POST /aiops/cases/from-rca` | `(instance_id, fingerprint)` 唯一 → 重复沉淀走更新并返回 `created=false`；指纹只含指标/告警/角色，不含叙述文本 |
+| 自动初诊 | `GET /aiops/triage`、`POST /aiops/triage/trigger` | `services/triage_service.py`；轮询而非事件钩子，天然覆盖 4 个告警产生点；结论由确定性规则拼装，不依赖 LLM |
 
 #### 只读工具集（10 个，Agent 与 MCP 共用同一份 SPECS）
 
@@ -907,6 +915,7 @@ list_recent_alerts    search_knowledge
 | 巡检报告 | `/aiops/inspection` | 每日 9 点定时 + 手动触发，Markdown 落库可下载 |
 | SLO 错误预算 | `/aiops/slo` | 每实例每 SLI 的目标、预算剩余、三档燃烧率 |
 | 故障案例库 | `/aiops/cases` | 历史故障沉淀与召回，相似度/置信度双指标，诊断页可就地投票 |
+| 自动初诊 | `/aiops/triage` | 告警 firing 后自动产出初诊：最可疑项 / 证据计数 / 历史案例 / 建议动作 |
 
 - 状态机：`suggested → pending_approval → approved → executing → succeeded/failed`（+ rejected/skipped）
 - 高风险动作（`kill_session` / `custom_sql`）强制走工单审批；低风险（`analyze_table` / `collect_stats`）可直执行但仍落审计
@@ -940,7 +949,7 @@ MCP 对接（Claude Desktop / Cursor）：
 
 ## 数据库表结构
 
-共 **34 张表**，元数据库 MySQL。详细建表语句见 `backend/init_db.sql`。
+共 **35 张表**，元数据库 MySQL。详细建表语句见 `backend/init_db.sql`。
 
 | 表名 | ORM 模型 | 说明 |
 |------|---------|------|
@@ -978,12 +987,13 @@ MCP 对接（Claude Desktop / Cursor）：
 | `instance_topology` | InstanceTopology | 实例拓扑（单父树，instance_id 唯一） |
 | `slo_definitions` | SloDefinition | SLO 目标（instance_id + sli_type 唯一，错误预算） |
 | `incident_cases` | IncidentCase | 故障案例库（签名指纹 + 现象/根因/处置 + 验证计数） |
+| `alert_triage_reports` | AlertTriageReport | 告警自动初诊（event_id 唯一 + 五态 + 证据快照） |
 
 ---
 
 ## API 端点列表
 
-后端共 **203 条 `/api/v1` 路由**（26 个模块），另有 `/api/health`、`/metrics` 两个根级端点。
+后端共 **208 条 `/api/v1` 路由**（27 个模块），另有 `/api/health`、`/metrics` 两个根级端点。
 
 | 模块 | 前缀 | 路由数 | 说明 |
 |------|------|--------|------|
@@ -1013,6 +1023,7 @@ MCP 对接（Claude Desktop / Cursor）：
 | **topology** | `/topology` | **6** | **拓扑森林 / 详情 / 爆炸半径 / 关系编辑（写仅 admin）** |
 | **slo** | `/aiops/slo` | **5** | **SLO 目标 CRUD / SLI 枚举 / 实时状态（写仅 admin）** |
 | **cases** | `/aiops/cases` | **8** | **故障案例库：列表/详情/沉淀/编辑/删除/反馈/match/from-rca** |
+| **triage** | `/aiops/triage` | **5** | **自动初诊：列表/统计/详情/手动触发/重跑** |
 | **health** | `/api/health` | **1** | **健康检查（根级）** |
 | **metrics** | `/metrics` | **1** | **Prometheus 抓取端点（根级，Token + IP 白名单）** |
 
@@ -1391,6 +1402,23 @@ Step 26 一次性补齐 `aiops.py` 的 8 个写端点。回归里已加「写后
 **约定**：给带唯一键/指纹的表写回归，特征集合必须与种子数据不重叠，并留一条
 「同指纹二次提交必须 created=false」的显式用例。
 
+### 21. 指标 key ≠ 指标中文标题，字面匹配会让提示永远为真
+
+初诊要回答「这条告警本身，是不是初诊说的那个原因」，第一版用
+`trigger_metric in suspect_text` 判断。但 RCA 的可疑项标题是给人看的
+（「行锁等待数（14:32，偏离基线 6.2σ）」），里面**不含** `lock_waits` —— 于是几乎
+每条告警都会挂一句「最可疑项与触发指标不一致」。这种提示一旦误报，就再没人看了。
+
+修正分三层，缺一层都不行：
+
+1. `TREND_METRICS[metric]["title"]` 取中文名做别名（「行锁等待数」≠「锁等待数」，仍不够）；
+2. 把 `suspect.evidence` 纳入匹配 —— RCA 在 evidence 里带原始 key（`lock_waits z=6.2`），
+   这是最可靠的锚点；
+3. LCS 字符相似度兜底，**分母取别名长度**（`lcs/len(alias)`），不能取两者较长者：
+   用 `max()` 时「行锁等待数 vs 锁等待数（14:32，偏离基线 6.2σ）」只有 0.36，永远不达标。
+
+阈值 0.75：`宿主机 CPU 使用率` 与 `宿主机内存使用率` 相似度恰为 0.667，刚好挡住误配。
+
 ---
 
-*最后更新：2026-11-18*
+*最后更新：2026-11-19*

@@ -105,6 +105,14 @@ class Settings(BaseSettings):
     INSPECTION_HOUR: int = 9           # 每日巡检触发小时（本地时区）
     INSPECTION_PUSH_CHANNEL_ID: int = 0  # 巡检报告推送的告警渠道 ID，0 = 不推送
 
+    # AIOps · 告警自动初诊（Step 27）：告警 firing 后自动跑一次 RCA 产出初诊报告
+    # 关闭后 alert_triage_reports 不再新增，手动触发接口仍可用
+    TRIAGE_ENABLED: bool = True
+    TRIAGE_INTERVAL_SECONDS: int = 30    # 扫描间隔
+    TRIAGE_WINDOW_MINUTES: int = 30      # 初诊回看的 RCA 窗口
+    TRIAGE_MAX_PER_ROUND: int = 5        # 每轮最多处理条数（防风暴打爆 RCA）
+    TRIAGE_COOLDOWN_MINUTES: int = 10    # 同实例同指标冷却窗口
+
     # 容量预测阈值（无磁盘总量指标，用绝对占用预警）
     CAPACITY_WARN_MB: float = 20480.0    # 20GB
     CAPACITY_CRIT_MB: float = 51200.0    # 50GB

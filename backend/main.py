@@ -69,6 +69,15 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"⚠️ SLO 评估启动失败（不影响主服务）: {e}")
 
+    # 启动告警自动初诊（每 30s 扫一次「已 firing 但没初诊」的告警）
+    try:
+        from services.triage_service import TriageService
+        from db.database import AsyncSessionLocal as TriageSessionFactory
+        if TriageService.start(TriageSessionFactory):
+            logger.info(f"✅ 告警自动初诊已启动（每 {settings.TRIAGE_INTERVAL_SECONDS}s）")
+    except Exception as e:
+        logger.warning(f"⚠️ 自动初诊启动失败（不影响主服务）: {e}")
+
     # 启动每日 AI 巡检（默认 09:00）
     try:
         from services.inspection_service import InspectionService
@@ -94,6 +103,11 @@ async def lifespan(app: FastAPI):
     try:
         from services.rule_evaluator import RuleEvaluator
         RuleEvaluator.stop()
+    except Exception:
+        pass
+    try:
+        from services.triage_service import TriageService
+        TriageService.stop()
     except Exception:
         pass
     try:

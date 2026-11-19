@@ -799,4 +799,40 @@ CREATE TABLE `incident_cases` (
   CONSTRAINT `fk_case_creator` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='故障案例库（现象/根因/处置/验证）';
 
+-- ----------------------------
+-- Table: alert_triage_reports (告警自动初诊)
+-- ----------------------------
+DROP TABLE IF EXISTS `alert_triage_reports`;
+CREATE TABLE `alert_triage_reports` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `event_id` INT NOT NULL COMMENT 'alert_events.id，一张告警只允许一份初诊',
+  `instance_id` INT NOT NULL,
+  `instance_name` VARCHAR(100),
+  `rule_name` VARCHAR(100),
+  `metric` VARCHAR(50) NOT NULL,
+  `level` VARCHAR(20) NOT NULL DEFAULT 'warning',
+  `event_source` VARCHAR(20) COMMENT 'rule / anomaly / slo / topology',
+  `trigger` VARCHAR(10) NOT NULL DEFAULT 'auto' COMMENT 'auto / manual',
+  `status` VARCHAR(16) NOT NULL DEFAULT 'pending',
+  `headline` VARCHAR(200) COMMENT '一句话初诊结论',
+  `conclusion` TEXT,
+  `confidence` FLOAT DEFAULT 0,
+  `suspects` JSON,
+  `evidence` JSON,
+  `similar_cases` JSON,
+  `suggestions` JSON COMMENT '建议动作，仅建议不自动执行',
+  `window_minutes` INT DEFAULT 30,
+  `elapsed_ms` INT,
+  `error` TEXT,
+  `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  `started_at` DATETIME NULL,
+  `finished_at` DATETIME NULL,
+  `updated_at` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY `uq_triage_event` (`event_id`),
+  INDEX `ix_triage_instance_created` (`instance_id`, `created_at`),
+  INDEX `ix_triage_status_created` (`status`, `created_at`),
+  CONSTRAINT `fk_triage_event` FOREIGN KEY (`event_id`) REFERENCES `alert_events` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_triage_instance` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='告警自动初诊报告';
+
 SET FOREIGN_KEY_CHECKS = 1;

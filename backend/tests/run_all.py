@@ -187,6 +187,14 @@ def build_suites(full: bool) -> List[Dict]:
             "timeout": 300,
         },
         {
+            "name": "triage",
+            "title": "告警自动初诊（结论拼装/冷却/失败留痕）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "triage_regression.py")],
+            "needs": ["mysql"],
+            "timeout": 420,
+        },
+        {
             "name": "storm",
             "title": "告警链路（评估器→风暴合并）",
             "layer": "L3",
