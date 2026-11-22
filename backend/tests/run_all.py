@@ -195,6 +195,14 @@ def build_suites(full: bool) -> List[Dict]:
             "timeout": 420,
         },
         {
+            "name": "verify",
+            "title": "处置后验证（判定口径/采样/重试/案例回写）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "verification_regression.py")],
+            "needs": ["mysql"],
+            "timeout": 420,
+        },
+        {
             "name": "storm",
             "title": "告警链路（评估器→风暴合并）",
             "layer": "L3",

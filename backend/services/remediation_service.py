@@ -322,6 +322,15 @@ class RemediationService:
             await cls._audit(db, user, "aiops_action_execute", row, "success",
                              f"执行成功：{row.title}", sql_text=row.command)
             await cls._record_change(row, inst, "succeeded", detail, user)
+            # 排一条处置后验证：执行成功只代表 SQL 没报错，问题有没有解决要回采才知道。
+            # 排期失败绝不能影响「执行成功」这个事实，所以单独兜底。
+            try:
+                from services.verification_service import VerificationService
+
+                await VerificationService.schedule_for_action(
+                    db, row, instance_name=getattr(inst, "name", None))
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"处置验证排期失败（不影响执行结果）: {e}")
             return {"executed": True, "detail": detail, "action": cls.to_dict(row)}
         except Exception as e:  # noqa: BLE001
             logger.warning(f"处置动作执行失败 {action_id}: {e}")

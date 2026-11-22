@@ -113,6 +113,13 @@ class Settings(BaseSettings):
     TRIAGE_MAX_PER_ROUND: int = 5        # 每轮最多处理条数（防风暴打爆 RCA）
     TRIAGE_COOLDOWN_MINUTES: int = 10    # 同实例同指标冷却窗口
 
+    # AIOps · 处置后验证（Step 28）：动作执行成功后 N 分钟回采同一指标判定效果
+    # 关闭后不再自动排期，手动 recheck 接口仍可用
+    VERIFY_ENABLED: bool = True
+    VERIFY_INTERVAL_SECONDS: int = 60    # 扫描间隔
+    VERIFY_DELAY_MINUTES: int = 5        # 执行后多久回采（也是告警链路恢复的常见量级）
+    VERIFY_MAX_PER_ROUND: int = 10       # 每轮最多验证条数
+
     # 容量预测阈值（无磁盘总量指标，用绝对占用预警）
     CAPACITY_WARN_MB: float = 20480.0    # 20GB
     CAPACITY_CRIT_MB: float = 51200.0    # 50GB

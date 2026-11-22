@@ -835,4 +835,49 @@ CREATE TABLE `alert_triage_reports` (
   CONSTRAINT `fk_triage_instance` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='告警自动初诊报告';
 
+-- ----------------------------
+-- Table: ai_action_verifications (处置后验证)
+-- ----------------------------
+DROP TABLE IF EXISTS `ai_action_verifications`;
+CREATE TABLE `ai_action_verifications` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `action_id` INT NOT NULL COMMENT 'ai_remediation_actions.id，一条动作一条验证',
+  `instance_id` INT NOT NULL,
+  `instance_name` VARCHAR(100),
+  `action_type` VARCHAR(40),
+  `action_title` VARCHAR(200),
+  `metric` VARCHAR(50) COMMENT '语义指标名（TREND_METRICS key）',
+  `metric_title` VARCHAR(100),
+  `direction` VARCHAR(16) DEFAULT 'lower_better' COMMENT 'lower_better / higher_better',
+  `threshold` FLOAT NULL COMMENT '告警阈值，空则只做相对判定',
+  `baseline_value` FLOAT COMMENT '执行前窗口均值',
+  `baseline_from` DATETIME NULL,
+  `baseline_to` DATETIME NULL,
+  `after_value` FLOAT COMMENT '执行后窗口均值',
+  `after_from` DATETIME NULL,
+  `after_to` DATETIME NULL,
+  `delta_pct` FLOAT COMMENT '(after-before)/|before|*100',
+  `status` VARCHAR(16) NOT NULL DEFAULT 'pending' COMMENT 'pending/done/failed/skipped',
+  `verdict` VARCHAR(16) NULL COMMENT 'effective/ineffective/worsened/inconclusive',
+  `rollback_suggested` TINYINT(1) NOT NULL DEFAULT 0,
+  `note` TEXT COMMENT '人话解释：为什么判成这个结论',
+  `check_after_minutes` INT DEFAULT 5,
+  `due_at` DATETIME NULL,
+  `attempts` INT NOT NULL DEFAULT 0,
+  `sampled_at` DATETIME NULL,
+  `case_id` INT NULL COMMENT '回写到哪条案例',
+  `case_feedback_at` DATETIME NULL,
+  `error` TEXT,
+  `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  `finished_at` DATETIME NULL,
+  `updated_at` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY `uq_verify_action` (`action_id`),
+  INDEX `ix_verify_instance_created` (`instance_id`, `created_at`),
+  INDEX `ix_verify_status_due` (`status`, `due_at`),
+  INDEX `ix_verify_verdict_created` (`verdict`, `created_at`),
+  CONSTRAINT `fk_verify_action` FOREIGN KEY (`action_id`) REFERENCES `ai_remediation_actions` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_verify_instance` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_verify_case` FOREIGN KEY (`case_id`) REFERENCES `incident_cases` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='处置后验证（执行后回采同一指标判定效果）';
+
 SET FOREIGN_KEY_CHECKS = 1;

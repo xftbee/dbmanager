@@ -78,6 +78,15 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"⚠️ 自动初诊启动失败（不影响主服务）: {e}")
 
+    # 启动处置后验证（每 60s 扫一次到期的待验证动作）
+    try:
+        from services.verification_service import VerificationService
+        from db.database import AsyncSessionLocal as VerifySessionFactory
+        if VerificationService.start(VerifySessionFactory):
+            logger.info(f"✅ 处置后验证已启动（每 {settings.VERIFY_INTERVAL_SECONDS}s）")
+    except Exception as e:
+        logger.warning(f"⚠️ 处置后验证启动失败（不影响主服务）: {e}")
+
     # 启动每日 AI 巡检（默认 09:00）
     try:
         from services.inspection_service import InspectionService
@@ -108,6 +117,11 @@ async def lifespan(app: FastAPI):
     try:
         from services.triage_service import TriageService
         TriageService.stop()
+    except Exception:
+        pass
+    try:
+        from services.verification_service import VerificationService
+        VerificationService.stop()
     except Exception:
         pass
     try:
