@@ -27,6 +27,8 @@ export interface TriageSimilarCase {
 export interface TriageEvidence {
   trigger_metric?: string
   trigger_matched?: boolean
+  /** 触发指标出现在第 2/3 位可疑项里（不是首位）——「是症状但不是根因」 */
+  trigger_secondary?: boolean
   anomalies?: number
   alerts?: number
   changes?: number

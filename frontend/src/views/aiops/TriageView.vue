@@ -144,7 +144,12 @@
             <div v-if="detail.evidence?.trigger_matched === false" class="text-[11px] px-2 py-1.5 rounded-lg"
               style="color:#d29922; background:rgba(210,153,34,0.1)">
               ⚠ 初诊最可疑项与触发指标「{{ detail.evidence?.trigger_metric }}」不一致 ——
-              说明本次告警可能是上游症状，建议先看最可疑项指向的位置。
+              <template v-if="detail.evidence?.trigger_secondary">
+                该指标已在嫌疑列表中但不是首位，说明它更像症状而非根因，建议先看最可疑项指向的位置。
+              </template>
+              <template v-else>
+                说明本次告警可能是上游症状，建议先看最可疑项指向的位置。
+              </template>
             </div>
 
             <div v-if="detail.suspects?.length" class="space-y-1.5">

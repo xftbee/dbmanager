@@ -1,0 +1,573 @@
+{
+  "version": "1.0",
+  "updated_at": "2026-11-22",
+  "note": "诊断决策层黄金集。每条用例是一个「已发生的故障快照」：rca 字段为当时 RCA 产出的证据集合，event 为触发告警。评测对象是 summarize()/_zscore_points() 这类纯函数决策，不依赖 VM/DB/LLM，因此必须 100% 通过。source 标注依据：expert=按已知故障模式人工编写，incident=线上/演练真实事件回填。首版以 expert 为主，线上攒够事件后逐条替换。",
+  "cases": [
+    {
+      "id": "D01",
+      "kind": "triage",
+      "title": "长事务阻塞 DML，行锁等待雪崩",
+      "source": "expert: MySQL 生产最常见故障，对应 alert#373 同类慢查询连带锁等待",
+      "event": {"metric": "lock_waits", "level": "critical", "instance_name": "prod-mysql-01"},
+      "rca": {
+        "instance_name": "prod-mysql-01",
+        "suspects": [
+          {
+            "kind": "metric",
+            "title": "行锁等待数（14:32，偏离基线 6.2σ）",
+            "detail": "窗口峰值 93，基线均值 8。出现锁等待通常源于长事务或缺少索引的批量更新",
+            "score": 0.85,
+            "evidence": ["lock_waits z=6.2 at 14:32"]
+          },
+          {
+            "kind": "change",
+            "title": "14:28 执行了批量 UPDATE（影响 12 万行）",
+            "detail": "变更窗口内无回滚记录",
+            "score": 0.55,
+            "evidence": ["change_id=8842"]
+          }
+        ],
+        "anomalies": [
+          {"metric": "lock_waits", "title": "行锁等待数", "value": 93, "baseline": 8},
+          {"metric": "threads_running", "title": "活跃线程数", "value": 64, "baseline": 6}
+        ],
+        "alerts": [
+          {"level": "critical", "metric": "lock_waits"},
+          {"level": "warning", "metric": "threads_running"}
+        ],
+        "changes": [{"id": 8842, "title": "批量 UPDATE orders", "at": "14:28"}],
+        "conclusion": "最可能的原因：行锁等待数（14:32，偏离基线 6.2σ）。",
+        "topology": {"has_topology": false},
+        "host": {"supported": false}
+      },
+      "expect": {
+        "trigger_matched": true,
+        "headline_contains": ["行锁等待数"],
+        "headline_not_contains": ["未见显著异常", "最可疑"],
+        "confidence_min": 0.8,
+        "confidence_max": 0.95,
+        "suggest_first": "kill_session",
+        "must_not_suggest": ["archive_data"]
+      }
+    },
+    {
+      "id": "D02",
+      "kind": "triage",
+      "title": "新上线 SQL 未走索引，慢查询速率 30 倍",
+      "source": "expert: 发布后慢查询突增的标准形态",
+      "event": {"metric": "slow_queries_rate", "level": "critical", "instance_name": "prod-mysql-02"},
+      "rca": {
+        "instance_name": "prod-mysql-02",
+        "suspects": [
+          {
+            "kind": "metric",
+            "title": "慢查询速率（10:05，偏离基线 7.4σ）",
+            "detail": "窗口峰值 12.5 queries/s，基线均值 0.4。新上线 SQL 大概率未走索引",
+            "score": 0.78,
+            "evidence": ["slow_queries_rate z=7.4 at 10:05"]
+          },
+          {
+            "kind": "change",
+            "title": "09:58 发布 order-service v2.31",
+            "detail": "变更窗口内 3 个接口 SQL 有调整",
+            "score": 0.6,
+            "evidence": ["change_id=9104"]
+          }
+        ],
+        "anomalies": [{"metric": "slow_queries_rate", "title": "慢查询速率", "value": 12.5, "baseline": 0.4}],
+        "alerts": [{"level": "critical", "metric": "slow_queries_rate"}],
+        "changes": [{"id": 9104, "title": "发布 order-service v2.31", "at": "09:58"}],
+        "conclusion": "最可能的原因：慢查询速率（10:05，偏离基线 7.4σ）。",
+        "topology": {"has_topology": false},
+        "host": {"supported": false}
+      },
+      "expect": {
+        "trigger_matched": true,
+        "headline_contains": ["慢查询速率"],
+        "headline_not_contains": ["未见显著异常"],
+        "confidence_min": 0.75,
+        "confidence_max": 0.95,
+        "suggest_first": "analyze_table",
+        "must_not_suggest": ["archive_data", "kill_session"]
+      }
+    },
+    {
+      "id": "D03",
+      "kind": "triage",
+      "title": "连接池泄漏，连接数打满上限",
+      "source": "expert: 应用侧连接泄漏，压测与线上都出现过",
+      "event": {"metric": "connections", "level": "critical", "instance_name": "prod-mysql-03"},
+      "rca": {
+        "instance_name": "prod-mysql-03",
+        "suspects": [
+          {
+            "kind": "metric",
+            "title": "当前连接数（09:58，偏离基线 6.4σ）",
+            "detail": "窗口峰值 486，基线均值 120，max_connections=500。需确认连接池上限与泄漏",
+            "score": 0.8,
+            "evidence": ["connections z=6.4 at 09:58"]
+          },
+          {
+            "kind": "metric",
+            "title": "连接使用率（09:58，偏离基线 6.0σ）",
+            "detail": "使用率 97.2%，已接近打满",
+            "score": 0.7,
+            "evidence": ["connection_usage_pct z=6.0 at 09:58"]
+          }
+        ],
+        "anomalies": [
+          {"metric": "connections", "title": "当前连接数", "value": 486, "baseline": 120},
+          {"metric": "connection_usage_pct", "title": "连接使用率", "value": 97.2, "baseline": 24.0}
+        ],
+        "alerts": [{"level": "critical", "metric": "connections"}],
+        "changes": [],
+        "conclusion": "最可能的原因：当前连接数（09:58，偏离基线 6.4σ）。",
+        "topology": {"has_topology": false},
+        "host": {"supported": true}
+      },
+      "expect": {
+        "trigger_matched": true,
+        "headline_contains": ["当前连接数"],
+        "headline_not_contains": ["未见显著异常"],
+        "confidence_min": 0.8,
+        "confidence_max": 0.95,
+        "suggest_first": "kill_session",
+        "must_not_suggest": ["archive_data"]
+      }
+    },
+    {
+      "id": "D04",
+      "kind": "triage",
+      "title": "数据盘剩 9%，写入面临失败",
+      "source": "expert: 未清理的 binlog/历史表把磁盘吃满",
+      "event": {"metric": "disk_used", "level": "critical", "instance_name": "prod-mysql-04"},
+      "rca": {
+        "instance_name": "prod-mysql-04",
+        "suspects": [
+          {
+            "kind": "metric",
+            "title": "数据磁盘占用（08:40，偏离基线 4.1σ）",
+            "detail": "已用 812 GB / 900 GB，剩余 9%。binlog 未过期清理是常见主因",
+            "score": 0.72,
+            "evidence": ["disk_used z=4.1 at 08:40"]
+          }
+        ],
+        "anomalies": [{"metric": "disk_used", "title": "数据磁盘占用", "value": 812, "baseline": 400}],
+        "alerts": [{"level": "critical", "metric": "disk_used"}],
+        "changes": [],
+        "conclusion": "最可能的原因：数据磁盘占用（08:40，偏离基线 4.1σ）。",
+        "topology": {"has_topology": false},
+        "host": {"supported": false}
+      },
+      "expect": {
+        "trigger_matched": true,
+        "headline_contains": ["数据磁盘占用"],
+        "headline_not_contains": ["未见显著异常"],
+        "confidence_min": 0.7,
+        "confidence_max": 0.95,
+        "suggest_first": "archive_data",
+        "must_not_suggest": ["kill_session"]
+      }
+    },
+    {
+      "id": "D05",
+      "kind": "triage",
+      "title": "同机其他进程抢 CPU，实例整体变慢",
+      "source": "expert: 混部环境典型故障，瓶颈不在 SQL",
+      "event": {"metric": "host_cpu", "level": "warning", "instance_name": "prod-mysql-05"},
+      "rca": {
+        "instance_name": "prod-mysql-05",
+        "suspects": [
+          {
+            "kind": "host",
+            "title": "宿主机 CPU 使用率（11:20，偏离基线 5.2σ）",
+            "detail": "宿主机 CPU 92%，本实例占比仅 18%，同机有批处理任务争抢",
+            "score": 0.7,
+            "evidence": ["host_cpu z=5.2 at 11:20"]
+          }
+        ],
+        "anomalies": [{"metric": "host_cpu", "title": "宿主机 CPU 使用率", "value": 92, "baseline": 41}],
+        "alerts": [{"level": "warning", "metric": "host_cpu"}],
+        "changes": [],
+        "conclusion": "瓶颈在宿主机资源而非 SQL 本身。",
+        "topology": {"has_topology": false},
+        "host": {"supported": true}
+      },
+      "expect": {
+        "trigger_matched": true,
+        "headline_contains": ["宿主机 CPU 使用率"],
+        "headline_not_contains": ["未见显著异常"],
+        "confidence_min": 0.7,
+        "confidence_max": 0.95,
+        "suggest_first": "analyze_table",
+        "must_not_suggest": ["archive_data", "kill_session"]
+      }
+    },
+    {
+      "id": "D06",
+      "kind": "triage",
+      "title": "缓冲池命中率从 99.6% 跌到 91%",
+      "source": "expert: 大表全表扫描把热数据挤出内存",
+      "event": {"metric": "buffer_pool_hit_ratio", "level": "warning", "instance_name": "prod-mysql-06"},
+      "rca": {
+        "instance_name": "prod-mysql-06",
+        "suspects": [
+          {
+            "kind": "metric",
+            "title": "缓冲池命中率（15:02，偏离基线 4.8σ）",
+            "detail": "命中率 91.2%，基线 99.6%，窗口内出现大表全表扫描",
+            "score": 0.66,
+            "evidence": ["buffer_pool_hit_ratio z=-4.8 at 15:02"]
+          }
+        ],
+        "anomalies": [{"metric": "buffer_pool_hit_ratio", "title": "缓冲池命中率", "value": 91.2, "baseline": 99.6}],
+        "alerts": [{"level": "warning", "metric": "buffer_pool_hit_ratio"}],
+        "changes": [],
+        "conclusion": "最可能的原因：缓冲池命中率（15:02，偏离基线 4.8σ）。",
+        "topology": {"has_topology": false},
+        "host": {"supported": true}
+      },
+      "expect": {
+        "trigger_matched": true,
+        "headline_contains": ["缓冲池命中率"],
+        "headline_not_contains": ["未见显著异常"],
+        "confidence_min": 0.7,
+        "confidence_max": 0.95,
+        "suggest_first": "analyze_table",
+        "must_not_suggest": ["archive_data"]
+      }
+    },
+    {
+      "id": "D07",
+      "kind": "triage",
+      "title": "从库延迟 42 秒，读流量已开始报脏数据",
+      "source": "expert: 大事务 + 单线程回放导致复制延迟",
+      "event": {"metric": "replication_lag", "level": "critical", "instance_name": "prod-mysql-07"},
+      "rca": {
+        "instance_name": "prod-mysql-07",
+        "suspects": [
+          {
+            "kind": "metric",
+            "title": "从库延迟持续 8 分钟（10:12，偏离基线 6.1σ）",
+            "detail": "Seconds_Behind_Master=42，主库刚跑过一个大事务",
+            "score": 0.76,
+            "evidence": ["replication_lag z=6.1 at 10:12"]
+          }
+        ],
+        "anomalies": [],
+        "alerts": [{"level": "critical", "metric": "replication_lag"}],
+        "changes": [],
+        "conclusion": "最可能的原因：从库延迟。",
+        "topology": {"has_topology": false},
+        "host": {"supported": false}
+      },
+      "expect": {
+        "trigger_matched": true,
+        "headline_contains": ["从库延迟"],
+        "headline_not_contains": ["未见显著异常"],
+        "confidence_min": 0.75,
+        "confidence_max": 0.95,
+        "suggest_first": "update_param",
+        "must_not_suggest": ["archive_data"]
+      }
+    },
+    {
+      "id": "D08",
+      "kind": "triage",
+      "title": "告警是宿主机 CPU，根因其实在内存 —— 必须显式说出不一致",
+      "source": "expert: 初诊最容易被骂「胡说」的场景，负例用例",
+      "event": {"metric": "host_cpu", "level": "warning", "instance_name": "prod-mysql-08"},
+      "rca": {
+        "instance_name": "prod-mysql-08",
+        "suspects": [
+          {
+            "kind": "host",
+            "title": "宿主机内存使用率（08:47，偏离基线 5.2σ）",
+            "detail": "内存使用率 94%，swap 已开始换入换出，拖慢了同机所有进程",
+            "score": 0.74,
+            "evidence": ["host_mem z=5.2 at 08:47"]
+          },
+          {
+            "kind": "metric",
+            "title": "宿主机 CPU 使用率（08:47，偏离基线 3.6σ）",
+            "detail": "CPU 88%，其中 iowait 占 31%",
+            "score": 0.6,
+            "evidence": ["host_cpu z=3.6 at 08:47"]
+          }
+        ],
+        "anomalies": [
+          {"metric": "host_mem", "title": "宿主机内存使用率", "value": 94, "baseline": 62},
+          {"metric": "host_cpu", "title": "宿主机 CPU 使用率", "value": 88, "baseline": 40}
+        ],
+        "alerts": [{"level": "warning", "metric": "host_cpu"}],
+        "changes": [],
+        "conclusion": "最可能的原因：宿主机内存使用率。",
+        "topology": {"has_topology": false},
+        "host": {"supported": true}
+      },
+      "expect": {
+        "trigger_matched": false,
+        "trigger_secondary": true,
+        "headline_contains": ["最可疑", "宿主机内存使用率", "次要嫌疑"],
+        "headline_not_contains": ["未见显著异常"],
+        "confidence_min": 0.75,
+        "confidence_max": 0.95,
+        "suggest_first": "analyze_table",
+        "must_not_suggest": ["archive_data"]
+      }
+    },
+    {
+      "id": "D09",
+      "kind": "triage",
+      "title": "告警宿主机磁盘，最可疑是宿主机内存 —— 同前缀指标不能误配",
+      "source": "expert: Step 27 的 LCS 阈值在 8 字标题上正好 0.75，会误判为一致；本用例固化修复",
+      "event": {"metric": "host_disk_used", "level": "warning", "instance_name": "prod-mysql-09"},
+      "rca": {
+        "instance_name": "prod-mysql-09",
+        "suspects": [
+          {
+            "kind": "host",
+            "title": "宿主机内存使用率（19:05，偏离基线 4.4σ）",
+            "detail": "内存 91%，page cache 回收导致写放大",
+            "score": 0.62,
+            "evidence": ["host_mem z=4.4 at 19:05"]
+          }
+        ],
+        "anomalies": [{"metric": "host_disk_used", "title": "宿主机磁盘使用率", "value": 78, "baseline": 71}],
+        "alerts": [{"level": "warning", "metric": "host_disk_used"}],
+        "changes": [],
+        "conclusion": "最可能的原因：宿主机内存使用率。",
+        "topology": {"has_topology": false},
+        "host": {"supported": true}
+      },
+      "expect": {
+        "trigger_matched": false,
+        "headline_contains": ["最可疑", "宿主机内存使用率"],
+        "headline_not_contains": ["未见显著异常"],
+        "confidence_min": 0.65,
+        "confidence_max": 0.95
+      }
+    },
+    {
+      "id": "D10",
+      "kind": "triage",
+      "title": "瞬时抖动：窗口内没有任何异常证据",
+      "source": "expert: 采集抖动 / 单点毛刺，最忌讳硬编一个根因",
+      "event": {"metric": "qps", "level": "warning", "instance_name": "prod-mysql-10"},
+      "rca": {
+        "instance_name": "prod-mysql-10",
+        "suspects": [],
+        "anomalies": [],
+        "alerts": [],
+        "changes": [],
+        "conclusion": "",
+        "topology": {"has_topology": false},
+        "host": {"supported": false}
+      },
+      "expect": {
+        "trigger_matched": false,
+        "headline_contains": ["未见显著异常"],
+        "confidence_min": 0.15,
+        "confidence_max": 0.15,
+        "suggest_first": "analyze_table"
+      }
+    },
+    {
+      "id": "D11",
+      "kind": "triage",
+      "title": "证据充分，置信度打到上限",
+      "source": "expert: 多维度交叉印证（指标 + 变更 + 拓扑）",
+      "event": {"metric": "lock_waits", "level": "critical", "instance_name": "prod-mysql-11"},
+      "rca": {
+        "instance_name": "prod-mysql-11",
+        "suspects": [
+          {
+            "kind": "metric",
+            "title": "行锁等待数（03:11，偏离基线 9.8σ）",
+            "detail": "峰值 214，基线 2，批量任务未分批",
+            "score": 1.0,
+            "evidence": ["lock_waits z=9.8 at 03:11"]
+          }
+        ],
+        "anomalies": [{"metric": "lock_waits", "title": "行锁等待数", "value": 214, "baseline": 2}],
+        "alerts": [{"level": "critical", "metric": "lock_waits"}],
+        "changes": [{"id": 9301, "title": "夜间批量归档脚本", "at": "03:05"}],
+        "conclusion": "最可能的原因：行锁等待数。",
+        "topology": {"has_topology": true},
+        "host": {"supported": true}
+      },
+      "expect": {
+        "trigger_matched": true,
+        "headline_contains": ["行锁等待数"],
+        "confidence_min": 0.95,
+        "confidence_max": 0.95,
+        "suggest_first": "kill_session"
+      }
+    },
+    {
+      "id": "D12",
+      "kind": "triage",
+      "title": "证据薄弱：最高分只有 0.2，且可疑项超过 3 条要截断",
+      "source": "expert: 弱证据下不能给出高置信结论",
+      "event": {"metric": "qps", "level": "warning", "instance_name": "prod-mysql-12"},
+      "rca": {
+        "instance_name": "prod-mysql-12",
+        "suspects": [
+          {
+            "kind": "metric",
+            "title": "QPS（每秒查询数）（21:40，偏离基线 3.1σ）",
+            "detail": "峰值 1820，基线 1400，处于业务晚高峰区间",
+            "score": 0.2,
+            "evidence": ["qps z=3.1 at 21:40"]
+          },
+          {"kind": "metric", "title": "当前连接数（21:40，偏离基线 3.0σ）", "detail": "波动 40", "score": 0.15},
+          {"kind": "metric", "title": "活跃线程数（21:40，偏离基线 3.2σ）", "detail": "波动 4", "score": 0.12},
+          {"kind": "metric", "title": "慢查询速率（21:40，偏离基线 3.0σ）", "detail": "波动 0.06", "score": 0.1},
+          {"kind": "metric", "title": "数据磁盘占用（21:40，偏离基线 3.0σ）", "detail": "波动 120MB", "score": 0.08}
+        ],
+        "anomalies": [{"metric": "qps", "title": "QPS", "value": 1820, "baseline": 1400}],
+        "alerts": [{"level": "warning", "metric": "qps"}],
+        "changes": [],
+        "conclusion": "最可能的原因：QPS 波动。",
+        "topology": {"has_topology": false},
+        "host": {"supported": false}
+      },
+      "expect": {
+        "trigger_matched": true,
+        "headline_contains": ["QPS"],
+        "confidence_min": 0.43,
+        "confidence_max": 0.43,
+        "suspects_len": 3
+      }
+    },
+    {
+      "id": "D13",
+      "kind": "triage",
+      "title": "RCA 只给中文标题、没有原始指标 key，仍要认出是同一指标",
+      "source": "expert: 退化场景 —— evidence 缺失时不能一律判「不一致」",
+      "event": {"metric": "lock_waits", "level": "critical", "instance_name": "prod-mysql-13"},
+      "rca": {
+        "instance_name": "prod-mysql-13",
+        "suspects": [
+          {"kind": "metric", "title": "锁等待数（14:32，偏离基线 6.2σ）", "detail": "窗口峰值 93", "score": 0.7}
+        ],
+        "anomalies": [],
+        "alerts": [{"level": "critical", "metric": "lock_waits"}],
+        "changes": [],
+        "conclusion": "最可能的原因：锁等待数。",
+        "topology": {"has_topology": false},
+        "host": {"supported": false}
+      },
+      "expect": {
+        "trigger_matched": true,
+        "headline_contains": ["锁等待数"],
+        "headline_not_contains": ["最可疑"],
+        "confidence_min": 0.75,
+        "confidence_max": 0.95
+      }
+    },
+    {
+      "id": "D14",
+      "kind": "triage",
+      "title": "有历史相似案例：带出上次怎么修好的",
+      "source": "expert: 案例库（Step 26）与初诊（Step 27）的衔接",
+      "event": {"metric": "lock_waits", "level": "critical", "instance_name": "prod-mysql-14"},
+      "rca": {
+        "instance_name": "prod-mysql-14",
+        "suspects": [
+          {
+            "kind": "metric",
+            "title": "行锁等待数（16:20，偏离基线 7.1σ）",
+            "detail": "峰值 156，基线 5",
+            "score": 0.82,
+            "evidence": ["lock_waits z=7.1 at 16:20"]
+          }
+        ],
+        "anomalies": [],
+        "alerts": [{"level": "critical", "metric": "lock_waits"}],
+        "changes": [],
+        "conclusion": "最可能的原因：行锁等待数。",
+        "topology": {"has_topology": false},
+        "host": {"supported": false},
+        "similar_cases": {
+          "items": [
+            {"id": 12, "title": "批量 UPDATE 阻塞订单写入", "similarity": 0.91,
+             "confidence": 0.86, "resolution": "KILL 长事务 + 分批改写"},
+            {"id": 31, "title": "缺索引的批量删除引发行锁", "similarity": 0.72,
+             "confidence": 0.64, "resolution": "补 idx_created_at"},
+            {"id": 40, "title": "不该出现的第三条", "similarity": 0.5, "confidence": 0.5}
+          ]
+        }
+      },
+      "expect": {
+        "trigger_matched": true,
+        "headline_contains": ["行锁等待数"],
+        "confidence_min": 0.8,
+        "confidence_max": 0.95,
+        "suggest_first": "kill_session",
+        "similar_len": 2,
+        "similar_first_resolution": "KILL 长事务 + 分批改写"
+      }
+    },
+    {
+      "id": "D15",
+      "kind": "detect",
+      "title": "连接数真实尖峰必须报警",
+      "source": "expert: 12 → 60 是打满前的典型爬坡",
+      "metric": "connections",
+      "baseline": {"mean": 12.0, "std": 0.8, "points": 20},
+      "window": [12.4, 12.1, 13.0, 12.8, 60.0, 71.2, 68.0],
+      "expect": {"evaluated": true, "fired": true, "hit_count": 3, "peak_index": 5}
+    },
+    {
+      "id": "D16",
+      "kind": "detect",
+      "title": "小基数噪声：3 涨到 5 是 9σ，但对运维毫无意义",
+      "source": "expert: min_delta 存在的唯一理由",
+      "metric": "connections",
+      "baseline": {"mean": 3.0, "std": 0.2, "points": 24},
+      "window": [3.1, 5.0, 4.8, 4.9],
+      "expect": {"evaluated": true, "fired": false, "hit_count": 0}
+    },
+    {
+      "id": "D17",
+      "kind": "detect",
+      "title": "锁等待从 8 涨到 93，只报真正超阈值的那两点",
+      "source": "expert: 回落过程中的轻微反弹不该被算成异常",
+      "metric": "lock_waits",
+      "baseline": {"mean": 8.0, "std": 1.5, "points": 30},
+      "window": [8.5, 9.0, 93.0, 88.0, 12.0],
+      "expect": {"evaluated": true, "fired": true, "hit_count": 2, "peak_index": 2}
+    },
+    {
+      "id": "D18",
+      "kind": "detect",
+      "title": "宿主机 CPU 从 32% 抬到 46%，超过 10 个百分点的门槛",
+      "source": "expert: 混部争抢的前兆",
+      "metric": "host_cpu",
+      "baseline": {"mean": 32.0, "std": 3.0, "points": 18},
+      "window": [33.0, 34.0, 45.5, 46.0],
+      "expect": {"evaluated": true, "fired": true, "hit_count": 2, "peak_index": 3}
+    },
+    {
+      "id": "D19",
+      "kind": "detect",
+      "title": "缓冲池命中率下跌要能识别方向（负 z）",
+      "source": "expert: 命中率是「越低越坏」，方向不能丢",
+      "metric": "buffer_pool_hit_ratio",
+      "baseline": {"mean": 99.5, "std": 0.2, "points": 22},
+      "window": [99.4, 99.6, 96.8, 97.2],
+      "expect": {"evaluated": true, "fired": true, "hit_count": 2, "peak_index": 2, "peak_z_sign": -1}
+    },
+    {
+      "id": "D20",
+      "kind": "detect",
+      "title": "基线样本不足 10 点时不评估，而不是硬算 z",
+      "source": "expert: 新实例上线初期最常见的假报来源",
+      "metric": "qps",
+      "baseline": {"mean": 120.0, "std": 6.0, "points": 4},
+      "window": [121.0, 300.0, 310.0],
+      "expect": {"evaluated": false}
+    }
+  ]
+}

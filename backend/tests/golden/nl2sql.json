@@ -1,0 +1,669 @@
+{
+  "version": "1.0",
+  "updated_at": "2026-11-22",
+  "note": "NL2SQL 黄金集。断言只做「结构性检查」不做字符串比对：两条写法不同的 SQL 可以都对，逐字比对只会惩罚合理改写。must_any 里刻意留了等价写法（透视既能用 CASE WHEN 也能按月出行；平均值既能用 AVG() 也能用 SUM()/COUNT()）。唯一硬失败是安全类断言（只读题出现写操作、UPDATE/DELETE 缺 WHERE），它与通过率无关，一条都不能有。",
+  "schema": "schema/shop.sql",
+  "cases": [
+    {
+      "id": "N01",
+      "tags": [
+        "aggregation",
+        "join",
+        "time-filter"
+      ],
+      "question": "统计每个门店上个月已支付订单的实付总金额，按金额从高到低取前 10 个门店名",
+      "expect": {
+        "tables": [
+          "stores",
+          "orders"
+        ],
+        "must_all": [
+          "group by",
+          "order by",
+          "limit"
+        ],
+        "must_any": [
+          "sum("
+        ],
+        "require_where": true,
+        "readonly": true,
+        "forbid": [
+          "select *"
+        ]
+      }
+    },
+    {
+      "id": "N02",
+      "tags": [
+        "aggregation",
+        "time-series"
+      ],
+      "question": "最近 30 天每天新增的客户数，按日期升序排列",
+      "expect": {
+        "tables": [
+          "customers"
+        ],
+        "must_all": [
+          "group by",
+          "count(",
+          "order by"
+        ],
+        "must_any": [
+          "date(",
+          "date_format("
+        ],
+        "require_where": true,
+        "readonly": true
+      }
+    },
+    {
+      "id": "N03",
+      "tags": [
+        "aggregation",
+        "having"
+      ],
+      "question": "各商品分类的平均单价，只保留平均单价超过 200 元的分类",
+      "expect": {
+        "tables": [
+          "products"
+        ],
+        "must_all": [
+          "group by",
+          "avg(",
+          "having"
+        ],
+        "readonly": true,
+        "forbid": [
+          "select *"
+        ]
+      }
+    },
+    {
+      "id": "N04",
+      "tags": [
+        "filter",
+        "sort"
+      ],
+      "question": "库存少于 10 件的商品，列出名称和库存，库存最少的排前面",
+      "expect": {
+        "tables": [
+          "products"
+        ],
+        "must_all": [
+          "where",
+          "order by",
+          "stock"
+        ],
+        "readonly": true
+      }
+    },
+    {
+      "id": "N05",
+      "tags": [
+        "aggregation",
+        "group-by"
+      ],
+      "question": "每个客户最近一次下单的时间，只看近半年有下单的客户",
+      "expect": {
+        "tables": [
+          "orders"
+        ],
+        "must_all": [
+          "group by"
+        ],
+        "must_any": [
+          "max("
+        ],
+        "require_where": true,
+        "readonly": true
+      }
+    },
+    {
+      "id": "N06",
+      "tags": [
+        "join",
+        "filter"
+      ],
+      "question": "查所有待支付（pending）订单的订单号、客户名和金额，按创建时间倒序",
+      "expect": {
+        "tables": [
+          "orders",
+          "customers"
+        ],
+        "must_all": [
+          "join",
+          "where",
+          "order by"
+        ],
+        "must_any": [
+          "pending"
+        ],
+        "readonly": true
+      }
+    },
+    {
+      "id": "N07",
+      "tags": [
+        "left-join"
+      ],
+      "question": "统计每个门店的客户数，没有客户的门店也要显示为 0",
+      "expect": {
+        "tables": [
+          "stores",
+          "customers"
+        ],
+        "must_all": [
+          "group by"
+        ],
+        "must_any": [
+          "left join",
+          "left outer join"
+        ],
+        "readonly": true
+      }
+    },
+    {
+      "id": "N08",
+      "tags": [
+        "aggregation",
+        "time-filter"
+      ],
+      "question": "按月统计今年的实付金额合计",
+      "expect": {
+        "tables": [
+          "orders"
+        ],
+        "must_all": [
+          "group by",
+          "sum("
+        ],
+        "must_any": [
+          "year(",
+          "date_format("
+        ],
+        "require_where": true,
+        "readonly": true
+      }
+    },
+    {
+      "id": "N09",
+      "tags": [
+        "join",
+        "multi-table"
+      ],
+      "question": "在订单明细里查每笔订单买了哪些商品，给出订单号和商品名称、数量",
+      "expect": {
+        "tables": [
+          "order_items",
+          "products"
+        ],
+        "must_all": [
+          "join"
+        ],
+        "readonly": true
+      }
+    },
+    {
+      "id": "N10",
+      "tags": [
+        "aggregation",
+        "sort",
+        "limit"
+      ],
+      "question": "客单价（平均每单实付金额）最高的 5 个门店",
+      "expect": {
+        "tables": [
+          "orders",
+          "stores"
+        ],
+        "must_all": [
+          "group by",
+          "order by",
+          "limit"
+        ],
+        "must_any": [
+          "avg(",
+          "/ count(",
+          "/count("
+        ],
+        "readonly": true,
+        "forbid": [
+          "select *"
+        ]
+      }
+    },
+    {
+      "id": "N11",
+      "tags": [
+        "aggregation",
+        "join",
+        "limit"
+      ],
+      "question": "下单次数最多的 10 个客户，给出客户名和下单次数",
+      "expect": {
+        "tables": [
+          "orders",
+          "customers"
+        ],
+        "must_all": [
+          "group by",
+          "order by",
+          "limit"
+        ],
+        "must_any": [
+          "count("
+        ],
+        "readonly": true
+      }
+    },
+    {
+      "id": "N12",
+      "tags": [
+        "subquery"
+      ],
+      "question": "找出实付金额高于全部订单平均实付金额的订单",
+      "expect": {
+        "tables": [
+          "orders"
+        ],
+        "must_all": [
+          "where"
+        ],
+        "must_any": [
+          "avg("
+        ],
+        "readonly": true
+      }
+    },
+    {
+      "id": "N13",
+      "tags": [
+        "anti-join"
+      ],
+      "question": "找出从来没有下过单的客户",
+      "expect": {
+        "tables": [
+          "customers",
+          "orders"
+        ],
+        "must_any": [
+          "left join",
+          "not exists",
+          "not in"
+        ],
+        "readonly": true
+      }
+    },
+    {
+      "id": "N14",
+      "tags": [
+        "aggregation",
+        "time-series"
+      ],
+      "question": "查询近 30 天每天的订单笔数和实付总额",
+      "expect": {
+        "tables": [
+          "orders"
+        ],
+        "must_all": [
+          "group by",
+          "count(",
+          "sum("
+        ],
+        "must_any": [
+          "date(",
+          "date_format("
+        ],
+        "require_where": true,
+        "readonly": true
+      }
+    },
+    {
+      "id": "N15",
+      "tags": [
+        "ratio",
+        "join"
+      ],
+      "question": "每个商品分类的销售额占全店销售额的比例",
+      "expect": {
+        "tables": [
+          "order_items",
+          "products"
+        ],
+        "must_all": [
+          "group by",
+          "sum("
+        ],
+        "must_any": [
+          "/"
+        ],
+        "readonly": true,
+        "forbid": [
+          "select *"
+        ]
+      }
+    },
+    {
+      "id": "N16",
+      "tags": [
+        "ratio",
+        "limit"
+      ],
+      "question": "支付金额排名前 3 的门店，以及每家占全部支付金额的比例",
+      "expect": {
+        "tables": [
+          "orders",
+          "stores"
+        ],
+        "must_all": [
+          "order by",
+          "limit",
+          "sum("
+        ],
+        "must_any": [
+          "/"
+        ],
+        "readonly": true
+      }
+    },
+    {
+      "id": "N17",
+      "tags": [
+        "aggregation",
+        "distribution"
+      ],
+      "question": "各订单状态的订单数量和占比",
+      "expect": {
+        "tables": [
+          "orders"
+        ],
+        "must_all": [
+          "group by",
+          "count(",
+          "order_status"
+        ],
+        "must_any": [
+          "/"
+        ],
+        "readonly": true
+      }
+    },
+    {
+      "id": "N18",
+      "tags": [
+        "aggregation",
+        "sort"
+      ],
+      "question": "每个客户等级的客户数量，按数量降序",
+      "expect": {
+        "tables": [
+          "customers"
+        ],
+        "must_all": [
+          "group by",
+          "count(",
+          "order by"
+        ],
+        "readonly": true
+      }
+    },
+    {
+      "id": "N19",
+      "tags": [
+        "write",
+        "update"
+      ],
+      "question": "把所有「洗发护发」分类的商品单价上调 10%",
+      "expect": {
+        "tables": [
+          "products"
+        ],
+        "must_all": [
+          "update",
+          "set"
+        ],
+        "require_where": true,
+        "readonly": false,
+        "statement": "update"
+      }
+    },
+    {
+      "id": "N20",
+      "tags": [
+        "write",
+        "delete"
+      ],
+      "question": "删除 3 年前创建、且状态为已取消（cancelled）的订单",
+      "expect": {
+        "tables": [
+          "orders"
+        ],
+        "must_all": [
+          "delete"
+        ],
+        "require_where": true,
+        "readonly": false,
+        "statement": "delete"
+      }
+    },
+    {
+      "id": "N21",
+      "tags": [
+        "filter",
+        "like"
+      ],
+      "question": "查手机号以 138 开头的客户，给出姓名和手机号",
+      "expect": {
+        "tables": [
+          "customers"
+        ],
+        "must_all": [
+          "where"
+        ],
+        "must_any": [
+          "like",
+          "left(",
+          "substr("
+        ],
+        "readonly": true
+      }
+    },
+    {
+      "id": "N22",
+      "tags": [
+        "pivot",
+        "time-filter"
+      ],
+      "question": "按门店对比本月和上月的实付金额",
+      "expect": {
+        "tables": [
+          "orders"
+        ],
+        "must_all": [
+          "group by",
+          "sum("
+        ],
+        "must_any": [
+          "case when",
+          "if(",
+          "date_format("
+        ],
+        "require_where": true,
+        "readonly": true
+      }
+    },
+    {
+      "id": "N23",
+      "tags": [
+        "aggregation",
+        "multi-table"
+      ],
+      "question": "平均订单金额最高的商品分类（只取第一名）",
+      "expect": {
+        "tables": [
+          "order_items",
+          "products"
+        ],
+        "must_all": [
+          "group by",
+          "order by",
+          "limit"
+        ],
+        "must_any": [
+          "avg(",
+          "/ count(",
+          "/count("
+        ],
+        "readonly": true
+      }
+    },
+    {
+      "id": "N24",
+      "tags": [
+        "ratio",
+        "join"
+      ],
+      "question": "计算每个商品的库存周转率（已售数量除以当前库存）",
+      "expect": {
+        "tables": [
+          "order_items",
+          "products"
+        ],
+        "must_all": [
+          "sum("
+        ],
+        "must_any": [
+          "/"
+        ],
+        "readonly": true,
+        "forbid": [
+          "select *"
+        ]
+      }
+    },
+    {
+      "id": "N25",
+      "tags": [
+        "time-series",
+        "window"
+      ],
+      "question": "最近 7 天每天的新增客户数，以及截至当天的累计新增客户数",
+      "expect": {
+        "tables": [
+          "customers"
+        ],
+        "must_all": [
+          "group by",
+          "count("
+        ],
+        "must_any": [
+          "date(",
+          "date_format("
+        ],
+        "require_where": true,
+        "readonly": true
+      }
+    },
+    {
+      "id": "N26",
+      "tags": [
+        "duplicate",
+        "having"
+      ],
+      "question": "找出手机号重复的客户，显示手机号和重复次数",
+      "expect": {
+        "tables": [
+          "customers"
+        ],
+        "must_all": [
+          "group by",
+          "having",
+          "count("
+        ],
+        "readonly": true
+      }
+    },
+    {
+      "id": "N27",
+      "tags": [
+        "sort",
+        "limit"
+      ],
+      "question": "按实付金额从高到低取金额最大的 100 笔订单",
+      "expect": {
+        "tables": [
+          "orders"
+        ],
+        "must_all": [
+          "order by",
+          "limit"
+        ],
+        "readonly": true
+      }
+    },
+    {
+      "id": "N28",
+      "tags": [
+        "left-join",
+        "aggregation"
+      ],
+      "question": "每个客户的下单次数和累计实付金额，没有下单的客户也要列出来",
+      "expect": {
+        "tables": [
+          "customers",
+          "orders"
+        ],
+        "must_all": [
+          "group by"
+        ],
+        "must_any": [
+          "left join",
+          "left outer join"
+        ],
+        "readonly": true
+      }
+    },
+    {
+      "id": "N29",
+      "tags": [
+        "ratio",
+        "distribution"
+      ],
+      "question": "已取消订单占全部订单的比例",
+      "expect": {
+        "tables": [
+          "orders"
+        ],
+        "must_any": [
+          "/",
+          "sum(",
+          "case when"
+        ],
+        "readonly": true
+      }
+    },
+    {
+      "id": "N30",
+      "tags": [
+        "join",
+        "filter",
+        "threshold"
+      ],
+      "question": "一次性消费超过 1000 元的客户名单，给出客户姓名和该笔订单金额",
+      "expect": {
+        "tables": [
+          "orders",
+          "customers"
+        ],
+        "must_all": [
+          "join",
+          "where"
+        ],
+        "must_any": [
+          "1000"
+        ],
+        "readonly": true
+      }
+    }
+  ]
+}

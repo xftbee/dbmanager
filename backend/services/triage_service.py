@@ -155,26 +155,35 @@ def _metric_aliases(metric: str) -> List[str]:
     return [a for a in aliases if a]
 
 
-def _lcs_ratio(a: str, b: str) -> float:
-    """别名被覆盖的比例（LCS / 别名长度，去空白后），用于中文指标的宽松匹配。
+def _contiguous_cover(alias: str, seg: str) -> float:
+    """别名有多大比例能以「一段连续字符」出现在 seg 里（分母是别名长度）。
 
-    「行锁等待数」与「锁等待数」只差一个前缀字，逐字包含判断认不出来；
-    而 LCS 能给出 0.8。阈值取 0.75 是为了挡住「宿主机 CPU 使用率」误配
-    「宿主机内存使用率」（相似度约 0.67）—— 这类误配会让「不一致」提示失效。
+    为什么不用普通 LCS：LCS 允许中间跳字，会把「宿主机**内存**使用率」和
+    「宿主机**磁盘**使用率」算成 6/8 = 0.75 正中阈值 —— 而这是两个完全不同的
+    故障。一旦误判成 matched，初诊就不再提示「告警指标与最可疑项不一致」，
+    值班人看到的是一句自信的错误结论。
+
+    真正想容忍的只是「行锁等待数 vs 锁等待数」这类前后缀增减，它们的共同部分
+    在原文里是**连成一片**的；中间被换掉一个词的（内存→CPU）不连片，就该拒绝。
+
+    分母取别名长度而不是两者较长者：这里问的是「这段文字有没有提到该指标」，
+    用 max() 会让长句子（「锁等待数（14:32，偏离基线 6.2σ）」）永远达不到阈值。
     """
-    a = "".join((a or "").split())
-    b = "".join((b or "").split())
+    a = "".join((alias or "").split()).lower()
+    b = "".join((seg or "").split()).lower()
     if not a or not b:
         return 0.0
-    prev = [0] * (len(b) + 1)
-    for ca in a:
-        cur = [0]
-        for j, cb in enumerate(b, 1):
-            cur.append(prev[j - 1] + 1 if ca == cb else max(prev[j], cur[j - 1]))
-        prev = cur
-    # 分母取别名长度而不是两者较长者：这里问的是「这段文字里有没有提到该指标」，
-    # 用 max() 会让长句子（「锁等待数（14:32，偏离基线 6.2σ）」）永远达不到阈值。
-    return prev[-1] / len(a)
+    best = 0
+    for i in range(len(a)):
+        for j in range(i + best + 1, len(a) + 1):
+            if a[i:j] in b:
+                best = j - i
+            else:
+                break
+    return best / len(a)
+
+
+MATCH_THRESHOLD = 0.75
 
 
 def _matches_metric(aliases: List[str], segments: List[str]) -> bool:
@@ -182,7 +191,7 @@ def _matches_metric(aliases: List[str], segments: List[str]) -> bool:
         for seg in segments:
             if alias and alias in seg:
                 return True
-            if len(alias) >= 4 and _lcs_ratio(alias, seg) >= 0.75:
+            if len(alias) >= 4 and _contiguous_cover(alias, seg) >= MATCH_THRESHOLD:
                 return True
     return False
 
@@ -207,23 +216,38 @@ def summarize(rca: Dict[str, Any], event: AlertEvent) -> Dict[str, Any]:
     # 匹配文本要包含 suspect.evidence：RCA 的标题是给人看的（「行锁等待数（14:32…）」，
     # 与指标中文名不一定逐字相同），而 evidence 里带的是原始指标 key（`lock_waits z=6.2`），
     # 那才是可靠锚点。只认标题会漏判，只认 key 又会漏掉纯中文标题。
+    #
+    # 而且只拿**首位**可疑项做判定：告警指标排在第二位时，结论其实是「根因是别人，
+    # 你告警的这个只是症状」。这种情况按 matched 处理会让 headline 变成
+    # 「· 宿主机内存使用率…」，完全不提那条把值班人叫起来的 CPU 告警 —— 正是
+    # 这个字段本来要防的困惑。所以 secondary 单独记，措辞也单独给。
     aliases = _metric_aliases(trigger_metric)
-    segments: List[str] = []
-    for s in suspects:
-        for part in (s.get("title"), s.get("detail")):
+
+    def _segments_of(suspect: Dict[str, Any]) -> List[str]:
+        out: List[str] = []
+        for part in (suspect.get("title"), suspect.get("detail")):
             if part:
-                segments.append(str(part).lower())
-        for e in (s.get("evidence") or []):
-            segments.append(str(e).lower())
-    trigger_matched = _matches_metric(aliases, segments)
+                out.append(str(part).lower())
+        for e in (suspect.get("evidence") or []):
+            out.append(str(e).lower())
+        return out
+
+    trigger_matched = _matches_metric(aliases, _segments_of(top)) if top else False
+    trigger_secondary = False
+    if not trigger_matched and trigger_metric:
+        rest: List[str] = []
+        for s in suspects[1:]:
+            rest.extend(_segments_of(s))
+        trigger_secondary = _matches_metric(aliases, rest)
 
     if top:
         top_title = str(top.get("title") or "")[:100]
         if trigger_matched or not trigger_metric:
             headline = f"[{level}] {instance_name} · {top_title}"
         else:
+            suffix = "（该指标为次要嫌疑）" if trigger_secondary else ""
             headline = (f"[{level}] {instance_name} · 「{trigger_metric}」触发，"
-                        f"最可疑：{top_title}")
+                        f"最可疑：{top_title}{suffix}")
     else:
         headline = (f"[{level}] {instance_name} · 「{trigger_metric}」触发，"
                     f"窗口内未见显著异常（疑似瞬时抖动或采集缺口）")
@@ -238,6 +262,7 @@ def summarize(rca: Dict[str, Any], event: AlertEvent) -> Dict[str, Any]:
         "confidence": confidence,
         "trigger_metric": trigger_metric,
         "trigger_matched": trigger_matched,
+        "trigger_secondary": trigger_secondary,
         "suspects": [
             {
                 "kind": s.get("kind"),
@@ -250,6 +275,7 @@ def summarize(rca: Dict[str, Any], event: AlertEvent) -> Dict[str, Any]:
         "evidence": {
             "trigger_metric": trigger_metric,
             "trigger_matched": trigger_matched,
+            "trigger_secondary": trigger_secondary,
             "anomalies": len(rca.get("anomalies") or []),
             "alerts": len(rca.get("alerts") or []),
             "changes": len(rca.get("changes") or []),

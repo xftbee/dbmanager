@@ -11,6 +11,12 @@
                  （进程内 ASGI 或纯本地采样，只需要 MySQL 在跑）
     L3 链路      alert_storm_e2e（评估器→合并，需要后端 + VM 在跑）
                  p1_p4_e2e_acceptance（P0-P4 跨模块端到端，需要后端 + VM）
+    L4 评测      golden_eval（Golden Set：同样的输入，结论还对不对）
+
+L1-L3 回答「有没有坏」，L4 回答「准不准」。改了 prompt、换了模型、调了阈值之后，
+前三层可以全绿而初诊结论已经全面走偏 —— 这就是 L4 存在的理由。
+L4 的诊断部分不碰任何外部服务（纯函数决策，20 条必须全过）；NL2SQL 部分要调 LLM，
+只在 --full 时跑，没起模型就报 SKIP（**跳过不等于通过**）。
 
 用法：
     cd backend && source venv/bin/activate
@@ -45,6 +51,7 @@ MYSQL_PORT = int(os.environ.get("DBM_TEST_MYSQL_PORT", "3306"))
 FAIL_MARK = "FAIL"
 PASS_MARK = "PASS"
 SKIP_MARK = "SKIP"
+SKIP_MARK_CODE = 3   # 子套件用这个退出码表示「条件不满足，本轮没验证」
 
 
 # ── 环境探测 ────────────────────────────────────────────────────────────────
@@ -218,6 +225,16 @@ def build_suites(full: bool) -> List[Dict]:
             "needs": ["mysql", "backend", "vm"],
             "timeout": 1800 if full else 600,
         },
+        {
+            "name": "golden",
+            "title": "Golden Set 质量评测" + ("（含 NL2SQL）" if full else "（仅诊断）"),
+            "layer": "L4",
+            # 诊断部分纯函数，不依赖 MySQL/后端/VM；NL2SQL 部分由 --llm/--no-llm 控制
+            "cmd": [py, str(tests / "golden_eval.py")] + (["--llm"] if full else ["--no-llm"]),
+            "needs": [],
+            "timeout": 1800 if full else 180,
+            "ok_note": "诊断 20/20，NL2SQL 见日志",
+        },
     ]
 
 
@@ -248,6 +265,10 @@ def run_suite(suite: Dict, log_dir: Path) -> Tuple[str, float, str]:
     summary = _summary_line(out) or ("超时" if code == 124 else f"exit={code}")
     if code == 0:
         return PASS_MARK, elapsed, suite.get("ok_note") or summary
+    # 套件自己判定「条件不满足，本轮没验证」时用 3 表达 —— 与失败区分开：
+    # 把「跳过」显示成「通过」是最危险的静默失效，显示成「失败」又会让人习惯性无视红字。
+    if code == SKIP_MARK_CODE:
+        return SKIP_MARK, elapsed, summary or "条件不满足，未验证"
     return FAIL_MARK, elapsed, f"{summary}（日志 {log_path}）"
 
 

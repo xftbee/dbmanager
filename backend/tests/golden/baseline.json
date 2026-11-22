@@ -1,0 +1,7 @@
+{
+  "updated_at": "2026-11-22T23:23:23",
+  "model": "qwen3.5:latest",
+  "diagnosis_rate": 1.0,
+  "nl2sql_rate": 0.9667,
+  "note": "人工确认后由 --update-baseline 写入；跌幅超过 10 个百分点视为回归"
+}

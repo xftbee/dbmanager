@@ -113,7 +113,7 @@ npm run build        # 构建到 dist/
 
 ```bash
 cd dbmanager/backend && source venv/bin/activate
-python tests/run_all.py            # 十个套件，约 55s（详见「踩坑记录」第 17 条）
+python tests/run_all.py            # 十一个套件，约 60s（详见「踩坑记录」第 17 条）
 
 # 一次性启用 pre-push 钩子（新克隆必做，钩子文件本身随仓库分发）
 git config core.hooksPath .githooks
@@ -300,8 +300,8 @@ dbmanager/
 │   ├── Dockerfile               # 后端 Docker
 │   ├── .env                     # 环境变量（不提交 git）
 │   ├── .env.example             # 环境变量模板
-│   ├── tests/                   # ★ 自测（run_all.py 为唯一入口，L1/L2/L3 分层）
-│   │   ├── run_all.py           # 统一入口：compileall + 4 套回归 + 端到端
+│   ├── tests/                   # ★ 自测（run_all.py 为唯一入口，L1/L2/L3/L4 分层）
+│   │   ├── run_all.py           # 统一入口：compileall + 回归 + 端到端 + 质量评测
 │   │   ├── p1_p4_e2e_acceptance.py   # 74 项跨模块端到端（全真实 HTTP）
 │   │   ├── security_regression.py    # 越权/注入/重放
 │   │   ├── topology_regression.py    # 拓扑树/成环/风暴合并
@@ -1363,6 +1363,7 @@ python tests/run_all.py --only security,topology
 | L1 | `compileall` | 无 |
 | L2 | security / topology / host / slo 回归 | MySQL（进程内 ASGI，不占 8000 端口） |
 | L3 | alert_storm、P0-P4 端到端 | MySQL + 后端 + VictoriaMetrics |
+| L4 | `golden_eval`（Golden Set 20 条诊断 + 30 条 NL2SQL） | 诊断：无；NL2SQL：LLM（仅 `--full`） |
 
 `.githooks/pre-push` 是它的自动挡，**只在推送涉及 `backend/` 或 `frontend/` 时触发**：
 后端改动 → `run_all.py --strict`（服务不在线则降级 `--offline --strict` 并提示端到端未验证）；
@@ -1425,10 +1426,18 @@ Step 26 一次性补齐 `aiops.py` 的 8 个写端点。回归里已加「写后
 1. `TREND_METRICS[metric]["title"]` 取中文名做别名（「行锁等待数」≠「锁等待数」，仍不够）；
 2. 把 `suspect.evidence` 纳入匹配 —— RCA 在 evidence 里带原始 key（`lock_waits z=6.2`），
    这是最可靠的锚点；
-3. LCS 字符相似度兜底，**分母取别名长度**（`lcs/len(alias)`），不能取两者较长者：
+3. 字符相似度兜底，**分母取别名长度**（`cover/len(alias)`），不能取两者较长者：
    用 `max()` 时「行锁等待数 vs 锁等待数（14:32，偏离基线 6.2σ）」只有 0.36，永远不达标。
 
-阈值 0.75：`宿主机 CPU 使用率` 与 `宿主机内存使用率` 相似度恰为 0.667，刚好挡住误配。
+阈值 0.75。**Step 29 把这里的算法从 LCS 换成了「连续片段覆盖」**（`_contiguous_cover`）：
+LCS 允许中间跳字，「宿主机**内存**使用率」与「宿主机**磁盘**使用率」恰好算出 6/8 = 0.75
+正中阈值，两个完全不同的故障被判成同一条告警的复述 —— 而 8 字标题的相似度天生就在
+0.75 附近飘，靠调阈值只能压住这一个组合。真正要容忍的只是「行锁等待数 vs 锁等待数」
+这类前后缀增减（共同部分在原文里连成片），所以只认连续片段。
+
+另外 `trigger_matched` 只看**首位**可疑项：告警指标排在第二位时，结论其实是「根因是别人，
+你告警的这个只是症状」，按 matched 处理会让 headline 完全不提那条把值班人叫起来的告警。
+这种情况由 `trigger_secondary` 单独记，措辞给「（该指标为次要嫌疑）」。
 
 ### 22. flush 之后直接序列化会触发隐式 IO（greenlet 报错）
 
@@ -1451,6 +1460,26 @@ Step 28 的排期接口正是踩了这个坑。
 （`MIN_ABS_CHANGE`）才算数。判定之前还要先做归因检查：执行前指标已在阈值内时，
 任何事后变化一律 `inconclusive` —— 给出错误结论比不给结论更有害。
 
+### 24. 自测能证明「没坏」，证明不了「还准」
+
+L1-L3 全部是**布尔检查**：接口 200 了、字段有了、状态流转对了。这类检查对
+「改了提示词 / 换了模型 / 调了阈值」完全不敏感 —— 初诊结论可以整体走偏而所有测试全绿。
+Step 29 因此加了 L4（`tests/golden_eval.py`）：固定输入 → 固定期望结论，
+诊断部分 20 条必须 **100%** 通过（纯函数，没有抖动的借口），NL2SQL 30 条要求 ≥85%
+（LLM 有真实抖动，要求 100% 的结果是这套评测没人敢开着跑）。
+
+写评测集时踩到的三个取舍：
+
+1. **断言要比结构，不要比字符串**：两条写法不同的 SQL 可以都对。比字符串等于惩罚合理改写。
+2. **安全断言必须与通过率解耦**：只读题里出现 `UPDATE`、`DELETE` 没有 `WHERE`，
+   一条就判失败，不参与「28/30 算合格」的算术。
+3. **「跳过」要有独立出口**：没起 LLM 时 NL2SQL 报 `SKIP`（退出码 3）而不是 PASS。
+   把跳过显示成通过是最危险的静默失效。
+
+**首个价值验证**：写 D09 用例（告警宿主机磁盘、根因宿主机内存）时发现旧 LCS 匹配
+恰好命中 0.75 阈值，两个完全不同的故障被当成同一个 —— 这是纯代码审查很难注意到的
+数值巧合，评测集一写就把边界逼出来了。
+
 ---
 
-*最后更新：2026-11-21*
+*最后更新：2026-11-22*
