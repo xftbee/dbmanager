@@ -10,42 +10,30 @@ Prometheus 指标导出器（multi-target 模式）
 3. **采集失败绝不抛异常**：输出 `dbm_up 0` 并累加 `dbm_exporter_errors_total`，
    保证抓取端每次都能拿到合法响应，否则整批指标都会丢失。
 4. 输出内容只含指标名与数值，严禁包含表名、SQL、实例密码等业务信息。
+
+职责边界（M0 重构后）
+--------------------
+本模块只做两件事：**按库类型选 adapter**、**把结果渲染成 Prometheus 文本**。
+指标叫什么、属于哪一类、单位与 HELP 全部定义在 `services/metrics/specs/`，
+各库怎么取数定义在 `services/metrics/adapters/`。这里不再出现任何
+`SHOW GLOBAL STATUS` 或指标名字面量 —— 否则「目录」和「实现」又会分裂成两份。
 """
 import asyncio
 import logging
 import time
-from typing import Any, Dict, List, Optional, Tuple
-
-import aiomysql
+from typing import Any, Dict, List, Optional
 
 from models.connection import DbConnection
-from services.host_metrics import HOST_HELP, is_local_host, sample_host_metrics
+from services.host_metrics import is_local_host, sample_host_metrics
+from services.metrics import adapter_for, get as get_spec
 
 logger = logging.getLogger(__name__)
 
 # 采集失败累计计数（进程内，重启归零，符合 counter 语义）
 _error_counter: Dict[int, int] = {}
-# 磁盘用量缓存 {instance_id: (timestamp, bytes)} —— information_schema 扫描较重，需缓存
-_disk_cache: Dict[int, Tuple[float, int]] = {}
-# 复制延迟缓存（SHOW SLAVE STATUS 在非从库上会报错，失败后短时间内不再重试）
-_repl_cache: Dict[int, Tuple[float, Optional[float]]] = {}
-_REPL_RETRY_INTERVAL = 300
 
-# 指标说明（HELP 文本）
-_HELP: Dict[str, str] = {
-    "dbm_uptime_seconds": "数据库已运行时长（秒）",
-    "dbm_connections_current": "当前连接数",
-    "dbm_connections_running": "当前活跃（执行中）线程数",
-    "dbm_connections_max_used": "历史最大同时连接数",
-    "dbm_connections_limit": "最大允许连接数",
-    "dbm_questions_total": "累计查询请求数",
-    "dbm_slow_queries_total": "累计慢查询数",
-    "dbm_lock_waits_current": "当前行锁等待数",
-    "dbm_innodb_buffer_pool_hit_ratio": "InnoDB 缓冲池命中率（0-1）",
-    "dbm_open_tables": "当前打开的表数量",
-    "dbm_disk_used_bytes": "用户库数据+索引占用字节数",
-    "dbm_replication_delay_seconds": "主从复制延迟（秒）",
-}
+# 平台统一指标：由本模块直接产出，不属于任何 adapter
+_PLATFORM_LABELS = ("dbm_up", "dbm_scrape_duration_seconds", "dbm_exporter_errors_total")
 
 
 def _escape_label(value: Any) -> str:
@@ -66,113 +54,26 @@ def _num(value: Any, default: float = 0.0) -> float:
 class MetricsExporter:
     """把各数据库实例的运行时指标渲染为 Prometheus 文本格式"""
 
-    # ── MySQL 采集 ──────────────────────────────────────────────────
-
     @staticmethod
-    async def _collect_mysql(
-        conn: DbConnection,
+    async def collect_values(
+        instance: DbConnection,
         password: str,
         instance_id: int,
-        disk_ttl: int,
+        scrape_timeout: int = 5,
+        disk_ttl: int = 300,
     ) -> Dict[str, float]:
-        connection = await aiomysql.connect(
-            host=conn.host,
-            port=conn.port,
-            user=conn.username,
-            password=password or "",
-            connect_timeout=5,
-            charset="utf8mb4",
-            autocommit=True,
+        """按库类型路由到 adapter 采集。连不上会抛异常，由 render 统一兜底。"""
+        db_type = (instance.db_type or "").lower()
+        adapter = adapter_for(db_type)
+        if adapter is None:
+            # 未接入的库类型：不采集，但也不算失败 —— up 仍为 1，只是没有业务指标。
+            # 目录里这些指标会显示「待接入」，比伪造 0 诚实。
+            logger.debug("实例 %s 类型 %s 暂未实现指标采集", instance_id, db_type)
+            return {}
+        return await asyncio.wait_for(
+            adapter.collect(instance, password, instance_id, disk_ttl),
+            timeout=scrape_timeout,
         )
-        try:
-            values: Dict[str, float] = {}
-            async with connection.cursor() as cursor:
-                # 1) 全局状态：一次性取全量后在 Python 侧过滤，避免多次往返
-                await cursor.execute("SHOW GLOBAL STATUS")
-                status_rows = await cursor.fetchall()
-                status = {str(r[0]): r[1] for r in status_rows if r and len(r) >= 2}
-
-                # 2) 全局变量（连接上限）
-                await cursor.execute(
-                    "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('max_connections')"
-                )
-                var_rows = await cursor.fetchall()
-                variables = {str(r[0]): r[1] for r in var_rows if r and len(r) >= 2}
-
-                values["dbm_uptime_seconds"] = _num(status.get("Uptime"))
-                values["dbm_connections_current"] = _num(status.get("Threads_connected"))
-                values["dbm_connections_running"] = _num(status.get("Threads_running"))
-                values["dbm_connections_max_used"] = _num(status.get("Max_used_connections"))
-                values["dbm_connections_limit"] = _num(variables.get("max_connections"), 100.0)
-                values["dbm_questions_total"] = _num(status.get("Questions"))
-                values["dbm_slow_queries_total"] = _num(status.get("Slow_queries"))
-                values["dbm_lock_waits_current"] = _num(
-                    status.get("Innodb_row_lock_current_waits")
-                )
-                values["dbm_open_tables"] = _num(status.get("Open_tables"))
-
-                # 3) 缓冲池命中率 = 1 - 物理读 / 逻辑读
-                reads = _num(status.get("Innodb_buffer_pool_reads"))
-                requests = _num(status.get("Innodb_buffer_pool_read_requests"))
-                values["dbm_innodb_buffer_pool_hit_ratio"] = (
-                    round(1.0 - reads / requests, 4) if requests > 0 else 1.0
-                )
-
-                # 4) 磁盘用量（带缓存，避免每次扫 information_schema）
-                now = time.time()
-                cached = _disk_cache.get(instance_id)
-                if cached and now - cached[0] < disk_ttl:
-                    values["dbm_disk_used_bytes"] = float(cached[1])
-                else:
-                    try:
-                        await cursor.execute(
-                            """
-                            SELECT COALESCE(SUM(data_length + index_length), 0)
-                            FROM information_schema.TABLES
-                            WHERE table_schema NOT IN
-                                  ('information_schema', 'performance_schema', 'mysql', 'sys')
-                            """
-                        )
-                        row = await cursor.fetchone()
-                        disk_bytes = int(row[0]) if row and row[0] is not None else 0
-                        values["dbm_disk_used_bytes"] = float(disk_bytes)
-                        _disk_cache[instance_id] = (now, disk_bytes)
-                    except Exception as e:
-                        logger.debug("磁盘用量查询失败 instance=%s: %s", instance_id, e)
-                        if cached:
-                            values["dbm_disk_used_bytes"] = float(cached[1])
-
-                # 5) 主从延迟（非从库会报错，失败后 5 分钟内不再重试）
-                now = time.time()
-                repl_cached = _repl_cache.get(instance_id)
-                if repl_cached and now - repl_cached[0] < _REPL_RETRY_INTERVAL:
-                    if repl_cached[1] is not None:
-                        values["dbm_replication_delay_seconds"] = float(repl_cached[1])
-                else:
-                    delay: Optional[float] = None
-                    try:
-                        await cursor.execute("SHOW SLAVE STATUS")
-                        slave_row = await cursor.fetchone()
-                        if slave_row and cursor.description:
-                            cols = [d[0] for d in cursor.description]
-                            if "Seconds_Behind_Master" in cols:
-                                raw = slave_row[cols.index("Seconds_Behind_Master")]
-                                if raw is not None:
-                                    delay = float(raw)
-                    except Exception:
-                        delay = None
-                    _repl_cache[instance_id] = (now, delay)
-                    if delay is not None:
-                        values["dbm_replication_delay_seconds"] = delay
-
-            return values
-        finally:
-            try:
-                connection.close()
-            except Exception:
-                pass
-
-    # ── 渲染 ────────────────────────────────────────────────────────
 
     @staticmethod
     async def render(
@@ -197,20 +98,9 @@ class MetricsExporter:
         values: Dict[str, float] = {}
         up = 1
         try:
-            db_type = (instance.db_type or "").lower()
-            if db_type == "mysql":
-                values = await asyncio.wait_for(
-                    MetricsExporter._collect_mysql(instance, password, instance_id, disk_ttl),
-                    timeout=scrape_timeout,
-                )
-            elif db_type in ("tidb", "starrocks", "doris", "oceanbase"):
-                # 后续扩展：均复用 MySQL 协议采集逻辑
-                values = await asyncio.wait_for(
-                    MetricsExporter._collect_mysql(instance, password, instance_id, disk_ttl),
-                    timeout=scrape_timeout,
-                )
-            else:
-                logger.debug("实例 %s 类型 %s 暂未实现指标采集", instance_id, db_type)
+            values = await MetricsExporter.collect_values(
+                instance, password, instance_id, scrape_timeout, disk_ttl
+            )
         except Exception as e:
             up = 0
             _error_counter[instance_id] = _error_counter.get(instance_id, 0) + 1
@@ -218,28 +108,32 @@ class MetricsExporter:
 
         lines: List[str] = []
 
-        def emit(name: str, mtype: str, help_text: str, value: Any) -> None:
+        def emit(name: str, help_text: str, mtype: str, value: Any) -> None:
             lines.append(f"# HELP {name} {help_text}")
             lines.append(f"# TYPE {name} {mtype}")
             lines.append(f"{name}{{{labels}}} {value}")
 
-        emit("dbm_up", "gauge", "实例连通性，1=正常 0=不可达", up)
-        emit(
+        def emit_spec(name: str, value: Any, fallback_help: Optional[str] = None,
+                      fallback_kind: Optional[str] = None) -> None:
+            """按注册表输出。注册表缺失时退回旧逻辑并记 warning —— 这种情况说明
+            adapter 输出了一个没声明的指标，测试会失败，生产上不能因此丢数据。"""
+            spec = get_spec(name)
+            if spec is None:
+                logger.warning("指标 %s 未在注册表声明，按默认规则输出", name)
+                kind = fallback_kind or ("counter" if name.endswith("_total") else "gauge")
+                emit(name, fallback_help or name, kind, value)
+                return
+            emit(name, spec.help, spec.kind, value)
+
+        emit_spec("dbm_up", up)
+        emit_spec(
             "dbm_scrape_duration_seconds",
-            "gauge",
-            "单次采集耗时（秒）",
             round(time.perf_counter() - started, 4),
         )
-        emit(
-            "dbm_exporter_errors_total",
-            "counter",
-            "采集失败累计次数",
-            _error_counter.get(instance_id, 0),
-        )
+        emit_spec("dbm_exporter_errors_total", _error_counter.get(instance_id, 0))
 
         for name, value in values.items():
-            mtype = "counter" if name.endswith("_total") else "gauge"
-            emit(name, mtype, _HELP.get(name, name), value)
+            emit_spec(name, value)
 
         # ── 宿主机层指标（仅与 exporter 同机的实例）─────────────────
         # 远程实例不输出 dbm_host_*：没有 agent 就采不到，编一个 0 会污染基线告警。
@@ -247,8 +141,11 @@ class MetricsExporter:
         if is_local_host(getattr(instance, "host", None)):
             try:
                 for name, value in sample_host_metrics().items():
-                    emit(name, "gauge", HOST_HELP.get(name, name), value)
+                    emit_spec(name, value)
             except Exception as e:  # noqa: BLE001
                 logger.debug("宿主机指标渲染失败 instance=%s: %s", instance_id, e)
 
         return "\n".join(lines) + "\n"
+
+
+__all__ = ["MetricsExporter", "_PLATFORM_LABELS"]

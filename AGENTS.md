@@ -113,7 +113,7 @@ npm run build        # 构建到 dist/
 
 ```bash
 cd dbmanager/backend && source venv/bin/activate
-python tests/run_all.py            # 十一个套件，约 60s（详见「踩坑记录」第 17 条）
+python tests/run_all.py            # 十二个套件，约 65s（详见「踩坑记录」第 17 条）
 
 # 一次性启用 pre-push 钩子（新克隆必做，钩子文件本身随仓库分发）
 git config core.hooksPath .githooks
@@ -153,9 +153,9 @@ curl http://localhost:8000/api/health
 │                                                           │
 │  api/v1/router.py (prefix=/api/v1)                        │
 │      │                                                    │
-│  api/v1/endpoints/ (28 模块, 214 路由)                    │
+│  api/v1/endpoints/ (29 模块, 217 路由)                    │
 │      │                                                    │
-│  services/ (50 服务, 核心业务逻辑)                        │
+│  services/ (51 服务 + metrics/ 指标框架)                        │
 │      │                                                    │
 │  models/ (16 文件, 32 张 ORM 表)                          │
 │      │                                                    │
@@ -1361,7 +1361,7 @@ python tests/run_all.py --only security,topology
 | 层 | 套件 | 依赖 |
 |---|---|---|
 | L1 | `compileall` | 无 |
-| L2 | security / topology / host / slo 回归 | MySQL（进程内 ASGI，不占 8000 端口） |
+| L2 | security / topology / host / metrics / slo 回归 | MySQL（进程内 ASGI，不占 8000 端口） |
 | L3 | alert_storm、P0-P4 端到端 | MySQL + 后端 + VictoriaMetrics |
 | L4 | `golden_eval`（Golden Set 20 条诊断 + 30 条 NL2SQL） | 诊断：无；NL2SQL：LLM（仅 `--full`） |
 
@@ -1480,6 +1480,31 @@ Step 29 因此加了 L4（`tests/golden_eval.py`）：固定输入 → 固定期
 恰好命中 0.75 阈值，两个完全不同的故障被当成同一个 —— 这是纯代码审查很难注意到的
 数值巧合，评测集一写就把边界逼出来了。
 
+### 25. 指标的「声明」与「实现」一旦分开，不一致是完全静默的
+
+M0 之前，一条指标的信息散在四个地方：名字写在 `values["dbm_xxx"] = ...`、
+HELP 在 `_HELP` 字典、类型靠 `name.endswith("_total")` 猜、前端画哪些图在
+`TREND_METRICS` 硬编码。任意一处不一致都不会报错 —— 只会少一张图、单位错一个量级、
+或者 `rate()` 作用在 gauge 上算出毫无意义的数。这类错误没有任何测试会变红，
+直到有人盯着图表发现「这条线一直是平的」。
+
+M0 把它收敛成 `MetricSpec` 一个对象，并加了两条机械约束：
+
+1. **构造期校验**：counter 必须以 `_total` 结尾、gauge 不能以 `_total` 结尾、
+   类别与层级必须在枚举里。反例写进测试（`MetricSpec(name="dbm_bad_counter",
+   kind="counter")` 必须抛错），否则这条规则等于注释。
+2. **EMITS 双向校验**：adapter 声明它会输出哪些指标，测试验证「声明的都在注册表」
+   且「注册表里的都声明了」。少了 HELP 或多了野指标都会被抓住。
+
+写目录时还踩到一个更隐蔽的：`catalog()` 第一版把 `dbm_up` 标成「未采集」，
+因为它不在任何 adapter 的 EMITS 里 —— 但它是 exporter 直接产出的，每秒都在写。
+**用实现细节冒充事实**是这类框架最容易犯的错，所以平台指标（up / scrape / errors /
+host）在 registry 里单独识别，覆盖度统计也与 adapter 覆盖度分开两个字段。
+
+`/metrics` 的零变更验证不是靠测试，是靠**改造前抓快照、改造后逐行 diff**：
+66 行里 HELP、TYPE、指标顺序全部一致，只有耗时数值不同。自测只能证明被断言的
+行为没坏，diff 才能证明没被断言的行为也没坏。
+
 ---
 
-*最后更新：2026-11-22*
+*最后更新：2026-11-23*

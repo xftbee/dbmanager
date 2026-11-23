@@ -1,5 +1,5 @@
 from fastapi import APIRouter
-from .endpoints import auth, users, connections, instances, query, audit, permissions, monitor, knowledge, ops, workflow, masking, dashboard, tablespace, lock, scheduler, ai, sensitive_data, backup, alert, aiops, chatops, changes, topology, slo, cases, triage, verifications
+from .endpoints import auth, users, connections, instances, query, audit, permissions, monitor, knowledge, ops, workflow, masking, dashboard, tablespace, lock, scheduler, ai, sensitive_data, backup, alert, aiops, chatops, changes, topology, slo, cases, triage, verifications, metric_catalog
 
 api_router = APIRouter(prefix="/api/v1")
 
@@ -31,5 +31,6 @@ api_router.include_router(slo.router)         # SLO 错误预算与燃烧率
 api_router.include_router(cases.router)       # 诊断案例库（相似故障召回）
 api_router.include_router(triage.router)      # 告警自动初诊（firing 后自动跑 RCA）
 api_router.include_router(verifications.router)  # 处置后验证（执行后回采同一指标）
+api_router.include_router(metric_catalog.router)  # 指标目录（分类/覆盖度/云厂商对齐）
 
 

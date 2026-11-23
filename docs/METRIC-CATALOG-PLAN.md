@@ -1,0 +1,321 @@
+# 指标目录重构计划（Metric Catalog Plan）
+
+> 目标：把「一套 MySQL 指标打天下」改成分库类型、分层次的指标目录，MySQL 优先与云厂商对齐，
+> 再逐个补 Oracle / PostgreSQL / OceanBase。
+
+## 决策记录（2026-11-23）
+
+| 决策项 | 结论 | 影响 |
+|---|---|---|
+| 对齐基准 | **阿里云 RDS** | 只按阿里云监控项清单核对，不取腾讯云并集；`MetricSpec.cloud_name` 填阿里云控制台名称 |
+| 实施顺序 | MySQL → PostgreSQL → OceanBase → Oracle | Oracle 需要新驱动 + 新连接层，放在框架稳定后 |
+| 独有指标 | **只放原生层**，不硬映射 | OB 的合并/租户、Oracle 的 AAS 不塞进标准层，避免语义失真 |
+| 采集方式 | **继续直连 SQL** | 不部署 mysqld_exporter 等外部组件，保持「外部组件只有 VictoriaMetrics」的约定 |
+
+## 进度
+
+| 阶段 | 状态 | 实测数据 |
+|---|---|---|
+| M0 指标框架 | ✅ 2026-11-23 | 23 项指标声明 / 4 个目录 API / 77 项回归 / `/metrics` 输出零变更 |
+| M1 MySQL 对齐 | 待开工 | **基线：云厂商对齐 12/19 项 = 63.2%** |
+| M2 前端与消费侧 | 待开工 | — |
+| M3 PostgreSQL | 待开工 | 语义适用 15 项，已采集 0 项 |
+| M4 OceanBase | 待开工 | — |
+| M5 Oracle | 待开工 | — |
+
+---
+
+## 一、现状与真实问题
+
+当前 `services/metrics_exporter.py` 只有一个 `_collect_mysql()`，MySQL / TiDB / StarRocks / Doris /
+OceanBase 全部走同一个函数，输出 23 个 `dbm_*`。这带来三个结构性缺陷：
+
+| # | 问题 | 后果 |
+|---|---|---|
+| 1 | **没有库类型维度** | OceanBase 走 MySQL 协议但指标完全不同（合并、memstore、副本），用 MySQL 的 `information_schema` 查出来全是空/错值 |
+| 2 | **没有指标元数据** | 指标是散落在 f-string 里的字符串，无法回答「这个实例支持哪些指标」「这个指标属于哪一类」「阈值该配多少」 |
+| 3 | **采集与展示强耦合** | `TREND_METRICS` 硬编码 15 项，前端对所有库都渲染这 15 张图；非 MySQL 库 13 张是空图，健康分把「无数据」当「满分」 |
+
+根因不是指标少，是**指标没有目录（catalog）**。所以第 0 步不是加指标，是先把指标变成可声明的数据。
+
+---
+
+## 二、分类法：两个正交轴
+
+### 轴 1：语义类别（跨库统一，11 类）
+
+| 类别 | 含义 | 典型指标 |
+|---|---|---|
+| `availability` | 能不能连上 | up、ping 延迟、角色（主/从） |
+| `resource` | 主机/容器资源 | CPU、iowait、内存、磁盘使用率、IOPS、网络 |
+| `connection` | 连接与会话 | 当前连接、使用率、活跃会话、阻塞会话、连接错误 |
+| `throughput` | 吞吐量 | QPS、TPS、读写拆分、行操作速率 |
+| `latency` | 响应耗时 | 平均执行耗时、锁等待时长、队列时间 |
+| `cache` | 缓存与内存池 | 命中率、脏页比例、缓冲池占用、临时表落盘 |
+| `lock` | 锁与并发 | 锁等待数、死锁、最长等待 |
+| `transaction` | 事务与日志 | 提交/回滚、长事务、redo/WAL/binlog 生成量 |
+| `replication` | 复制与高可用 | 延迟、线程状态、副本/leader 分布 |
+| `capacity` | 容量与增长 | 数据量、表空间使用率、增长速率、Top-N 大表 |
+| `error` | 错误与失败 | 错误日志数、SQL 失败率、告警视图 |
+
+### 轴 2：层级（4 层）
+
+| 层 | 内容 | 采集来源 |
+|---|---|---|
+| L0 可用性 | 端口连通、认证、`SELECT 1` | 直连探活 |
+| L1 资源 | CPU/内存/磁盘/网络 | psutil（同机）或远程 agent |
+| L2 服务层 | 连接、QPS/TPS、慢查询、错误 | `SHOW GLOBAL STATUS` / `pg_stat_*` / `v$sysstat` |
+| L3 引擎层 | 缓存、锁、事务、复制、合并 | `INNODB_*` / `pg_stat_*` / `v$*` / `gv$ob_*` |
+
+**L1 与库类型无关**，一次实现全库复用；L2 大部分可标准化；L3 是各库差异最大的地方，也是「分开梳理」的重点。
+
+### 命名规范（只对新指标生效，不追溯改名）
+
+```
+dbm_<语义>                    标准化层，跨库可映射 → 前端/告警/健康分只依赖这一层
+  dbm_tps  dbm_active_sessions  dbm_cache_hit_ratio  dbm_disk_used_pct
+dbm_<dbtype>_<原生指标>       原生层，仅特定库存在 → 深度诊断用
+  dbm_mysql_innodb_deadlocks_total   dbm_pg_wal_bytes_total   dbm_ob_memstore_used_pct
+```
+
+> **不改名理由**：`dbm_connections_current` 这类名字已经在 `TREND_METRICS`、`health_score`、
+> `anomaly_detector`、`slo_service`、前端 5 处硬编码里，改名零功能收益、破坏面却覆盖整条链路。
+> 规范从新增指标开始执行，老指标保留。
+
+---
+
+## 三、代码架构改造（M0）
+
+```
+backend/services/metrics/
+├── __init__.py
+├── spec.py          # MetricSpec: name/category/layer/unit/kind/db_types/help/labels
+├── registry.py      # 声明式注册表 + db_type → adapter 路由
+├── adapters/
+│   ├── base.py      # BaseAdapter.collect() -> list[Sample]
+│   ├── mysql.py     # 从现有 _collect_mysql 平移，行为不变
+│   ├── postgresql.py
+│   ├── oceanbase.py
+│   └── oracle.py
+└── catalog.py       # 导出目录（API/文档/前端共用）
+```
+
+关键点：
+
+1. `MetricSpec` 声明式定义，`/metrics` 的 `# HELP` / `# TYPE` 自动生成，不再手写字面量；
+2. `registry.catalog(db_type)` 返回该库支持的指标清单 → 新增 `GET /api/v1/metrics/catalog?db_type=mysql`；
+3. 未实现的库返回「语义适用但未采集」而不是伪造 0 —— 健康分改成「无指标即不评分」
+   放在 M2 落地（M0 只提供 `collected` 事实，不动评分逻辑）；
+4. adapter 内部复用各库已有 executor 连接方式，不引入新的连接管理。
+
+### M0 实测（2026-11-23）
+
+```
+services/metrics/
+├── spec.py                  MetricSpec + 11 类别 + 4 层级 + 构造期校验
+├── registry.py              注册表 / adapter 路由 / catalog / coverage
+├── specs/common.py          3 个采集自身指标 + 8 个宿主机指标
+├── specs/canonical.py       12 个标准层指标（均标注阿里云监控项名称）
+└── adapters/mysql.py        MySQL/TiDB/StarRocks/Doris 采集（从 exporter 原样平移）
+api/v1/endpoints/metric_catalog.py   4 条路由
+tests/metrics_catalog_regression.py   77 项
+```
+
+**零行为变更验证**：改造前抓一份 `/metrics` 快照，改造后逐行比对
+HELP 文本、TYPE、指标名顺序 —— 66 行（22 指标）完全一致，只有
+`scrape_duration` 的数值不同。这比「测试都过了」更可靠：自测只能证明
+被断言的行为没坏，逐行 diff 才能证明没被断言的行为也没坏。
+
+首次采集时宿主机速率类指标（CPU / IO / 网络）为空是**设计如此**：速率依赖两次
+采样，进程刚起来没有前一帧。第二次抓取即补齐 8 项 —— 这条在文档里写清楚，
+否则运维会以为指标丢了。
+
+三个实现中的判断：
+
+1. **`collected` 不能只看 adapter 的 EMITS**。`dbm_up` / `dbm_host_*` 由 exporter
+   直接产出，不在任何 adapter 里。第一版目录把 `dbm_up` 标成「未采集」，
+   实际它每秒都在抓 —— 这是「用实现细节冒充事实」的典型错误。
+2. **`coverage().collected` 只统计 adapter 范围**，平台指标单列 `collected_platform`。
+   混在一起时 PG 会显示「已采集 11 项」，读者会以为 PG 已经接了一半。
+3. **云厂商对齐率按监控项去重**。磁盘读写吞吐两个指标对应同一个「磁盘吞吐量」，
+   按指标数算会把对齐率虚高。MySQL 当前 12/19 项 = 63.2%，这就是 M1 的起点。
+
+---
+
+## 四、MySQL 与云厂商对齐（M1）
+
+以阿里云 RDS MySQL「标准监控」+ 腾讯云 CDB 监控项为基准。✅ 已有 ／ ⭕ 新增 ／ ⚠ 口径需修正。
+
+### 4.1 资源与可用性
+
+| 云厂商监控项 | 本地指标 | 状态 |
+|---|---|---|
+| CPU 利用率 / 内存利用率 / 磁盘使用率 | `dbm_host_cpu_percent` / `host_mem_used_percent` / `host_disk_used_percent` | ✅（仅同机） |
+| 磁盘 IOPS / 吞吐量 | `host_disk_io_read/write_bytes_per_sec` | ✅（缺 iops 计数）⭕ `dbm_host_disk_iops` |
+| 网络入/出带宽 | `host_net_bytes_recv/sent_per_sec` | ✅ |
+| 实例状态 | `dbm_up` | ✅ |
+| **数据盘使用率（DB 视角）** | 现 `disk_used_bytes` 是**数据量绝对值** | ⚠ 必须新增 `dbm_disk_used_pct`（见第七节） |
+
+### 4.2 连接
+
+| 云厂商监控项 | 本地指标 | 状态 |
+|---|---|---|
+| 当前连接数 / 连接使用率 | `dbm_connections_current` / `connection_usage_pct` | ✅ |
+| 活跃连接数 | `dbm_connections_running` | ✅ |
+| 最大历史连接数 | 已采集未输出 | ⭕ `dbm_connections_max_used` |
+| 连接失败数 | — | ⭕ `dbm_conn_errors_total{type=max_connect/aborted}` |
+| 线程缓存命中 | — | ⭕ `dbm_threads_cached`、`dbm_threads_created_rate` |
+
+### 4.3 吞吐与延迟
+
+| 云厂商监控项 | 本地指标 | 状态 |
+|---|---|---|
+| QPS | `dbm_questions_total` → `qps` | ✅ |
+| **TPS** | 完全没有 | ⭕ `dbm_tps`（`Com_commit + Com_rollback` 速率） |
+| 读写 QPS 拆分 | — | ⭕ `dbm_qps_read` / `dbm_qps_write` |
+| 慢查询数/速率 | `dbm_slow_queries_total` → `slow_queries_rate` | ✅ |
+| 慢查询占比 | — | ⭕ `dbm_slow_query_ratio` |
+| 全表扫描次数 | 完全没有（云厂商核心项） | ⭕ `dbm_full_scan_rate`（`Select_scan`） |
+| 平均响应耗时 | 无（需 performance_schema） | ⭕ `dbm_avg_query_latency`（P95 from `events_statements_summary_by_digest`） |
+
+### 4.4 缓存与临时表
+
+| 云厂商监控项 | 本地指标 | 状态 |
+|---|---|---|
+| 缓冲池命中率 | `dbm_innodb_buffer_pool_hit_ratio` | ✅ |
+| 缓冲池脏页比例 | — | ⭕ `dbm_cache_dirty_pct` |
+| 缓冲池使用量 | — | ⭕ `dbm_cache_used_bytes` |
+| 临时表 / 磁盘临时表 | — | ⭕ `dbm_tmp_disk_pct`（`Created_tmp_disk_tables / Created_tmp_tables`） |
+| 排序 / 磁盘排序 | — | ⭕ `dbm_sort_disk_pct` |
+| 表缓存命中 | `open_tables` 已采集未输出 | ⭕ `dbm_open_tables`、`dbm_table_cache_hit_ratio` |
+
+### 4.5 锁与事务
+
+| 云厂商监控项 | 本地指标 | 状态 |
+|---|---|---|
+| 行锁等待数 | `dbm_lock_waits_current` | ✅ |
+| 行锁等待时间 | — | ⭕ `dbm_lock_wait_seconds_rate`（`Innodb_row_lock_time`） |
+| 死锁次数 | — | ⭕ `dbm_deadlocks_rate`（`Innodb_deadlocks`） |
+| InnoDB 日志等待 | — | ⭕ `dbm_log_waits_rate` |
+| 事务回滚率 | — | ⭕ `dbm_rollback_ratio` |
+
+### 4.6 复制与日志
+
+| 云厂商监控项 | 本地指标 | 状态 |
+|---|---|---|
+| 主从延迟 | `dbm_replication_delay_seconds` | ✅ |
+| 复制线程状态 | — | ⭕ `dbm_repl_thread_up{thread=io/sql}` |
+| Binlog 生成量 / 磁盘占用 | 完全没有 | ⭕ `dbm_binlog_bytes`、`dbm_binlog_gen_rate` |
+
+### 4.7 原生层（MySQL 专属，不进标准层）
+
+`dbm_mysql_innodb_data_read_bytes_total`、`innodb_data_written_bytes_total`、
+`innodb_buffer_pool_pages_free/dirty`、`handler_read_rnd_next_total`、
+`com_select/insert/update/delete_total`、`table_locks_waited_total`、
+`open_files`、`qcache_*`（仅 5.7）、`innodb_history_list_length`。
+
+**M1 汇总：新增标准指标 22 项、原生指标 12 项，MySQL 与云厂商监控项对齐度从约 55% → 95%**
+（剩余差异只有云厂商专有项：线程池队列、代理层指标、备份进度）。
+
+---
+
+## 五、PostgreSQL（M3）
+
+| 类别 | 指标（来源） |
+|---|---|
+| availability | `pg_up`、`pg_postmaster_start_seconds`、`pg_is_in_recovery`（`pg_controldata`/`pg_is_in_recovery()`） |
+| connection | 按 state 分会话数（`pg_stat_activity`：active / idle / idle in transaction / aborted）、`max_connections` 使用率、最长会话年龄 |
+| throughput | TPS（`xact_commit` / `xact_rollback` 速率）、元组增删改查速率（`tup_inserted/updated/deleted/fetched`）、QPS（`pg_stat_statements.calls`） |
+| latency | `mean_exec_time` / `p95`、锁等待时长、`temp_bytes` 速率 |
+| cache | `blks_hit_ratio`（全局 + 分库）、`shared_buffers` 占用、`buffers_backend`（后端自己写脏页比例 = 缓存不足信号） |
+| lock | 等待锁的会话数、最长锁等待、`deadlocks` 速率（`pg_stat_database`） |
+| transaction | 长事务数（>N 分钟）、`idle in transaction` >N、事务回滚率 |
+| transaction/WAL | `wal_bytes` / `wal_records` 速率、`wal_buffers_full`、checkpoint 请求数（timed vs requested） |
+| replication | `pg_stat_replication` 的 sent/write/flush/replay LSN 差值 → 复制延迟秒数、复制槽保留 WAL 字节、`pg_stat_wal_receiver` 状态 |
+| capacity | `pg_database_size`、Top-N 表大小、索引大小、日增长 |
+| error | `pg_stat_archiver.failed_count`、`conflicts`、连接被拒数 |
+
+外加 **vacuum/膨胀**（PG 特有且必看）：`n_dead_tup` 比例、`last_autovacuum` 距今时长、
+`age(datfrozenxid)`（防 XID 回卷）、表/索引膨胀率。
+
+---
+
+## 六、OceanBase（M4）
+
+OceanBase 不能复用 MySQL 采集，必须独立 adapter，且**所有查询要带租户维度**。
+
+| 类别 | 指标（来源视图） |
+|---|---|
+| availability | observer 存活、租户状态（`DBA_OB_TENANTS`）、副本角色 |
+| resource | 租户 CPU/内存配额与实际使用（`GV$OB_UNITS`）、`memstore` 使用率、数据盘使用率（`GV$OB_SERVERS`） |
+| connection | 会话数、活跃会话、租户 `max_session_num` 使用率（`GV$OB_PROCESSLIST`） |
+| throughput | QPS、TPS（`GV$OB_SQL_AUDIT` / `GV$SYSSTAT`） |
+| latency | SQL 平均耗时、**队列时间 `queue_time`**（OB 特有瓶颈信号）、RPC 延迟 |
+| cache | 计划缓存命中率（`GV$PLAN_CACHE_STAT`）、block cache 命中率、memstore freeze 次数与耗时 |
+| lock | 锁等待（`GV$OB_LOCKS`）、最长等待、死锁数 |
+| transaction | 活跃事务数、回滚率、clog 同步状态 |
+| **compaction（合并）** | 合并状态（IDLE/MERGING）、上次合并耗时与结果、转储（minor freeze）次数、未完成分区数 —— **OB 最核心的健康指标，其他库没有对应物** |
+| replication | 日志流同步延迟、leader 分布是否均衡、副本异常数（`GV$OB_LS_INFO`） |
+| capacity | 租户已用空间、unit 使用率、分区数/副本数增长 |
+| error | `ret_code != 0` 的 SQL 占比、超时数、`obdiag` 告警视图 |
+
+---
+
+## 七、Oracle（M5）
+
+Oracle 当前**完全未接入**（无 executor、无采集、前端类型列表里也没有）。所以 M5 包含三件事：
+新增 `OracleExecutor`（`python-oracledb` thin 模式，无需 Instant Client）、前端类型项、采集 adapter。
+
+| 类别 | 指标（来源视图） |
+|---|---|
+| availability | 实例状态与 open_mode（`V$INSTANCE`）、监听可用性 |
+| resource | 主机 CPU 利用率（`V$SYSMETRIC` / `V$OSSTAT`）、SGA/PGA 使用（`V$SGA`、`V$PGASTAT`）、进程数 vs `processes` 参数 |
+| connection | 会话数按 status/type（`V$SESSION`）、会话使用率 vs `sessions` 参数、open cursors 使用率（`V$OPEN_CURSOR` vs `open_cursors`） |
+| throughput | Execute Count、User Commits/Rollbacks → TPS、解析次数（soft/hard）、逻辑读（`V$SYSSTAT`） |
+| latency | **DB Time / DB CPU / Average Active Sessions**（`V$SYSMETRIC`）、SQL 响应时间、buffer busy waits |
+| cache | Buffer Cache 命中率、Library Cache 命中率、Dictionary Cache 命中率 |
+| lock | 阻塞会话数（`V$SESSION.blocking_session`）、`enq: TX - row lock contention` 等待时长、最长阻塞时长 |
+| transaction | Undo 表空间使用率、`ORA-01555` 快照过旧次数、活跃事务数 |
+| redo/归档 | Redo 生成速率、`log file sync` 平均等待、日志切换频率、归档生成速率、FRA 使用率、归档失败 |
+| capacity | 表空间使用率（`DBA_TABLESPACE_USAGE_METRICS`）、Top-N 段增长、临时表空间使用 |
+| replication | DataGuard `apply lag` / `transport lag`、MRP 进程状态 |
+| error | `DBA_OUTSTANDING_ALERTS`（按 severity）、ORA- 错误计数、失效对象/索引数 |
+
+Oracle 指标全部是 `dbm_ora_*` 原生指标 + 少量映射到标准层（连接、TPS、命中率、复制延迟），
+不做全面标准化 —— Oracle 的 AAS/DB Time 语义在其他库里没有对应物，硬映射只会误导。
+
+---
+
+## 八、前端与消费侧改造（M2）
+
+1. **指标目录页** `/aiops/metric-catalog`：按库类型 → 类别 → 指标展开，显示是否已采集、最近一次采集值、单位、是否可配告警。数据来自 `GET /api/v1/metrics/catalog`。
+2. **趋势图按可用性渲染**：`MonitorView` / `ExplorerView` 不再硬编码 15 张图，改为「该实例支持的指标」动态生成。
+3. **健康分改造**：维度从 5 个改为「按库类型配置的维度集」，且**无指标维度不计入分母**（现在按满分计入，是「看起来 100 分其实没测」的根源）；`disk` 维度口径从「数据量绝对值 10/20GB」改为「数据盘使用率 70%/90%」。
+4. **告警规则模板**：按库类型各一套默认规则（MySQL 18 条 / PG 14 条 / OB 12 条 / Oracle 15 条），落库到 `alert_rules`（当前 0 条，规则链路实际未工作）。
+
+---
+
+## 九、里程碑与验收
+
+| 阶段 | 内容 | 改动面 | 验收 |
+|---|---|---|---|
+| **M0** | MetricSpec + registry + adapter 骨架，现有 23 指标平移 | 后端 4 文件新增、1 文件改写 | `/metrics` 输出与改造前一致；10 套自测全绿 |
+| **M1** | MySQL 对齐云厂商：22 标准 + 12 原生，分 3 批（吞吐/连接 → 缓存/锁/事务 → 复制/binlog） | 后端 adapter + TREND_METRICS + 规则模板 | 新增指标在真实实例出数；新增回归 30+ 项 |
+| **M2** | 指标目录页 + 动态趋势图 + 健康分改造 + 规则模板落库 | 前端 3 页 + 后端 catalog API | 非 MySQL 实例不再出现空图；健康分有「未覆盖」提示 |
+| **M3** | PostgreSQL adapter | 后端 adapter + 前端类型适配 | 本地 PG 实例出数；PG 回归套件 |
+| **M4** | OceanBase adapter（租户维度） | 后端 adapter（视图最多） | 合并/租户/副本指标出数 |
+| **M5** | Oracle：executor + 前端类型 + adapter | 新增驱动依赖 + 3 处 | 连上真实 Oracle 出数；回归套件 |
+
+顺序说明：**PG 先于 Oracle**，因为已有 `PostgreSQLExecutor`、无新依赖、指标视图成熟，
+可以先把「多库 adapter 框架」在低风险环境跑通；Oracle 需要新驱动 + 新连接层，放在框架稳定后。
+
+---
+
+## 十、需要确认的四个决策
+
+1. **对齐基准**：以阿里云 RDS「标准监控」为准，还是腾讯云 CDB，还是两者并集（并集指标更多但需自己定义口径）？
+2. **Oracle 优先级**：按上述顺序（PG → OB → Oracle），还是 Oracle 提前（技术债集中在驱动和连接层，越晚越贵）？
+3. **标准化程度**：OceanBase 的合并/租户、Oracle 的 AAS 这类独有指标，是只放原生层（推荐），还是要硬映射进标准层？
+4. **采集方式**：继续直连 SQL 采集（现状，零依赖），还是改为对接 mysqld_exporter / postgres_exporter / OB 的 Prometheus 端点（指标更全、但需部署额外组件）？
+
+> 建议默认：阿里云 + 腾讯云并集；PG → OB → Oracle；独有指标只放原生层；继续直连采集。

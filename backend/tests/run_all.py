@@ -178,6 +178,14 @@ def build_suites(full: bool) -> List[Dict]:
             "timeout": 300,
         },
         {
+            "name": "metrics",
+            "title": "指标目录回归（声明/目录/覆盖度/渲染契约）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "metrics_catalog_regression.py")],
+            "needs": ["mysql"],
+            "timeout": 300,
+        },
+        {
             "name": "slo",
             "title": "SLO 错误预算回归（燃烧率/多窗口/告警闭环）",
             "layer": "L2",
