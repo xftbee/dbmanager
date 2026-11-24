@@ -1589,6 +1589,57 @@ PostgreSQL 备库的延迟秒数来自 `now() - pg_last_xact_replay_timestamp()`
 另外 `pg_stat_wal` 是 PG14 才有的视图，PG13 上查它会直接报 `relation does not exist`。
 按版本探测而不是按版本号猜：查一次、失败就跳过，跨版本都能跑。
 
+### 30. 假连接测不出「这个列到底存不存在」
+
+PG adapter 的离线回归有 78 项、覆盖了分母为 0、NULL、查询报错、备库空闲各种折算边界，
+全绿。连上云上真实实例（PG 18.6）后，**一条指标都没出**。
+
+原因有两条，都是「视图/列名想当然」：
+
+```sql
+SELECT SUM(idx_blks_hit) FROM pg_stat_database WHERE datallowconn
+--                    ^^^^^^^^^^^^   ^^^^^^^^^^^^
+--    pg_stat_database 没有这个列   它在 pg_database 里
+```
+
+`idx_blks_hit` / `idx_blks_read` 在 `pg_statio_all_indexes`；`datallowconn` / `datistemplate`
+在 `pg_database`。两处都让整条 SQL 报 `column does not exist`，而代码里 `except` 只打了
+一条 debug 日志就 `return`，于是**一次丢掉提交数、回滚数、死锁、缓存命中、临时文件 5 个指标**，
+页面表现是「这个库什么都没采到」——很容易被误判成连接失败或权限问题。
+
+规则：
+1. **假连接只能验证「给定一行怎么折算」，验证不了「列存不存在」**。列名、视图名、函数签名
+   必须真机核对，或用 `information_schema.columns` 写断言。
+2. 一个 `try` 里塞多个不相关指标 = 一个列名写错，五个指标一起消失。**同源字段合并成一条 SQL
+   是为了少往返，但要把「为什么失败」写进日志**（现在是 debug，排查时默认看不到，应该 warn
+   或计数）。
+3. 真机验证段不要设成「配了环境变量才跑」就完事 —— 它如果从来没跑过，等于没有验收。
+
+### 31. `supports()` 是「目录里声明过」，不是「这个库有没有这个概念」
+
+健康分的未覆盖文案原来这样写：
+
+```python
+if not registry.supports(metric, db_type):
+    return "该维度不适用"        # ← Oracle 显示「不需要行锁」
+```
+
+`supports()` 的实现是「该指标 spec 的 `db_types` 里有没有这个库类型」。Oracle 还没接入
+（M5），`db_types` 里自然没有它，于是界面告诉运维「Oracle 不需要行锁」——**把待办说成了结论**。
+Oracle 有 `v$lock`、有慢 SQL、有会话，这些概念一个都不缺。
+
+现在的判定分三层，文案各自指向正确的下一步：
+
+| 情况 | 判断依据 | 文案 | 运维该做什么 |
+|---|---|---|---|
+| 概念不存在 | 显式白名单（MongoDB/Redis 无 SQL 行锁） | 「没有『锁等待』这个概念」 | 什么都不用做 |
+| 已接入但没数据 | adapter 的 `EMITS` 含该指标 | 「已接入，但本次未采集到数据」 | 去库里开扩展 / 查流量与权限 |
+| 还没接入 | 该库类型无 adapter 或不 EMITS | 「尚未采集（adapter 待接入）」 | 排期写 adapter |
+
+顺带修掉一个真机暴露的静默缺口：`dbm_uptime_seconds` 写在 `EMITS` 里，但 adapter 里
+**根本没有采集代码**。离线测试只校验「EMITS ⊂ 注册表」，不校验「EMITS 里每一项都真的有
+采集路径」，所以永远是绿的。现在补上 `pg_postmaster_start_time()`，并让真机段断言它出数。
+
 ---
 
-*最后更新：2026-11-24（M3 完成）*
+*最后更新：2026-11-24（M3 真机验证通过）*

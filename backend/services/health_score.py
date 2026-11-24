@@ -94,6 +94,37 @@ DIMENSIONS: Tuple[Dict[str, Any], ...] = (
 _WEIGHTS: Dict[str, float] = {d["key"]: d["weight"] for d in DIMENSIONS}
 
 
+#: 「语义上根本没有这个概念」的维度。
+#:
+#: 这里只放**概念不存在**的情况，不放「我们还没实现」——后者是 adapter 缺失，
+#: 文案必须说「待接入」，否则运维会以为自己的库不需要这个指标。
+#: 改造前统一用 `registry.supports()`（= 目录里声明过）判断「适用性」，
+#: 结果是 Oracle 明明有行锁、有会话、有慢 SQL，只因为我们还没写 M5 的
+#: db_types 声明，界面就显示「该维度不适用」——把待办说成了结论。
+_NO_SUCH_CONCEPT: Dict[str, Tuple[str, ...]] = {
+    # 文档库没有 SQL 行锁。它自己的并发控制是文档级写锁 + WiredTiger，
+    # 语义上与「等锁的行」不是一回事
+    "mongodb": ("lock_waits",),
+    # KV 库没有「慢查询」与「行锁等待」这两个 OLTP 概念
+    "redis": ("slow_queries", "lock_waits"),
+    "memcached": ("slow_queries", "lock_waits"),
+}
+
+
+def _dim_label(key: str) -> str:
+    """维度中文名，给用户看的文案里不要出现 `lock_waits` 这种内部键。"""
+    for d in DIMENSIONS:
+        if d["key"] == key:
+            return d["name"]
+    return key
+
+
+def _concept_missing(key: str, db_type: Optional[str]) -> bool:
+    if not db_type:
+        return False
+    return key in _NO_SUCH_CONCEPT.get(db_type.lower(), ())
+
+
 def _spec_applicable(metric: str, db_type: Optional[str]) -> bool:
     """该库类型语义上是否适用此指标。
 
@@ -135,11 +166,43 @@ def _dim(
     }
 
 
+def _adapter_emits(metrics: Tuple[str, ...], db_type: Optional[str]) -> bool:
+    """该库类型的 adapter 是否声明会采这些指标（即「接入」了没有）。"""
+    if not db_type:
+        return False
+    from services.metrics import registry
+
+    adapter = registry.adapter_for(db_type)
+    if adapter is None:
+        return False
+    emits = set(getattr(adapter, "EMITS", ()) or ())
+    return any(m in emits for m in metrics)
+
+
 def _uncovered(key: str, db_type: Optional[str], metrics: Tuple[str, ...]) -> Dict[str, Any]:
-    """未覆盖维度的统一文案：区分「不该有」与「还没采到」"""
+    """未覆盖维度的统一文案：区分「不该有」「还没采到」「接入但没数据」。
+
+    第三种是 M3 之后才出现的：PG adapter 已接（EMITS 里有 `dbm_slow_queries_total`），
+    但 `pg_stat_statements` 没 preload，取数为空。此时若统一说「adapter 待接入」，
+    运维会去翻代码找不存在的 adapter，而真正的动作是去库里 `CREATE EXTENSION`
+    / 改 `shared_preload_libraries`。文案必须指向正确的下一步。
+    """
     for m in metrics:
         if not _spec_applicable(m, db_type):
-            return _dim(key, None, f"{db_type} 无 {m}，该维度不适用", applicable=False)
+            # 目录里没声明该库类型 → 仍要区分「概念不存在」与「还没接」
+            if _concept_missing(key, db_type):
+                return _dim(key, None,
+                            f"{db_type} 没有「{_dim_label(key)}」这个概念，该维度不适用",
+                            applicable=False)
+            break
+    if db_type and _concept_missing(key, db_type):
+        return _dim(key, None,
+                    f"{db_type} 没有「{_dim_label(key)}」这个概念，该维度不适用",
+                    applicable=False)
+    if db_type and _adapter_emits(metrics, db_type):
+        return _dim(key, None,
+                    f"{db_type} 已接入，但本次未采集到数据"
+                    "（扩展未启用 / 无流量 / 权限不足），不计入得分")
     if db_type:
         return _dim(key, None, f"{db_type} 该指标尚未采集（adapter 待接入），不计入得分")
     return _dim(key, None, "尚无该指标数据，不计入得分")

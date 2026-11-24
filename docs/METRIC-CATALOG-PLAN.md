@@ -19,7 +19,7 @@
 | M0 指标框架 | ✅ 2026-11-23 | 23 项指标声明 / 4 个目录 API / 77 项回归 / `/metrics` 输出零变更 |
 | M1 MySQL 对齐 | ✅ 2026-11-24 | 59 项指标（24 标准新增 + 12 原生）/ **云厂商对齐 40/43 = 93.0%** / 47 项真实出数 / 128 项回归 |
 | M2 前端与消费侧 | ✅ 2026-11-24 | 指标目录页 + 健康分覆盖度改造 + 规则模板落库（MySQL 18 / PG 14 / OB 10 / Oracle 13）/ 74 项新回归 |
-| M3 PostgreSQL | ✅ 2026-11-24 | 35 项语义适用 / 24 项已采集（7 项 PG 原生）/ 覆盖率 100% / 78 项回归 |
+| M3 PostgreSQL | ✅ 2026-11-24 真机验证 | 35 项语义适用 / 24 项已采集（7 项 PG 原生）/ 真机 19 项出数 / 91 项回归 |
 | M4 OceanBase | 待开工 | — |
 | M5 Oracle | 待开工 | — |
 
@@ -347,11 +347,34 @@ Oracle 指标全部是 `dbm_ora_*` 原生指标 + 少量映射到标准层（连
 - `pg_stat_wal` 在 PG13 及以下不存在 → 捕获后跳过，不影响其他指标。
 - `pg_stat_statements` 未 preload 时查询报错 → 标记不可用并缓存 5 分钟，避免日志刷屏。
 
+### 真机验证（阿里云 RDS PostgreSQL 18.6，2026-11-24）
+
+| 项 | 结果 |
+|---|---|
+| 直连采集 | 19 项出数（24 项声明中：3 项因「无下游复制」不输出、1 项因「远程实例无本地磁盘」不输出、1 项因 `calls=0` 不算比例） |
+| `/metrics?target=` 抓取 | HTTP 200，`dbm_up 1`、`dbm_exporter_errors_total 0`，无任何 MySQL 指标串味 |
+| 目录页 | 语义适用 35 / 已采集 24 / 覆盖率 100% / 云对齐率 `null`（未建 PG 基准） |
+| 健康分 | 3/5 维覆盖：连接、慢查询、行锁；磁盘（远程）、复制（单实例）显式未覆盖 |
+| 回归 | `tests/pg_regression.py` 91 项，真机段 8 项全部跑通，0 跳过 |
+
+真机一上来就抓出两个**假连接永远测不出**的缺陷，都是「视图/列名想当然」：
+
+1. `idx_blks_hit` / `idx_blks_read` **不属于** `pg_stat_database`（它们在
+   `pg_statio_all_indexes`）。写进同一条 SQL 后整条查询报 `column does not exist`，
+   被 `except` 吞掉 → 一次丢掉提交数、回滚数、死锁、缓存命中、临时文件 5 个指标，
+   页面表现是「PG 什么都没采到」。
+2. `datallowconn` 属于 `pg_database`，不在 `pg_stat_database`。过滤条件写错视图，
+   同样整条查询失败。改成 join 后 `xact_commit` 才开始出数。
+
+教训：**假连接只能验证「给定行怎么折算」，验证不了「这个列到底存不存在」**。
+列名/视图名必须真机核对，或用 `information_schema.columns` 建断言。
+
 ### 回归
 
-`tests/pg_regression.py` 78 项：声明一致性（EMITS ↔ 注册表 ↔ 目录无静默缺口）、
-12 组折算边界（假连接精确构造分母为 0 / NULL / 查询报错 / 备库空闲）、HTTP 三接口、
-真机可选（未配 `DBM_PG_HOST` 时显式 SKIP，不算通过）。
+`tests/pg_regression.py` 91 项：声明一致性（EMITS ↔ 注册表 ↔ 目录无静默缺口）、
+14 组折算边界（假连接精确构造分母为 0 / NULL / 查询报错 / 备库空闲 / uptime 缺失）、
+SQL 视图正确性（不得把 `idx_blks_*` 写进 `pg_stat_database`、库过滤走 join）、
+HTTP 三接口、真机可选（未配 `DBM_PG_HOST` 时显式 SKIP，不算通过）。
 
 ---
 
@@ -362,7 +385,7 @@ Oracle 指标全部是 `dbm_ora_*` 原生指标 + 少量映射到标准层（连
 | **M0** | MetricSpec + registry + adapter 骨架，现有 23 指标平移 | 后端 4 文件新增、1 文件改写 | `/metrics` 输出与改造前一致；10 套自测全绿 |
 | **M1** | MySQL 对齐云厂商：24 标准 + 12 原生；趋势指标 15 → 36 项且按库类型下发 | 后端 adapter + TREND_METRICS + `/metrics/trends` + 前端动态下拉 | 真实实例 47 项出数；新增回归 51 项；云对齐 93.0% |
 | **M2** | 指标目录页 + 动态趋势图 + 健康分改造 + 规则模板落库 | 前端 3 页 + 后端 catalog/live/模板 6 条路由 | ✅ 非 MySQL 实例不再出现空图；健康分显式「已覆盖 4/5 维」；MySQL 实例一键写入 18 条规则 |
-| **M3** | PostgreSQL adapter + 7 项 PG 原生指标 | 后端 adapter + specs + 趋势 7 项 | ✅ 24 项采集声明；78 项回归（含 30 项折算边界）；真机连通性待远程实例验证 |
+| **M3** | PostgreSQL adapter + 7 项 PG 原生指标 | 后端 adapter + specs + 趋势 7 项 | ✅ 云上 PG 18.6 真机出数 19 项、`/metrics` 抓取 200；91 项回归（真机段 8 项已跑通，不再 SKIP） |
 | **M4** | OceanBase adapter（租户维度） | 后端 adapter（视图最多） | 合并/租户/副本指标出数 |
 | **M5** | Oracle：executor + 前端类型 + adapter | 新增驱动依赖 + 3 处 | 连上真实 Oracle 出数；回归套件 |
 

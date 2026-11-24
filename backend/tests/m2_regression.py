@@ -166,15 +166,25 @@ def test_applicability_text() -> None:
     check("PG 五维全部 applicable（M3 已接入）",
           all(d["applicable"] for d in h["dimensions"]),
           [(d["key"], d["applicable"]) for d in h["dimensions"]])
-    check("PG 未覆盖原因是「尚未采集」而非「不适用」",
-          "尚未采集" in by["lock_waits"]["reason"], by["lock_waits"]["reason"])
+    # M3 起 PG adapter 已接入，缺数据要说「已接入但没采到」，
+    # 而不是让运维去翻一个不存在的 adapter
+    check("PG 未覆盖原因指向「已接入但无数据」",
+          "已接入" in by["lock_waits"]["reason"]
+          and "不适用" not in by["lock_waits"]["reason"],
+          by["lock_waits"]["reason"])
+
+    # 真正没接 adapter 的库（Oracle）才说「adapter 待接入」
+    h = _pack(1.6, "ora", "oracle", {}, True)
+    by = {d["key"]: d for d in h["dimensions"]}
+    check("Oracle 未覆盖原因说「adapter 待接入」",
+          "adapter 待接入" in by["lock_waits"]["reason"], by["lock_waits"]["reason"])
 
     h = _pack(2, "mysql", "mysql", {}, True)
     by = {d["key"]: d for d in h["dimensions"]}
     check("MySQL 缺锁指标 → applicable=True（是待办不是不该有）",
           by["lock_waits"]["applicable"] is True)
-    check("MySQL 缺锁指标文案含「尚未采集」",
-          "尚未采集" in by["lock_waits"]["reason"], by["lock_waits"]["reason"])
+    check("MySQL 缺锁指标文案含「未采集到数据」",
+          "未采集到数据" in by["lock_waits"]["reason"], by["lock_waits"]["reason"])
 
     # 未知库类型：不因为「拿不到 db_type」就把维度从分母抹掉
     h = _pack(3, "unknown", None, {}, True)

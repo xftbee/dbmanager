@@ -111,8 +111,8 @@ class PostgreSQLAdapter(BaseAdapter):
             values: Dict[SeriesKey, float] = {}
             await _collect_database(values, conn)
             await _collect_activity(values, conn)
-            await _collect_settings(values, conn)
-            await _collect_statements(values, conn, instance_id)
+            slow_ms = await _collect_settings(values, conn)
+            await _collect_statements(values, conn, instance_id, slow_ms)
             await _collect_replication(values, conn)
             await _collect_native(values, conn)
             await _collect_disk(values, conn, instance, instance_id, disk_ttl)
@@ -124,31 +124,38 @@ class PostgreSQLAdapter(BaseAdapter):
                 pass
 
 
-# ── 从 pg_stat_database 聚合（一次查询带出 9 个指标） ────────────────────
+# ── 从 pg_stat_database 聚合（一次查询带出 6 个指标） ────────────────────
 async def _collect_database(values: Dict[SeriesKey, float], conn: Any) -> None:
     """pg_stat_database 按库求和。
 
     不含模板库与 template0（datallowconn=false），避免把它们的计数器混进业务统计。
     **但 xid age 必须包含所有库** —— 任何一个库没冻结都会让整个集群停写，
     所以那条查询单独写（见 `_collect_native`）。
+
+    注意：`idx_blks_hit` / `idx_blks_read` **不属于** `pg_stat_database`，
+    它们在 `pg_statio_all_indexes` 里。把两者写进同一条 SQL 会让整条查询报
+    `column does not exist`，然后 except 吞掉，一次丢掉提交数/回滚数/死锁/
+    缓存命中/临时文件 5 个指标 —— 页面表现为「PG 什么都没采到」。
+    （2026-11-24 在阿里云 RDS PG 18.6 上就是这么踩到的，见 AGENTS.md 踩坑第 30 条）
     """
     try:
         row = await conn.fetchrow(
             """
-            SELECT COALESCE(SUM(xact_commit), 0)::float8   AS commit,
-                   COALESCE(SUM(xact_rollback), 0)::float8 AS rollback,
-                   COALESCE(SUM(blks_hit), 0)::float8     AS hit,
-                   COALESCE(SUM(blks_read), 0)::float8    AS read,
-                   COALESCE(SUM(idx_blks_hit), 0)::float8  AS idx_hit,
-                   COALESCE(SUM(idx_blks_read), 0)::float8 AS idx_read,
-                   COALESCE(SUM(temp_bytes), 0)::float8    AS temp_bytes,
-                   COALESCE(SUM(deadlocks), 0)::float8     AS deadlocks
-            FROM pg_stat_database
-            WHERE datallowconn
+            SELECT COALESCE(SUM(d.xact_commit), 0)::float8   AS commit,
+                   COALESCE(SUM(d.xact_rollback), 0)::float8 AS rollback,
+                   COALESCE(SUM(d.blks_hit), 0)::float8      AS hit,
+                   COALESCE(SUM(d.blks_read), 0)::float8     AS read,
+                   COALESCE(SUM(d.temp_bytes), 0)::float8    AS temp_bytes,
+                   COALESCE(SUM(d.deadlocks), 0)::float8     AS deadlocks
+            FROM pg_stat_database d
+            JOIN pg_database g ON g.datname = d.datname
+            WHERE g.datallowconn AND NOT g.datistemplate
             """
         )
     except Exception as e:  # noqa: BLE001
         logger.debug("pg_stat_database 查询失败: %s", e)
+        return
+    if row is None:
         return
 
     commit = _flt(row["commit"])
@@ -168,11 +175,6 @@ async def _collect_database(values: Dict[SeriesKey, float], conn: Any) -> None:
     if cache is not None:
         values["dbm_cache_hit_ratio"] = cache
 
-    idx_hit, idx_read = _flt(row["idx_hit"]), _flt(row["idx_read"])
-    idx_ratio = _ratio(idx_hit, None if idx_hit is None or idx_read is None else idx_hit + idx_read)
-    if idx_ratio is not None:
-        values["dbm_pg_index_hit_ratio"] = idx_ratio
-
     deadlocks = _flt(row["deadlocks"])
     if deadlocks is not None:
         values["dbm_deadlocks_total"] = deadlocks
@@ -180,6 +182,38 @@ async def _collect_database(values: Dict[SeriesKey, float], conn: Any) -> None:
     temp = _flt(row["temp_bytes"])
     if temp is not None:
         values["dbm_pg_temp_bytes_total"] = temp
+
+    await _collect_index_ratio(values, conn)
+
+
+async def _collect_index_ratio(values: Dict[SeriesKey, float], conn: Any) -> None:
+    """索引缓存命中率（`pg_statio_all_indexes`）。
+
+    与 `dbm_cache_hit_ratio`（表数据页）分开：索引访问走独立缓存路径，
+    数据页很热但索引全盘扫的场景真实存在（缺索引），合并看会互相掩盖。
+
+    `pg_statio_all_indexes` 只统计**当前库**的索引 —— 跨库汇总需要逐库连，
+    代价大于收益，所以口径是「本库视图」，note 里已写明。
+    """
+    try:
+        row = await conn.fetchrow(
+            """
+            SELECT COALESCE(SUM(idx_blks_hit), 0)::float8  AS idx_hit,
+                   COALESCE(SUM(idx_blks_read), 0)::float8 AS idx_read
+            FROM pg_statio_all_indexes
+            """
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.debug("pg_statio_all_indexes 查询失败: %s", e)
+        return
+    if row is None:
+        return
+
+    idx_hit, idx_read = _flt(row["idx_hit"]), _flt(row["idx_read"])
+    # 分母为 0（刚启动、索引还没被访问）时不输出，绝不补 0 算成 100%/0%
+    ratio = _ratio(idx_hit, None if idx_hit is None or idx_read is None else idx_hit + idx_read)
+    if ratio is not None:
+        values["dbm_pg_index_hit_ratio"] = ratio
 
 
 # ── 会话与锁 ────────────────────────────────────────────────────────────
@@ -229,8 +263,15 @@ async def _collect_activity(values: Dict[SeriesKey, float], conn: Any) -> None:
         logger.debug("pg_locks 查询失败: %s", e)
 
 
-# ── 参数：max_connections / 慢查询阈值 / 是否在恢复中 ─────────────────────
-async def _collect_settings(values: Dict[SeriesKey, float], conn: Any) -> None:
+# ── 参数：max_connections / 慢查询阈值 / uptime ───────────────────────────
+async def _collect_settings(values: Dict[SeriesKey, float], conn: Any) -> float:
+    """返回本实例的「慢查询」阈值（毫秒），供 `_collect_statements` 使用。
+
+    用库自己的 `log_min_duration_statement`：DBA 在库里调过阈值，监控却按写死的
+    1000ms 统计，两边口径不一致时「DBA 说慢查询很多、监控说没有」就会互相扯皮。
+    `-1`（不记录）与 `0`（记录全部）都不是有意义的慢阈值，回退默认值。
+    """
+    slow_ms = _DEFAULT_SLOW_MS
     try:
         rows = await conn.fetch(
             "SELECT name, setting FROM pg_settings "
@@ -239,11 +280,30 @@ async def _collect_settings(values: Dict[SeriesKey, float], conn: Any) -> None:
         cfg = {r["name"]: r["setting"] for r in rows}
     except Exception as e:  # noqa: BLE001
         logger.debug("pg_settings 查询失败: %s", e)
-        return
+        cfg = {}
 
     limit = _flt(cfg.get("max_connections"))
     if limit is not None:
         values["dbm_connections_limit"] = limit
+
+    configured = _flt(cfg.get("log_min_duration_statement"))
+    if configured is not None and configured > 0:
+        slow_ms = configured
+
+    # uptime：PG 没有 MySQL 的 Uptime 状态变量，只能从 postmaster 启动时间倒推。
+    # 它的用途是「刚重启过」的判据 —— 重启后所有计数器归零，速率类指标会失真，
+    # 没有这个信号就分不清「QPS 掉到 0」是业务停了还是实例刚重启。
+    try:
+        up = await conn.fetchval(
+            "SELECT EXTRACT(EPOCH FROM now() - pg_postmaster_start_time())::float8"
+        )
+        v = _flt(up)
+        if v is not None:
+            values["dbm_uptime_seconds"] = max(v, 0.0)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("pg_postmaster_start_time 查询失败: %s", e)
+
+    return slow_ms
 
 
 # ── pg_stat_statements：QPS 与慢查询（可选扩展） ──────────────────────────
@@ -266,7 +326,7 @@ async def _pgss_ready(conn: Any, instance_id: int) -> bool:
 
 
 async def _collect_statements(values: Dict[SeriesKey, float], conn: Any,
-                              instance_id: int) -> None:
+                              instance_id: int, slow_ms: float = _DEFAULT_SLOW_MS) -> None:
     if not await _pgss_ready(conn, instance_id):
         return
     try:
@@ -277,7 +337,7 @@ async def _collect_statements(values: Dict[SeriesKey, float], conn: Any,
                    COALESCE(SUM(total_exec_time), 0)::float8 AS total_ms
             FROM pg_stat_statements
             """,
-            _DEFAULT_SLOW_MS,
+            slow_ms,
         )
     except Exception as e:  # noqa: BLE001  扩展未 preload 时这里会报错，直接跳过
         logger.debug("pg_stat_statements 查询失败（可能未 preload）: %s", e)

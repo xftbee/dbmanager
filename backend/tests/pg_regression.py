@@ -73,8 +73,11 @@ def section(title: str) -> None:
 class FakeConn:
     def __init__(self, db_row=None, act_row=None, settings=None, locks=0,
                  xid=0, wal=None, in_recovery=False, repl=None, standby=None,
-                 db_size=0, data_dir=None, pgss=None, pgss_ok=False):
+                 db_size=0, data_dir=None, pgss=None, pgss_ok=False,
+                 idx_row=None, uptime=0.0):
         self.db_row = db_row
+        self.idx_row = idx_row
+        self.uptime = uptime
         self.act_row = act_row
         self.settings = settings or {}
         self.locks = locks
@@ -94,6 +97,8 @@ class FakeConn:
         s = " ".join(sql.split())
         if "pg_stat_database" in s and "xact_commit" in s:
             return self.db_row
+        if "pg_statio_all_indexes" in s:
+            return self.idx_row
         if "pg_stat_activity" in s:
             return self.act_row
         if "pg_stat_replication" in s:
@@ -120,6 +125,8 @@ class FakeConn:
             if self.wal is None:
                 raise RuntimeError('relation "pg_stat_wal" does not exist')
             return self.wal
+        if "pg_postmaster_start_time" in s:
+            return self.uptime
         if "pg_database_size" in s:
             return self.db_size
         if "data_directory" in s:
@@ -139,11 +146,19 @@ class FakeConn:
         return None
 
 
-def _db_row(commit=1000, rollback=10, hit=900, read=100, idx_hit=400,
-            idx_read=100, temp=1024, deadlocks=0):
+def _db_row(commit=1000, rollback=10, hit=900, read=100, temp=1024, deadlocks=0):
+    """pg_stat_database 聚合行 —— 注意这里**没有** idx_blks_*。
+
+    真机上 `pg_stat_database` 没有 `idx_blks_hit` 列，索引命中率来自
+    `pg_statio_all_indexes`；如果假连接把两类字段塞进同一行，就永远测不出
+    「SQL 写错视图」这类问题（2026-11-24 就是这么漏到真机上才发现的）。
+    """
     return {"commit": commit, "rollback": rollback, "hit": hit, "read": read,
-            "idx_hit": idx_hit, "idx_read": idx_read, "temp_bytes": temp,
-            "deadlocks": deadlocks}
+            "temp_bytes": temp, "deadlocks": deadlocks}
+
+
+def _idx_row(idx_hit=400, idx_read=100):
+    return {"idx_hit": idx_hit, "idx_read": idx_read}
 
 
 def _act_row(total=10, active=2, idle_in_tx=0, long_tx=0):
@@ -185,6 +200,16 @@ def test_specs() -> None:
     gap = [m for m in flat if m not in pg.EMITS and m not in platform]
     eq("目录里 PG 适用的指标都在 EMITS 中（无静默缺口）", gap, [])
 
+    # 反向自检：EMITS 里每一项都必须真的出现在采集代码里（至少出现两次：
+    # 一次在 EMITS 声明，一次在赋值处）。少了这一步，`dbm_uptime_seconds`
+    # 这种「声明了但根本没写采集代码」的指标会一直是绿的 —— 真机实测才暴露。
+    import inspect
+
+    import services.metrics.adapters.postgresql as pgmod
+    src = inspect.getsource(pgmod)
+    orphan = [n for n in pg.EMITS if src.count(f'"{n}"') < 2]
+    eq("EMITS 每一项都有采集代码（无「声明了但没采」）", orphan, [])
+
     cov = coverage("postgresql")
     eq("PG 覆盖率 100%（声明与采集一致）", cov["pct"], 100.0)
     # 云基线只建了 MySQL，PG 必须是 None 而不是 0% 或 100%
@@ -201,7 +226,7 @@ async def test_derivation() -> None:
 
     # B1 正常一行
     values = {}
-    await pgmod._collect_database(values, FakeConn(db_row=_db_row()))
+    await pgmod._collect_database(values, FakeConn(db_row=_db_row(), idx_row=_idx_row()))
     eq("upsert：commit", values.get("dbm_commit_total"), 1000.0)
     eq("upsert：rollback", values.get("dbm_rollback_total"), 10.0)
     near("rollback_ratio = 10/(1000+10)*100", values.get("dbm_rollback_ratio"), 0.99)
@@ -213,7 +238,8 @@ async def test_derivation() -> None:
     # B2 分母为 0：必须不输出，而不是输出 1.0 / 0.0
     values = {}
     await pgmod._collect_database(values, FakeConn(
-        db_row=_db_row(hit=0, read=0, idx_hit=0, idx_read=0, commit=0, rollback=0)))
+        db_row=_db_row(hit=0, read=0, commit=0, rollback=0),
+        idx_row=_idx_row(idx_hit=0, idx_read=0)))
     check("空库不输出 cache_hit_ratio（分母 0）", "dbm_cache_hit_ratio" not in values,
           f"输出成了 {values.get('dbm_cache_hit_ratio')}")
     check("空库不输出 index_hit_ratio", "dbm_pg_index_hit_ratio" not in values)
@@ -244,11 +270,46 @@ async def test_derivation() -> None:
     eq("long_transactions", values.get("dbm_pg_long_transactions"), 1.0)
     eq("lock_waits_current", values.get("dbm_lock_waits_current"), 5.0)
 
-    # B6 参数
+    # B6 参数 / uptime / 慢查询阈值
     values = {}
-    await pgmod._collect_settings(values, FakeConn(
-        settings={"max_connections": 500, "log_min_duration_statement": -1}))
+    slow_ms = await pgmod._collect_settings(values, FakeConn(
+        settings={"max_connections": 500, "log_min_duration_statement": -1}, uptime=3600))
     eq("connections_limit 来自 pg_settings", values.get("dbm_connections_limit"), 500.0)
+    near("uptime 来自 postmaster 启动时间", values.get("dbm_uptime_seconds"), 3600.0)
+    eq("log_min_duration_statement=-1（关闭日志）→ 回退默认 1000ms", slow_ms, 1000.0)
+
+    # 库自己配了阈值就跟着库走：DBA 在库里调成 200ms，监控按 1000ms 统计，
+    # 会出现「DBA 说慢查询很多、监控说没有」的口径冲突
+    values = {}
+    slow_ms = await pgmod._collect_settings(values, FakeConn(
+        settings={"max_connections": 500, "log_min_duration_statement": 200}, uptime=0))
+    eq("慢阈值跟随 log_min_duration_statement", slow_ms, 200.0)
+
+    # 0 表示「记录全部语句」，不是一个有意义的慢阈值，不能拿来当过滤条件
+    values = {}
+    slow_ms = await pgmod._collect_settings(values, FakeConn(
+        settings={"max_connections": 500, "log_min_duration_statement": 0}))
+    eq("阈值 0（记录全部）→ 回退默认", slow_ms, 1000.0)
+
+    # uptime 缺失（权限不足）时不能拖垮其他参数
+    values = {}
+    slow_ms = await pgmod._collect_settings(values, FakeConn(
+        settings={"max_connections": 500, "log_min_duration_statement": 500}, uptime=None))
+    eq("uptime 取不到时仍输出 connections_limit", values.get("dbm_connections_limit"), 500.0)
+    check("uptime 取不到时不输出 uptime", "dbm_uptime_seconds" not in values)
+    eq("uptime 缺失不影响慢阈值", slow_ms, 500.0)
+
+    # B6b SQL 写错视图的回归：索引命中率必须来自 pg_statio_all_indexes。
+    # pg_stat_database 任何版本都没有 idx_blks_* 列，写错就会整条查询报错，
+    # 一次丢掉提交/回滚/死锁/缓存命中/临时文件 5 个指标（真机踩过）
+    import inspect
+    src = inspect.getsource(pgmod)
+    db_sql = src[src.index("FROM pg_stat_database d"):][:400]
+    check("pg_stat_database 查询不含 idx_blks_*", "idx_blks" not in db_sql, db_sql[:120])
+    check("索引命中率走 pg_statio_all_indexes", "pg_statio_all_indexes" in src)
+    # datallowconn / datistemplate 属于 pg_database，不是 pg_stat_database
+    check("库过滤条件走 pg_database（不是 pg_stat_database）",
+          "JOIN pg_database" in db_sql, db_sql[:160])
 
     # B7 扩展存在但未 preload：查询抛错 → 不输出，且把可用性缓存置为 False，
     #    避免每个采集周期都打一条同样的错误日志
@@ -283,10 +344,16 @@ async def test_derivation() -> None:
     pgmod._pgss_cache.clear()
 
     class PgssConn(FakeConn):
+        last_args = ()
+
         async def fetchval(self, sql, *args):
             if "pg_extension" in sql:
                 return True
             return await super().fetchval(sql, *args)
+
+        async def fetchrow(self, sql, *args):
+            PgssConn.last_args = args
+            return await super().fetchrow(sql, *args)
 
     values = {}
     await pgmod._collect_statements(
@@ -294,6 +361,15 @@ async def test_derivation() -> None:
     eq("questions_total = sum(calls)", values.get("dbm_questions_total"), 1000.0)
     eq("slow_queries_total", values.get("dbm_slow_queries_total"), 5.0)
     near("slow_query_ratio = 5/1000*100", values.get("dbm_slow_query_ratio"), 0.5)
+    eq("默认慢阈值随查询下发", PgssConn.last_args, (1000.0,))
+
+    # 库自己配了阈值时要真的传到 SQL 参数里（只改返回值不传参 = 没生效）
+    pgmod._pgss_cache.clear()
+    values = {}
+    await pgmod._collect_statements(
+        values, PgssConn(pgss_ok=True, pgss={"calls": 10, "slow": 1, "total_ms": 900}), 1002,
+        slow_ms=200.0)
+    eq("自定义慢阈值传到查询参数", PgssConn.last_args, (200.0,))
 
     # B9 主库无下游：不输出延迟（而不是 0）
     values = {}
