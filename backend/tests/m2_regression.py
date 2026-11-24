@@ -149,12 +149,25 @@ def test_applicability_text() -> None:
 
     section("B 不适用 / 未采集 文案区分")
 
-    h = _pack(1, "pg", "postgresql", {}, True)
+    # 「不适用」的判定标准是**该库类型语义上有没有这个概念**，不是「我们有没有采」。
+    # M3 之后 PG 已有 pg_locks 行锁等待，所以 PG 不再是「不适用」的例子；
+    # 这里用 MongoDB（文档库，没有 SQL 行锁）作为真正的反例。
+    h = _pack(1, "mongo", "mongodb", {}, True)
     by = {d["key"]: d for d in h["dimensions"]}
     lock = by["lock_waits"]
-    check("PG 无 InnoDB 行锁 → applicable=False", lock["applicable"] is False,
+    check("MongoDB 无 SQL 行锁 → applicable=False", lock["applicable"] is False,
           f"reason={lock['reason']}")
-    check("PG 行锁维度文案含「不适用」", "不适用" in lock["reason"], lock["reason"])
+    check("MongoDB 行锁维度文案含「不适用」", "不适用" in lock["reason"], lock["reason"])
+
+    # M3 起 PG 的五维全部适用（PG 有连接、慢查询、行锁、磁盘、复制），
+    # 缺数据只能是「尚未采集」而不是「不该有」
+    h = _pack(1.5, "pg", "postgresql", {}, True)
+    by = {d["key"]: d for d in h["dimensions"]}
+    check("PG 五维全部 applicable（M3 已接入）",
+          all(d["applicable"] for d in h["dimensions"]),
+          [(d["key"], d["applicable"]) for d in h["dimensions"]])
+    check("PG 未覆盖原因是「尚未采集」而非「不适用」",
+          "尚未采集" in by["lock_waits"]["reason"], by["lock_waits"]["reason"])
 
     h = _pack(2, "mysql", "mysql", {}, True)
     by = {d["key"]: d for d in h["dimensions"]}

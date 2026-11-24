@@ -13,7 +13,7 @@
 | Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
 | Node | 22.x |
 | 后端 API 路由 | 224 条 /api/v1（31 个 endpoint 模块）+ /metrics + /api/health |
-| Service 服务 | 58 个文件（含 metrics/ 指标框架 10 个） |
+| Service 服务 | 59 个文件（含 metrics/ 指标框架 12 个） |
 | ORM 模型 | 37 张表（21 个模型文件） |
 | Pydantic Schema | 15 个文件 |
 | 前端页面 | 44 个页面（49 个 .vue：views 44 + components 4 + App.vue） |
@@ -113,7 +113,7 @@ npm run build        # 构建到 dist/
 
 ```bash
 cd dbmanager/backend && source venv/bin/activate
-python tests/run_all.py            # 十三个套件，约 32s（详见「踩坑记录」第 17 条）
+python tests/run_all.py            # 十四个套件，约 31s（详见「踩坑记录」第 17 条）
 
 # 一次性启用 pre-push 钩子（新克隆必做，钩子文件本身随仓库分发）
 git config core.hooksPath .githooks
@@ -155,7 +155,7 @@ curl http://localhost:8000/api/health
 │      │                                                    │
 │  api/v1/endpoints/ (31 模块, 224 路由)                    │
 │      │                                                    │
-│  services/ (51 服务 + metrics/ 指标框架)                        │
+│  services/ (59 服务 + metrics/ 指标框架)                        │
 │      │                                                    │
 │  models/ (16 文件, 32 张 ORM 表)                          │
 │      │                                                    │
@@ -1576,6 +1576,19 @@ loading.value = false    // 画完才关 loading
 并且图表初始化失败时不要只 `return`，至少在 dev 下 `console.warn`，
 否则「容器不存在」和「没有数据」永远分不清。
 
+### 29. PG 备库「延迟 3 小时」多半是假象
+
+PostgreSQL 备库的延迟秒数来自 `now() - pg_last_xact_replay_timestamp()`。这个函数返回的是
+**最后一次应用事务的时间**，不是「落后多久」。备库空闲（业务低峰、只读实例没流量）时它
+可能停在几小时前，直接相减就会报「延迟 10800 秒」，而 `pg_wal_lsn_diff(receive, replay)` 是 0
+—— 数据其实是完全同步的。
+
+所以 M3 的判定是：**字节差为 0 时延迟归 0**，字节差才是真相。反过来，只看秒数也会漏掉
+「积压了几百 MB 但刚好没有新事务」的情况。
+
+另外 `pg_stat_wal` 是 PG14 才有的视图，PG13 上查它会直接报 `relation does not exist`。
+按版本探测而不是按版本号猜：查一次、失败就跳过，跨版本都能跑。
+
 ---
 
-*最后更新：2026-11-24（M2 完成）*
+*最后更新：2026-11-24（M3 完成）*

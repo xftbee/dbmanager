@@ -125,7 +125,7 @@ def test_registry() -> None:
     check("未知类别会被拒绝", cat_rejected)
 
     # adapter EMITS 与注册表双向一致
-    for db_type in ("mysql", "oceanbase", "tidb", "starrocks", "doris"):
+    for db_type in ("mysql", "oceanbase", "tidb", "starrocks", "doris", "postgresql"):
         adapter = adapter_for(db_type)
         if adapter is None:
             check(f"{db_type} 有 adapter", False)
@@ -135,7 +135,10 @@ def test_registry() -> None:
         unsupported = [n for n in adapter.EMITS if not get(n).supports(adapter.db_type)]
         eq(f"{db_type}: EMITS 均声明支持该库类型", unsupported, [])
 
-    check("postgresql adapter 未实现时返回 None 而非抛错", adapter_for("postgresql") is None)
+    # M3 起 PG 已接入；Oracle / MongoDB 仍未实现，必须返回 None 而不是抛 ImportError，
+    # 否则目录页与 /metrics 会整批 500
+    check("postgresql adapter 已实现（M3）", adapter_for("postgresql") is not None)
+    check("未实现的库类型返回 None 而非抛错", adapter_for("oracle") is None)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -164,8 +167,12 @@ def test_catalog() -> None:
     pg_business = [m for m in pg_flat if not m["name"].startswith("dbm_host_")
                    and m["name"] not in ("dbm_up", "dbm_scrape_duration_seconds",
                                          "dbm_exporter_errors_total")]
-    check("PG 业务指标全部标记为未采集", all(not m["collected"] for m in pg_business),
-          [m["name"] for m in pg_business if m["collected"]][:5])
+    # M3 起 PG 已接入：语义适用且 adapter 声明会输出的，必须都标成已采集；
+    # 不在这份 EMITS 里的（如 MySQL 专属的 tmp_disk_pct 之类）不该出现在 PG 目录。
+    pg_emits = set(adapter_for("postgresql").EMITS)
+    check("PG 业务指标全部标记为已采集",
+          all(m["collected"] for m in pg_business if m["name"] in pg_emits),
+          [m["name"] for m in pg_business if m["name"] in pg_emits and not m["collected"]][:5])
     check("PG 平台指标标记为已采集",
           all(m["collected"] for m in pg_flat if m not in pg_business))
     check("PG 目录含连接指标", any(m["name"] == "dbm_connections_current" for m in pg_flat))
@@ -226,8 +233,10 @@ def test_coverage() -> None:
     eq("by_layer 分母合计 == applicable", layer_sum, cov["applicable"])
 
     pg = coverage("postgresql")
-    eq("PG 已采集 0 项", pg["collected"], 0)
-    eq("PG 覆盖率 0", pg["pct"], 0.0)
+    # M3：PG adapter 的 EMITS 数量即「已采集」，不再恒为 0
+    eq("PG 已采集数 == adapter EMITS 数", pg["collected"],
+       len(adapter_for("postgresql").EMITS))
+    check("PG 覆盖率 = 已采集 / 语义适用（不再是 0）", pg["pct"] > 0, f"{pg['pct']}")
     # M1 起对齐率的分母是**外部基准清单**（阿里云 RDS），PG 还没建基准。
     # 没建基准不等于「全部对齐」，所以必须是 None 而不是 100%/0%：
     # 把「没测」显示成一个数字，是这个项目一开始就在修的那类错。

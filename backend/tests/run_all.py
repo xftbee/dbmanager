@@ -187,6 +187,14 @@ def build_suites(full: bool) -> List[Dict]:
             "timeout": 300,
         },
         {
+            "name": "pg",
+            "title": "PostgreSQL 采集（声明/折算/边界/目录过滤）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "pg_regression.py")],
+            "needs": ["mysql"],
+            "timeout": 300,
+        },
+        {
             "name": "m2",
             "title": "健康分分母 + 规则模板（覆盖度/磁盘口径/幂等）",
             "layer": "L2",

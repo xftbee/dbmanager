@@ -103,12 +103,12 @@ def adapter_for(db_type: Optional[str]):
 
         return MySQLAdapter
     if key == "postgresql":
-        # M3 之前该模块不存在。catalog 要能正常工作（PG 指标显示「待接入」），
-        # 所以这里捕获 ImportError 而不是让目录页 500。
+        # M3 起已实现。保留 ImportError 捕获：漏装 asyncpg 时目录页要能降级为
+        # 「待接入」，而不是让 /metrics 与目录页整批 500。
         try:
             from services.metrics.adapters.postgresql import PostgreSQLAdapter
         except ImportError:
-            logger.debug("PostgreSQL adapter 尚未实现")
+            logger.warning("PostgreSQL adapter 导入失败（检查 asyncpg 是否安装）")
             return None
         return PostgreSQLAdapter
     # OceanBase 目前复用 MySQL 协议采集（M4 换成独立 adapter：

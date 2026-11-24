@@ -395,6 +395,63 @@ TREND_METRICS: Dict[str, Dict[str, Any]] = {
         "spec": "dbm_host_disk_io_read_bytes_per_sec",
         "category": "resource",
     },
+    # ── PostgreSQL 原生（M3）：只有 PG 才有的失效模式 ─────────────────────
+    "pg_xid_age": {
+        "promql": 'dbm_pg_xid_age{{instance_id="{iid}"}}',
+        "unit": "xid",
+        "title": "事务ID年龄（回卷风险）",
+        "spec": "dbm_pg_xid_age",
+        "category": "transaction",
+        "note": "超过 10 亿必须安排 VACUUM FREEZE；接近 20 亿 PG 会直接拒绝写入，是停库级故障",
+    },
+    "pg_idle_in_transaction": {
+        "promql": 'dbm_pg_idle_in_transaction{{instance_id="{iid}"}}',
+        "unit": "个",
+        "title": "空闲事务会话数",
+        "spec": "dbm_pg_idle_in_transaction",
+        "category": "lock",
+        "note": "持续 > 0 会阻塞 autovacuum 回收死元组，最终表现为表膨胀与磁盘暴涨",
+    },
+    "pg_long_transactions": {
+        "promql": 'dbm_pg_long_transactions{{instance_id="{iid}"}}',
+        "unit": "个",
+        "title": "长事务数（>5 分钟）",
+        "spec": "dbm_pg_long_transactions",
+        "category": "transaction",
+        "note": "长事务持有 snapshot；DDL 被它阻塞时表现为「ALTER 卡住」，实际在等锁",
+    },
+    "pg_wal_rate": {
+        "promql": 'rate(dbm_pg_wal_bytes_total{{instance_id="{iid}"}}[5m])',
+        "unit": "B/s",
+        "title": "WAL 生成速率",
+        "spec": "dbm_pg_wal_bytes_total",
+        "category": "transaction",
+        "note": "突增多为大批量写入或 autovacuum 全表扫描；PG13 及以下没有该指标",
+    },
+    "pg_temp_rate": {
+        "promql": 'rate(dbm_pg_temp_bytes_total{{instance_id="{iid}"}}[5m])',
+        "unit": "B/s",
+        "title": "临时文件写入速率",
+        "spec": "dbm_pg_temp_bytes_total",
+        "category": "capacity",
+        "note": "持续不为 0 说明 work_mem 不足导致排序/哈希落盘，是磁盘打满的常见原因",
+    },
+    "pg_index_hit_ratio": {
+        "promql": 'dbm_pg_index_hit_ratio{{instance_id="{iid}"}}',
+        "unit": "ratio",
+        "title": "索引缓存命中率",
+        "spec": "dbm_pg_index_hit_ratio",
+        "category": "cache",
+        "note": "与表缓存命中率分开看：索引命中率骤降多为新增索引未预热或 shared_buffers 偏小",
+    },
+    "pg_repl_lag_bytes": {
+        "promql": 'dbm_pg_repl_lag_bytes{{instance_id="{iid}"}}',
+        "unit": "bytes",
+        "title": "复制延迟（WAL 字节）",
+        "spec": "dbm_pg_repl_lag_bytes",
+        "category": "replication",
+        "note": "比「延迟秒数」更准：秒数是瞬时采样，字节差反映真实积压",
+    },
 }
 
 #: 宿主机指标只在实例与采集器同机时才有数据。趋势下拉里单独分组并标注，

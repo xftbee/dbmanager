@@ -32,7 +32,7 @@ CANONICAL_METRICS = (
         unit="s",
         kind="gauge",
         help="数据库已运行时长（秒）",
-        db_types=SQL_LIKE,
+        db_types=SQL_LIKE + ("postgresql",),
         cloud_name="运行时长",
         note="变小说明实例重启过；短时间反复重置是「自动重启」类故障的核心判据",
     ),
@@ -53,7 +53,7 @@ CANONICAL_METRICS = (
         unit="count",
         kind="gauge",
         help="当前活跃（执行中）线程数",
-        db_types=("mysql", "tidb", "oceanbase", "starrocks", "doris"),
+        db_types=("mysql", "tidb", "oceanbase", "starrocks", "doris", "postgresql"),
         cloud_name="活跃连接数",
         note="MySQL 的 Threads_running；含被阻塞的线程，不是「正在跑 CPU」的线程数",
     ),
@@ -85,9 +85,11 @@ CANONICAL_METRICS = (
         unit="count",
         kind="counter",
         help="累计查询请求数",
-        db_types=SQL_LIKE,
+        db_types=SQL_LIKE + ("postgresql",),
         cloud_name="QPS",
-        note="MySQL 的 Questions（不含 COM_PING 等内部命令）；下游用 rate() 换算 QPS",
+        note="MySQL 的 Questions（不含 COM_PING 等内部命令）；PostgreSQL 取 "
+             "pg_stat_statements.calls —— 未装该扩展时不输出，而不是拿别的计数冒充 QPS。"
+             "下游用 rate() 换算 QPS",
     ),
     MetricSpec(
         name="dbm_slow_queries_total",
@@ -96,7 +98,7 @@ CANONICAL_METRICS = (
         unit="count",
         kind="counter",
         help="累计慢查询数",
-        db_types=SQL_LIKE,
+        db_types=SQL_LIKE + ("postgresql",),
         cloud_name="慢查询数",
         note="依赖 slow_query_log + long_query_time 配置；未开启时恒为 0，不能据此认为无慢查询",
     ),
@@ -107,7 +109,7 @@ CANONICAL_METRICS = (
         unit="count",
         kind="gauge",
         help="当前行锁等待数",
-        db_types=("mysql", "tidb", "oceanbase"),
+        db_types=("mysql", "tidb", "oceanbase", "postgresql"),
         cloud_name="InnoDB行锁等待次数",
         note="Innodb_row_lock_current_waits 是瞬时值；累计次数与等待时长见 M1 的 lock_waits_total / lock_wait_seconds",
     ),
@@ -202,7 +204,7 @@ CANONICAL_METRICS = (
         unit="count",
         kind="counter",
         help="累计提交事务数",
-        db_types=SQL_LIKE,
+        db_types=SQL_LIKE + ("postgresql",),
         cloud_name="TPS",
         note="`rate(commit_total) + rate(rollback_total)` 才是 TPS。"
              "只看 commit 会把「大量回滚」误判成业务量低",
@@ -214,7 +216,7 @@ CANONICAL_METRICS = (
         unit="count",
         kind="counter",
         help="累计回滚事务数",
-        db_types=SQL_LIKE,
+        db_types=SQL_LIKE + ("postgresql",),
         cloud_name="TPS",
         note="与 commit_total 共享同一云监控项，对齐率统计按监控项去重不会重复计数",
     ),
@@ -272,7 +274,7 @@ CANONICAL_METRICS = (
         unit="ratio",
         kind="gauge",
         help="慢查询占比（0-1）",
-        db_types=SQL_LIKE,
+        db_types=SQL_LIKE + ("postgresql",),
         derived=True,
         cloud_name="慢SQL占比",
         note="Slow_queries / Questions。slow_query_log 关闭时分子恒为 0，"
@@ -286,11 +288,13 @@ CANONICAL_METRICS = (
         unit="ratio",
         kind="gauge",
         help="缓存命中率（0-1）",
-        db_types=("mysql",),
+        db_types=("mysql", "postgresql"),
         derived=True,
         cloud_name="InnoDB缓冲池命中率",
-        note="标准名。与历史指标 dbm_innodb_buffer_pool_hit_ratio 同值并存一个版本，"
-             "前端与健康分迁移完成后旧名下线",
+        note="标准名。MySQL 取 InnoDB 缓冲池命中率（与历史指标 "
+             "dbm_innodb_buffer_pool_hit_ratio 同值并存一个版本，迁移完成后旧名下线）；"
+             "PostgreSQL 取 shared_buffers 命中率 blks_hit/(blks_hit+blks_read)。"
+             "两者都是「逻辑读命中内存的比例」，可跨库比较",
     ),
     MetricSpec(
         name="dbm_cache_dirty_pct",
@@ -387,9 +391,10 @@ CANONICAL_METRICS = (
         unit="count",
         kind="counter",
         help="累计死锁次数",
-        db_types=("mysql", "tidb", "oceanbase"),
+        db_types=("mysql", "tidb", "oceanbase", "postgresql"),
         cloud_name="死锁次数",
-        note="正常应为 0；非 0 说明业务存在交叉更新顺序，改 SQL 比调参有效",
+        note="正常应为 0；非 0 说明业务存在交叉更新顺序，改 SQL 比调参有效。"
+             "MySQL 取 Innodb_deadlocks，PostgreSQL 取 pg_stat_database.deadlocks（按库求和）",
     ),
     MetricSpec(
         name="dbm_log_waits_total",
@@ -410,7 +415,7 @@ CANONICAL_METRICS = (
         unit="ratio",
         kind="gauge",
         help="事务回滚率（0-1）",
-        db_types=SQL_LIKE,
+        db_types=SQL_LIKE + ("postgresql",),
         derived=True,
         cloud_name="事务回滚率",
         note="rollback / (commit + rollback)。死锁与唯一键冲突都会推高它",
@@ -423,7 +428,7 @@ CANONICAL_METRICS = (
         unit="bool",
         kind="gauge",
         help="复制线程是否运行（1=运行）",
-        db_types=SQL_LIKE,
+        db_types=SQL_LIKE + ("postgresql",),
         labels=("thread",),
         cloud_name="复制线程状态",
         note="thread=io/sql。主库不输出该 series；"

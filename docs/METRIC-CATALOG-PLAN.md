@@ -19,7 +19,7 @@
 | M0 指标框架 | ✅ 2026-11-23 | 23 项指标声明 / 4 个目录 API / 77 项回归 / `/metrics` 输出零变更 |
 | M1 MySQL 对齐 | ✅ 2026-11-24 | 59 项指标（24 标准新增 + 12 原生）/ **云厂商对齐 40/43 = 93.0%** / 47 项真实出数 / 128 项回归 |
 | M2 前端与消费侧 | ✅ 2026-11-24 | 指标目录页 + 健康分覆盖度改造 + 规则模板落库（MySQL 18 / PG 14 / OB 10 / Oracle 13）/ 74 项新回归 |
-| M3 PostgreSQL | 待开工 | 语义适用 15 项，已采集 0 项 |
+| M3 PostgreSQL | ✅ 2026-11-24 | 35 项语义适用 / 24 项已采集（7 项 PG 原生）/ 覆盖率 100% / 78 项回归 |
 | M4 OceanBase | 待开工 | — |
 | M5 Oracle | 待开工 | — |
 
@@ -317,6 +317,44 @@ Oracle 指标全部是 `dbm_ora_*` 原生指标 + 少量映射到标准层（连
 
 ---
 
+## 八之二、PostgreSQL 接入（M3）✅ 已完成
+
+### 采集能力
+
+| 层 | 指标 | 来源 |
+|---|---|---|
+| 标准层（13） | uptime / 连接数 / 活跃连接 / 最大连接 / QPS / 慢查询数 / 慢SQL占比 / 提交 / 回滚 / 回滚率 / 缓存命中率 / 死锁 / 行锁等待 / 主备延迟 / 复制线程 / 数据量 / 磁盘使用率 | `pg_stat_database`、`pg_stat_activity`、`pg_locks`、`pg_settings`、`pg_stat_replication` |
+| PG 原生层（7） | 事务ID年龄 / 空闲事务 / 长事务 / WAL 生成量 / 临时文件写入 / 索引缓存命中率 / 复制延迟（字节） | `pg_database`、`pg_stat_activity`、`pg_stat_wal`、`pg_stat_database` |
+
+**QPS 与慢查询只在 `pg_stat_statements` 可用时输出**。该扩展需要
+`shared_preload_libraries` + `CREATE EXTENSION`，云上常被关闭；没有就**不输出**，
+不用 `tup_returned` 之类的行数冒充「查询数」——那会让 QPS 曲线看着正常但量纲全错。
+
+### PG 独有的三个失效模式（MySQL 没有）
+
+1. **事务 ID 回卷**：PG 用 32 位 xid，累计约 20 亿次写事务后必须 VACUUM FREEZE，
+   否则数据库**停止接受写入**。`dbm_pg_xid_age` 是 PG 最该盯的单一指标。
+2. **空闲事务**：`idle in transaction` 会话长期持有 snapshot，阻塞 autovacuum 回收死元组
+   → 表膨胀 → 磁盘暴涨。MySQL 的 `SHOW PROCESSLIST` 里没有等价状态。
+3. **WAL 字节积压**：比「延迟秒数」准确 —— 秒数是瞬时采样，字节差反映真实积压。
+
+### 已修的坑
+
+- `blks_hit=0, blks_read=0`（刚启动无访问）时分母为 0：**不输出**而不是输出 1.0/0.0。
+  这正是 M1 在 StarRocks 上踩过的坑（命中率恒 100%），PG 上同样存在。
+- 备库长时间无新事务时 `pg_last_xact_replay_timestamp()` 是「很久以前」，
+  直接算会报「延迟 3 小时」；**字节差为 0 时延迟归 0**。
+- `pg_stat_wal` 在 PG13 及以下不存在 → 捕获后跳过，不影响其他指标。
+- `pg_stat_statements` 未 preload 时查询报错 → 标记不可用并缓存 5 分钟，避免日志刷屏。
+
+### 回归
+
+`tests/pg_regression.py` 78 项：声明一致性（EMITS ↔ 注册表 ↔ 目录无静默缺口）、
+12 组折算边界（假连接精确构造分母为 0 / NULL / 查询报错 / 备库空闲）、HTTP 三接口、
+真机可选（未配 `DBM_PG_HOST` 时显式 SKIP，不算通过）。
+
+---
+
 ## 九、里程碑与验收
 
 | 阶段 | 内容 | 改动面 | 验收 |
@@ -324,7 +362,7 @@ Oracle 指标全部是 `dbm_ora_*` 原生指标 + 少量映射到标准层（连
 | **M0** | MetricSpec + registry + adapter 骨架，现有 23 指标平移 | 后端 4 文件新增、1 文件改写 | `/metrics` 输出与改造前一致；10 套自测全绿 |
 | **M1** | MySQL 对齐云厂商：24 标准 + 12 原生；趋势指标 15 → 36 项且按库类型下发 | 后端 adapter + TREND_METRICS + `/metrics/trends` + 前端动态下拉 | 真实实例 47 项出数；新增回归 51 项；云对齐 93.0% |
 | **M2** | 指标目录页 + 动态趋势图 + 健康分改造 + 规则模板落库 | 前端 3 页 + 后端 catalog/live/模板 6 条路由 | ✅ 非 MySQL 实例不再出现空图；健康分显式「已覆盖 4/5 维」；MySQL 实例一键写入 18 条规则 |
-| **M3** | PostgreSQL adapter | 后端 adapter + 前端类型适配 | 本地 PG 实例出数；PG 回归套件 |
+| **M3** | PostgreSQL adapter + 7 项 PG 原生指标 | 后端 adapter + specs + 趋势 7 项 | ✅ 24 项采集声明；78 项回归（含 30 项折算边界）；真机连通性待远程实例验证 |
 | **M4** | OceanBase adapter（租户维度） | 后端 adapter（视图最多） | 合并/租户/副本指标出数 |
 | **M5** | Oracle：executor + 前端类型 + adapter | 新增驱动依赖 + 3 处 | 连上真实 Oracle 出数；回归套件 |
 
