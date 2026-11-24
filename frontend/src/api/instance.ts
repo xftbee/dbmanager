@@ -95,19 +95,36 @@ export const instanceApi = {
 }
 
 export interface HealthDimension {
+  key: string
   name: string
+  /** 原始权重（模板里配的），未覆盖维度也保留，便于解释「为什么这维是 0%」 */
+  raw_weight: number
+  /** 归一化后的权重：只按已覆盖维度的权重和折算，未覆盖维度为 0 */
   weight: number
-  score: number
+  /** null = 未覆盖（无数据），不是 0 分 */
+  score: number | null
+  covered: boolean
+  /** false = 该库类型根本没有这个概念（如 PG 无 InnoDB 行锁） */
+  applicable: boolean
   reason: string
+  note: string
 }
 
 export interface InstanceHealth {
   instance_id: number
   instance_name: string
+  db_type?: string | null
   score: number | null
   level: 'good' | 'warn' | 'critical' | 'unknown'
   available: boolean
   dimensions: HealthDimension[]
+  /** 已覆盖维度数 */
+  covered_dimensions: number
+  total_dimensions: number
+  /** 覆盖度：已覆盖权重 / 总权重。60 分@1/5 与 60 分@5/5 不是同一个结论 */
+  coverage_ratio: number
+  uncovered: { key: string; name: string; reason: string; applicable: boolean }[]
+  reason?: string
   computed_at: number
 }
 

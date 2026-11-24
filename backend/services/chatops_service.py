@@ -273,9 +273,18 @@ class ChatOpsService:
                 lines.append("暂无健康分数据（采集未运行或指标库不可用）。")
             return "\n".join(lines)
 
-        h = await compute_health(inst.id, inst.name)
-        lines = [f"【{inst.name}】健康分 {h.get('score')}（{h.get('level')}）"]
+        h = await compute_health(inst.id, inst.name, getattr(inst, "db_type", None))
+        covered = h.get("covered_dimensions") or 0
+        total = h.get("total_dimensions") or 0
+        lines = [
+            f"【{inst.name}】健康分 {h.get('score')}（{h.get('level')}）"
+            f"，覆盖 {covered}/{total} 维"
+        ]
         for d in h.get("dimensions", []):
+            if d.get("covered") is False:
+                # 未覆盖维度不进分母，不能按 0 分读成「有问题」
+                lines.append(f"➖ {d.get('name')}：未覆盖 — {d.get('reason')}")
+                continue
             mark = "✅" if (d.get("score") or 0) >= 100 else "⚠️"
             lines.append(f"{mark} {d.get('name')}：{d.get('score')} 分 — {d.get('reason')}")
         return "\n".join(lines)

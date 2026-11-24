@@ -1,109 +1,217 @@
-"""
-实例健康分（0-100）
+"""实例健康分（0-100）
 
 数据源：VictoriaMetrics 中最近一次采集的 dbm_* 指标（即时查询），
 不直连目标数据库 —— 健康分是"旁路轻量计算"，批量接口对多实例友好。
 
-5 维度加权（与 AIOPS-DEV-PLAN.md 一致）：
-    连接数使用率 25% / 慢查询 20% / 锁等待 20% / 磁盘 20% / 复制延迟 15%
+## M2 修正：分母只算「有数据」的维度
+
+改造前 5 维固定加权，任何一个维度取不到数就按 100 分计入：
+
+    某个 PG 实例只有 dbm_up，其余 4 维全空 → 得分 100，显示「健康」。
+
+这不是「乐观」而是**错误**：它把「没测」当成了「没问题」。更糟的是它让
+「补采集」失去收益 —— 采了指标分数不变，没人有动力去接 PG adapter。
+
+现在的口径：
+
+    得分 = Σ(维度得分 × 原始权重) / Σ(已覆盖维度的原始权重)
+
+未覆盖维度 `covered=false`、`score=null`，不进分子也不进分母，并在
+`uncovered` 里列出原因，前端灰显。`coverage_ratio` 告诉读者这个分数
+是在多少覆盖面上得出的 —— 60 分（1/5 维覆盖）和 60 分（5/5 维覆盖）
+不是同一个结论，界面必须能区分。
+
+## 磁盘口径修正
+
+改造前用 `dbm_disk_used_bytes`（用户库数据量绝对值）按 10GB/20GB 打分，
+这和云厂商的「磁盘使用率」是两件事：2GB 的小库磁盘满到 99% 也满分，
+50GB 但磁盘还剩 80% 的大库反而扣分。M1 已采集 `dbm_disk_used_pct`
+（数据目录所在磁盘使用率），M2 起健康分只认使用率，70% 预警 / 90% 危险。
+
+使用率只在「实例与采集器同机」时可得；远程实例该维度未覆盖，
+不计分而不是拿无关数字凑数。
 
 分级：score >= 85 绿(good) / 70-84 黄(warn) / < 70 红(critical)
 """
 import logging
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from services.vm_client import VMClient
+from services.vm_client import VMClient, VMClientError
 
 logger = logging.getLogger(__name__)
 
 # 指标即时查询在 VM 侧有 5s latencyOffset，取最近 30s 内的最新点
 _LOOKBACK = "30s"
 
-WEIGHTS = {
-    "connections": 0.25,
-    "slow_queries": 0.20,
-    "lock_waits": 0.20,
-    "disk": 0.20,
-    "replication": 0.15,
-}
+#: 磁盘使用率阈值（%）。与阿里云 RDS 告警推荐值一致。
+DISK_WARN_PCT = 70.0
+DISK_CRIT_PCT = 90.0
+
+#: 维度声明。
+#:
+#: `weight` 是原始权重，最后按「已覆盖维度的权重和」归一化；`requires` 是该维度
+#: 评分所需的最小指标集合，缺任何一个即视为未覆盖（例如没有 max_connections 就
+#: 算不出连接使用率，返回「连接数 2000 个」而不给分比给个假分数更有用）。
+DIMENSIONS: Tuple[Dict[str, Any], ...] = (
+    {
+        "key": "connections",
+        "name": "连接数",
+        "weight": 0.25,
+        "requires": ("dbm_connections_current", "dbm_connections_limit"),
+        "note": "连接使用率 = 当前连接 / max_connections",
+    },
+    {
+        "key": "slow_queries",
+        "name": "慢查询",
+        "weight": 0.20,
+        "requires": ("dbm_slow_queries_total",),
+        "note": "近 5 分钟慢查询速率；Slow_queries 计数器差分",
+    },
+    {
+        "key": "lock_waits",
+        "name": "锁等待",
+        "weight": 0.20,
+        "requires": ("dbm_lock_waits_current",),
+        "note": "InnoDB 行锁当前等待数",
+    },
+    {
+        "key": "disk",
+        "name": "磁盘",
+        "weight": 0.20,
+        "requires": ("dbm_disk_used_pct",),
+        "note": "数据目录所在磁盘使用率（仅同机实例可得）",
+    },
+    {
+        "key": "replication",
+        "name": "复制",
+        "weight": 0.15,
+        "requires": ("dbm_replication_delay_seconds",),
+        "note": "主备延迟；非从库不输出该指标",
+    },
+)
+
+_WEIGHTS: Dict[str, float] = {d["key"]: d["weight"] for d in DIMENSIONS}
 
 
-async def _last_value_async(promql: str) -> Optional[float]:
-    try:
-        series = await VMClient.query(f"last_over_time({promql}[{_LOOKBACK}])")
-        if not series:
-            return None
-        return float(series[0]["value"][1])
-    except (VMClientError, TypeError, ValueError, IndexError) as e:
-        logger.debug("健康分取数失败 %s: %s", promql, e)
-        return None
+def _spec_applicable(metric: str, db_type: Optional[str]) -> bool:
+    """该库类型语义上是否适用此指标。
+
+    db_type 未知时按适用处理：宁可显示「未采集」，也不要因为拿不到库类型
+    就把一个本该有的维度从分母里抹掉。
+    """
+    if not db_type:
+        return True
+    from services.metrics import registry
+
+    return registry.supports(metric, db_type)
 
 
-def _dim(score: float, reason: str) -> Dict[str, Any]:
-    return {"score": round(score, 1), "reason": reason}
+def _dim(
+    key: str,
+    score: Optional[float],
+    reason: str,
+    *,
+    raw_weight: Optional[float] = None,
+    applicable: bool = True,
+) -> Dict[str, Any]:
+    """构造维度结果。
+
+    score=None 表示「不可评」：可能是指标未采集（applicable=True）或该库类型
+    根本没有这个概念（applicable=False）。两者都不进分母，但原因文案不同 ——
+    前者是待办（接 adapter），后者是正常（PG 没有 InnoDB）。
+    """
+    meta = next((d for d in DIMENSIONS if d["key"] == key), {})
+    return {
+        "key": key,
+        "name": meta.get("name", key),
+        "raw_weight": _WEIGHTS.get(key, raw_weight or 0.0),
+        "weight": 0.0,          # 归一化后回填，未覆盖维度保持 0
+        "score": round(score, 1) if score is not None else None,
+        "covered": score is not None,
+        "applicable": applicable,
+        "reason": reason,
+        "note": meta.get("note", ""),
+    }
 
 
-def _score_connections(cur: Optional[float], limit: Optional[float]) -> Dict[str, Any]:
+def _uncovered(key: str, db_type: Optional[str], metrics: Tuple[str, ...]) -> Dict[str, Any]:
+    """未覆盖维度的统一文案：区分「不该有」与「还没采到」"""
+    for m in metrics:
+        if not _spec_applicable(m, db_type):
+            return _dim(key, None, f"{db_type} 无 {m}，该维度不适用", applicable=False)
+    if db_type:
+        return _dim(key, None, f"{db_type} 该指标尚未采集（adapter 待接入），不计入得分")
+    return _dim(key, None, "尚无该指标数据，不计入得分")
+
+
+def _score_connections(
+    cur: Optional[float], limit: Optional[float], db_type: Optional[str]
+) -> Dict[str, Any]:
     if cur is None or limit is None or limit <= 0:
-        return _dim(100, "无连接数数据，不扣分")
+        return _uncovered("connections", db_type, ("dbm_connections_current", "dbm_connections_limit"))
     pct = cur / limit * 100
     if pct >= 90:
-        return _dim(0, f"连接使用率 {pct:.0f}% ≥ 90%，接近上限")
+        return _dim("connections", 0, f"连接使用率 {pct:.0f}% ≥ 90%，接近上限")
     if pct >= 80:
-        return _dim(40, f"连接使用率 {pct:.0f}% ≥ 80%，偏高")
+        return _dim("connections", 40, f"连接使用率 {pct:.0f}% ≥ 80%，偏高")
     if pct >= 60:
-        return _dim(80, f"连接使用率 {pct:.0f}%，中等")
-    return _dim(100, f"连接使用率 {pct:.0f}%，健康")
+        return _dim("connections", 80, f"连接使用率 {pct:.0f}%，中等")
+    return _dim("connections", 100, f"连接使用率 {pct:.0f}%（{cur:.0f}/{limit:.0f}），健康")
 
 
-def _score_slow_queries(rate_5m: Optional[float]) -> Dict[str, Any]:
+def _score_slow_queries(rate_5m: Optional[float], db_type: Optional[str]) -> Dict[str, Any]:
     if rate_5m is None:
-        return _dim(100, "无慢查询数据，不扣分")
-    # 近 5 分钟慢查询速率（条/秒）：0.1/s = 5min 内 30 条
+        return _uncovered("slow_queries", db_type, ("dbm_slow_queries_total",))
     per_min = rate_5m * 60
     if per_min >= 10:
-        return _dim(0, f"慢查询 {per_min:.0f} 条/分钟，严重")
+        return _dim("slow_queries", 0, f"慢查询 {per_min:.0f} 条/分钟，严重")
     if per_min >= 1:
-        return _dim(50, f"慢查询 {per_min:.1f} 条/分钟，偏多")
+        return _dim("slow_queries", 50, f"慢查询 {per_min:.1f} 条/分钟，偏多")
     if per_min > 0:
-        return _dim(90, f"慢查询 {per_min:.2f} 条/分钟，偶发")
-    return _dim(100, "近 5 分钟无慢查询")
+        return _dim("slow_queries", 90, f"慢查询 {per_min:.2f} 条/分钟，偶发")
+    return _dim("slow_queries", 100, "近 5 分钟无慢查询")
 
 
-def _score_lock_waits(waits: Optional[float]) -> Dict[str, Any]:
+def _score_lock_waits(waits: Optional[float], db_type: Optional[str]) -> Dict[str, Any]:
     if waits is None:
-        return _dim(100, "无锁等待数据，不扣分")
+        return _uncovered("lock_waits", db_type, ("dbm_lock_waits_current",))
     if waits >= 20:
-        return _dim(0, f"行锁等待 {waits:.0f} 个，可能存在锁风暴")
+        return _dim("lock_waits", 0, f"行锁等待 {waits:.0f} 个，可能存在锁风暴")
     if waits >= 5:
-        return _dim(40, f"行锁等待 {waits:.0f} 个，偏多")
+        return _dim("lock_waits", 40, f"行锁等待 {waits:.0f} 个，偏多")
     if waits > 0:
-        return _dim(80, f"行锁等待 {waits:.0f} 个")
-    return _dim(100, "无行锁等待")
+        return _dim("lock_waits", 80, f"行锁等待 {waits:.0f} 个")
+    return _dim("lock_waits", 100, "无行锁等待")
 
 
-def _score_disk(used_mb: Optional[float], warn_mb: float = 10240, crit_mb: float = 20480) -> Dict[str, Any]:
-    """按用户库数据+索引字节数分级（单机元数据规模，10GB/20GB 阈值合理）"""
-    if used_mb is None:
-        return _dim(100, "无磁盘数据，不扣分")
-    if used_mb >= crit_mb:
-        return _dim(0, f"数据量 {used_mb/1024:.1f}GB ≥ 20GB，建议归档或扩容")
-    if used_mb >= warn_mb:
-        return _dim(50, f"数据量 {used_mb/1024:.1f}GB ≥ 10GB，增长中")
-    return _dim(100, f"数据量 {used_mb/1024:.1f}GB，健康")
+def _score_disk(used_pct: Optional[float], db_type: Optional[str]) -> Dict[str, Any]:
+    """数据目录磁盘使用率（不是数据量绝对值）"""
+    if used_pct is None:
+        dim = _uncovered("disk", db_type, ("dbm_disk_used_pct",))
+        if dim["applicable"]:
+            dim["reason"] = "无磁盘使用率数据（远程实例无法读取数据目录，或为跨主机部署）"
+        return dim
+    if used_pct >= DISK_CRIT_PCT:
+        return _dim("disk", 0, f"磁盘使用率 {used_pct:.0f}% ≥ {DISK_CRIT_PCT:.0f}%，需立即扩容")
+    if used_pct >= DISK_WARN_PCT:
+        return _dim("disk", 50, f"磁盘使用率 {used_pct:.0f}% ≥ {DISK_WARN_PCT:.0f}%，建议扩容或归档")
+    return _dim("disk", 100, f"磁盘使用率 {used_pct:.0f}%，健康")
 
 
-def _score_replication(delay: Optional[float], has_repl: bool) -> Dict[str, Any]:
-    if not has_repl:
-        return _dim(100, "非主从架构或未检测到复制")  # 复制维度不适用 → 满分
+def _score_replication(delay: Optional[float], db_type: Optional[str]) -> Dict[str, Any]:
     if delay is None:
-        return _dim(50, "复制延迟未知（可能采集受限）")
+        dim = _uncovered("replication", db_type, ("dbm_replication_delay_seconds",))
+        if dim["applicable"]:
+            # 非主从架构同样没有这个指标。不区分「没有从库」和「采集失败」，
+            # 因为后端无法在不连库的前提下判断；两者都不该扣分。
+            dim["reason"] = "未检测到复制（非主从架构，或从库采集受限），不计入得分"
+        return dim
     if delay >= 300:
-        return _dim(0, f"复制延迟 {delay:.0f}s ≥ 5 分钟，严重")
+        return _dim("replication", 0, f"复制延迟 {delay:.0f}s ≥ 5 分钟，严重")
     if delay >= 30:
-        return _dim(40, f"复制延迟 {delay:.0f}s，偏高")
-    return _dim(100, f"复制延迟 {delay:.1f}s，健康")
+        return _dim("replication", 40, f"复制延迟 {delay:.0f}s，偏高")
+    return _dim("replication", 100, f"复制延迟 {delay:.1f}s，健康")
 
 
 def _level(score: float) -> str:
@@ -114,59 +222,146 @@ def _level(score: float) -> str:
     return "critical"
 
 
-async def compute_health(instance_id: int, instance_name: str = "") -> Dict[str, Any]:
+def _aggregate(dims: List[Dict[str, Any]]) -> Tuple[Optional[float], float]:
+    """按已覆盖维度的权重和归一化，返回 (score, coverage_ratio)。
+
+    全部维度都未覆盖时返回 (None, 0.0) —— 这正是改造前最严重的错误：
+    返回 100 分会让一个「什么都没采到」的实例看起来比健康实例还好。
     """
-    计算单实例健康分。任何维度取数失败都视为"无数据"，按满分处理
-    （旁路监控不该因为自身故障而把业务实例打成红色）。
-    整体 VM 不可用时返回 score=100 + available=False，由前端提示。
-    """
-    iid = instance_id
-    conn_cur = await _last_value_async(f'dbm_connections_current{{instance_id="{iid}"}}')
-    conn_lim = await _last_value_async(f'dbm_connections_limit{{instance_id="{iid}"}}')
-    slow_rate = await _last_value_async(f'rate(dbm_slow_queries_total{{instance_id="{iid}"}}[5m])')
-    lock_waits = await _last_value_async(f'dbm_lock_waits_current{{instance_id="{iid}"}}')
-    disk_mb = await _last_value_async(f'dbm_disk_used_bytes{{instance_id="{iid}"}} / 1024 / 1024')
-    repl_delay = await _last_value_async(f'dbm_replication_delay_seconds{{instance_id="{iid}"}}')
-    up = await _last_value_async(f'dbm_up{{instance_id="{iid}"}}')
-    # SHOW SLAVE STATUS 在非从库上失败后不重试：无 repl 指标 → 视为非主从，复制维度满分
-    has_repl = repl_delay is not None
+    covered = [d for d in dims if d["covered"]]
+    total_raw = sum(d["raw_weight"] for d in dims)
+    covered_raw = sum(d["raw_weight"] for d in covered)
+    if covered_raw <= 0:
+        return None, 0.0
+    for d in dims:
+        # 归一化权重：未覆盖维度显示 0%，读者一眼看出「这一维没参与打分」
+        d["weight"] = round(d["raw_weight"] / covered_raw, 4) if d["covered"] else 0.0
+    score = sum(d["score"] * d["raw_weight"] for d in covered) / covered_raw
+    return score, round(covered_raw / total_raw, 4) if total_raw else 0.0
 
-    available = up is not None and up >= 1
 
-    dims = [
-        {"name": "连接数", "weight": WEIGHTS["connections"], **_score_connections(conn_cur, conn_lim)},
-        {"name": "慢查询", "weight": WEIGHTS["slow_queries"], **_score_slow_queries(slow_rate)},
-        {"name": "锁等待", "weight": WEIGHTS["lock_waits"], **_score_lock_waits(lock_waits)},
-        {"name": "磁盘", "weight": WEIGHTS["disk"], **_score_disk(disk_mb)},
-        {"name": "复制", "weight": WEIGHTS["replication"], **_score_replication(repl_delay, has_repl)},
-    ]
-
-    # 实例不通：直接 0 分
-    if not available and up is not None:
-        score = 0.0
-        for d in dims:
-            d["score"] = 0
-            d["reason"] = "实例无法连接（dbm_up=0）"
-    else:
-        score = sum(d["score"] * d["weight"] for d in dims)
-
+def _empty(instance_id: int, instance_name: str, reason: str) -> Dict[str, Any]:
     return {
-        "instance_id": iid,
+        "instance_id": instance_id,
         "instance_name": instance_name,
-        "score": round(score, 1),
-        "level": _level(score),
-        "available": available,
-        "dimensions": dims,
+        "db_type": None,
+        "score": None,
+        "level": "unknown",
+        "available": False,
+        "dimensions": [],
+        "covered_dimensions": 0,
+        "total_dimensions": len(DIMENSIONS),
+        "coverage_ratio": 0.0,
+        "uncovered": [],
+        "reason": reason,
         "computed_at": time.time(),
     }
 
 
-async def compute_health_batch(
-    instances: List[Any],
-) -> Dict[int, Dict[str, Any]]:
+def _build(values: Dict[str, Optional[float]], db_type: Optional[str]) -> List[Dict[str, Any]]:
+    return [
+        _score_connections(values.get("connections"), values.get("connections_limit"), db_type),
+        _score_slow_queries(values.get("slow_queries_rate"), db_type),
+        _score_lock_waits(values.get("lock_waits"), db_type),
+        _score_disk(values.get("disk_used_pct"), db_type),
+        _score_replication(values.get("replication_delay"), db_type),
+    ]
+
+
+def _pack(
+    instance_id: int,
+    instance_name: str,
+    db_type: Optional[str],
+    values: Dict[str, Optional[float]],
+    available: bool,
+) -> Dict[str, Any]:
+    """把取数结果组装成对外结构（单实例与批量共用，避免两条路径口径漂移）"""
+    dims = _build(values, db_type)
+
+    if not available:
+        # 实例不通：这不是「未采集」，是确定性的 0 分，所有维度按 0 计。
+        # 覆盖率记 100% —— 结论是确定的（连不上），不是「数据不足」。
+        for d in dims:
+            d["score"] = 0.0
+            d["covered"] = True
+            d["reason"] = "实例无法连接（dbm_up=0）"
+    score, ratio = _aggregate(dims)
+
+    covered = [d for d in dims if d["covered"]]
+    uncovered = [
+        {"key": d["key"], "name": d["name"], "reason": d["reason"], "applicable": d["applicable"]}
+        for d in dims
+        if not d["covered"]
+    ]
+
+    return {
+        "instance_id": instance_id,
+        "instance_name": instance_name,
+        "db_type": db_type,
+        "score": round(score, 1) if score is not None else None,
+        "level": _level(score) if score is not None else "unknown",
+        "available": available,
+        "dimensions": dims,
+        "covered_dimensions": len(covered),
+        "total_dimensions": len(DIMENSIONS),
+        "coverage_ratio": ratio,
+        "uncovered": uncovered,
+        "computed_at": time.time(),
+    }
+
+
+async def _last_value_async(promql: str, *, derived: bool = False) -> Optional[float]:
+    """取即时值。`derived=True` 表示 promql 本身已是区间函数（rate 等）。
+
+    不能对区间函数再套 `last_over_time(...[30s])`：子查询 `rate(x[5m])[30s]`
+    在 VictoriaMetrics 上返回空向量（不是报错，静默为空），结果是
+    「慢查询率」永远取不到 → 该维度被误判成「未采集」，健康分凭空少了一维。
+    区间函数在查询时刻本就有值，直接取即可。
     """
-    批量计算：一个 VM 即时查询同时取所有实例的同一指标，
-    避免 N 实例 × 8 指标 = 8N 次往返（N+1 陷阱）。
+    expr = promql if derived else f"last_over_time({promql}[{_LOOKBACK}])"
+    try:
+        series = await VMClient.query(expr)
+        if not series:
+            return None
+        return float(series[0]["value"][1])
+    except (VMClientError, TypeError, ValueError, IndexError) as e:
+        logger.debug("健康分取数失败 %s: %s", expr, e)
+        return None
+
+
+async def compute_health(
+    instance_id: int, instance_name: str = "", db_type: Optional[str] = None
+) -> Dict[str, Any]:
+    """计算单实例健康分。
+
+    取数失败一律视为「无数据」→ 该维度不进分母，而不是扣分：
+    旁路监控不该因为自身故障把业务实例打成红色。
+    只有 `dbm_up=0`（实例确定不可用）才给 0 分。
+    """
+    iid = instance_id
+    up = await _last_value_async(f'dbm_up{{instance_id="{iid}"}}')
+    if up is None:
+        # 从未采集过：没有任何数据可依，不给分（前端显示「未采集」）
+        return _empty(iid, instance_name, "该实例尚未采集到任何指标")
+
+    values: Dict[str, Optional[float]] = {
+        "connections": await _last_value_async(f'dbm_connections_current{{instance_id="{iid}"}}'),
+        "connections_limit": await _last_value_async(f'dbm_connections_limit{{instance_id="{iid}"}}'),
+        "slow_queries_rate": await _last_value_async(
+            f'rate(dbm_slow_queries_total{{instance_id="{iid}"}}[5m])', derived=True
+        ),
+        "lock_waits": await _last_value_async(f'dbm_lock_waits_current{{instance_id="{iid}"}}'),
+        "disk_used_pct": await _last_value_async(f'dbm_disk_used_pct{{instance_id="{iid}"}}'),
+        "replication_delay": await _last_value_async(
+            f'dbm_replication_delay_seconds{{instance_id="{iid}"}}'
+        ),
+    }
+    return _pack(iid, instance_name, db_type, values, available=up >= 1)
+
+
+async def compute_health_batch(instances: List[Any]) -> Dict[int, Dict[str, Any]]:
+    """批量计算：一个 VM 即时查询同时取所有实例的同一指标，
+    避免 N 实例 × 5 指标 = 5N 次往返（N+1 陷阱）。
     返回 {instance_id: health}
     """
     ids = [str(i.id) for i in instances]
@@ -176,11 +371,12 @@ async def compute_health_batch(
     async def _batch(promql_tpl: str) -> Dict[str, float]:
         """正则匹配任一 instance_id，返回 {iid: value}"""
         import re
+
         alt = "|".join(re.escape(i) for i in ids)
         out: Dict[str, float] = {}
         try:
             series = await VMClient.query(promql_tpl.format(ids=alt))
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 —— VM 挂了不该让批量接口整体失败
             logger.debug("健康分批量取数失败 %s: %s", promql_tpl, e)
             return out
         for s in series:
@@ -195,54 +391,27 @@ async def compute_health_batch(
     lim = await _batch('dbm_connections_limit{{instance_id=~"{ids}"}}')
     slow = await _batch('rate(dbm_slow_queries_total{{instance_id=~"{ids}"}}[5m])')
     locks = await _batch('dbm_lock_waits_current{{instance_id=~"{ids}"}}')
-    disk = await _batch('dbm_disk_used_bytes{{instance_id=~"{ids}"}} / 1024 / 1024')
+    disk_pct = await _batch('dbm_disk_used_pct{{instance_id=~"{ids}"}}')
     repl = await _batch('dbm_replication_delay_seconds{{instance_id=~"{ids}"}}')
     up = await _batch('dbm_up{{instance_id=~"{ids}"}}')
 
     result: Dict[int, Dict[str, Any]] = {}
     for inst in instances:
         iid = str(inst.id)
-        c, l = conn.get(iid), lim.get(iid)
-        sr, lk = slow.get(iid), locks.get(iid)
-        dk, rp = disk.get(iid), repl.get(iid)
         av = up.get(iid)
-
-        dims = [
-            {"name": "连接数", "weight": WEIGHTS["connections"], **_score_connections(c, l)},
-            {"name": "慢查询", "weight": WEIGHTS["slow_queries"], **_score_slow_queries(sr)},
-            {"name": "锁等待", "weight": WEIGHTS["lock_waits"], **_score_lock_waits(lk)},
-            {"name": "磁盘", "weight": WEIGHTS["disk"], **_score_disk(dk)},
-            {"name": "复制", "weight": WEIGHTS["replication"], **_score_replication(rp, rp is not None)},
-        ]
-
-        if av is not None and av < 1:
-            score = 0.0
-            for d in dims:
-                d["score"] = 0
-                d["reason"] = "实例无法连接（dbm_up=0）"
-        elif av is None:
-            # 从未被采集过：不评分，前端显示灰色"未采集"
-            result[inst.id] = {
-                "instance_id": inst.id,
-                "instance_name": inst.name,
-                "score": None,
-                "level": "unknown",
-                "available": False,
-                "dimensions": [],
-                "computed_at": time.time(),
-            }
+        if av is None:
+            result[inst.id] = _empty(inst.id, inst.name, "该实例尚未采集到任何指标")
             continue
-        else:
-            score = sum(d["score"] * d["weight"] for d in dims)
-
-        result[inst.id] = {
-            "instance_id": inst.id,
-            "instance_name": inst.name,
-            "score": round(score, 1),
-            "level": _level(score),
-            "available": True,
-            "dimensions": dims,
-            "computed_at": time.time(),
+        values = {
+            "connections": conn.get(iid),
+            "connections_limit": lim.get(iid),
+            "slow_queries_rate": slow.get(iid),
+            "lock_waits": locks.get(iid),
+            "disk_used_pct": disk_pct.get(iid),
+            "replication_delay": repl.get(iid),
         }
+        result[inst.id] = _pack(
+            inst.id, inst.name, getattr(inst, "db_type", None), values, available=av >= 1
+        )
 
     return result

@@ -105,7 +105,7 @@ async def get_instance_health(
     from services.vm_client import VMClient, VMClientError
 
     try:
-        return await compute_health(instance_id, instance.name or "")
+        return await compute_health(instance_id, instance.name or "", instance.db_type)
     except VMClientError:
         raise HTTPException(status_code=503, detail="指标采集服务（VictoriaMetrics）不可用")
 

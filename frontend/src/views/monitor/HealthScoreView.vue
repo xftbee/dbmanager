@@ -39,9 +39,12 @@
           <div>
             <p class="text-lg font-bold text-white">{{ levelText(health.level) }}</p>
             <p class="text-xs text-gray-500 mt-1">
-              {{ health.available ? `更新于 ${fmtTime(health.computed_at)}` : '尚未采集到指标数据' }}
+              {{ health.available ? `更新于 ${fmtTime(health.computed_at)}` : (health.reason || '尚未采集到指标数据') }}
             </p>
-            <p class="text-[11px] text-gray-600 mt-0.5">5 维加权 · 每 15s 自动更新</p>
+            <p class="text-[11px] text-gray-600 mt-0.5">
+              已覆盖 {{ health.covered_dimensions }}/{{ health.total_dimensions }} 维
+              （覆盖度 {{ (health.coverage_ratio * 100).toFixed(0) }}%）
+            </p>
           </div>
         </div>
 
@@ -50,24 +53,49 @@
           style="height: 180px; background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.07)" />
       </div>
 
+      <!-- 覆盖度提示：分数与「在多少覆盖面上得出」必须一起看 -->
+      <div v-if="health.uncovered?.length" class="rounded-xl px-4 py-3 mb-5"
+        style="background: rgba(255,193,7,0.06); border: 1px solid rgba(255,193,7,0.22)">
+        <p class="text-[11px] font-medium" style="color:#ffc107">
+          {{ health.uncovered.length }} 个维度没有数据，未计入分母（不是 0 分，也不是满分）
+        </p>
+        <p class="text-[11px] text-gray-500 mt-1 leading-relaxed">
+          <span v-for="(u, i) in health.uncovered" :key="u.key">
+            <b class="text-gray-400">{{ u.name }}</b>：{{ u.reason }}<span v-if="i < health.uncovered.length - 1">；</span>
+          </span>
+        </p>
+        <p class="text-[10px] text-gray-600 mt-1">
+          权重按已覆盖维度重新归一化，所以分数只反映「测到的部分」。
+          缺少指标时不要读成健康 —— 详见 <router-link to="/aiops/metric-catalog" class="text-primary hover:underline">指标目录</router-link>。
+        </p>
+      </div>
+
       <!-- 维度明细 -->
       <div class="rounded-xl overflow-hidden" style="border: 1px solid rgba(255,255,255,0.07)">
         <table class="w-full border-collapse text-xs">
           <thead>
             <tr style="background: #0d1117; border-bottom: 1px solid rgba(255,255,255,0.07)">
               <th class="px-4 py-2.5 text-left text-gray-500 font-semibold">维度</th>
-              <th class="px-4 py-2.5 text-left text-gray-500 font-semibold">权重</th>
+              <th class="px-4 py-2.5 text-left text-gray-500 font-semibold" title="按已覆盖维度的权重和归一化">权重</th>
               <th class="px-4 py-2.5 text-left text-gray-500 font-semibold">得分</th>
               <th class="px-4 py-2.5 text-left text-gray-500 font-semibold">说明</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="d in health.dimensions" :key="d.name"
-              style="border-bottom: 1px solid rgba(255,255,255,0.04)">
-              <td class="px-4 py-2.5 text-gray-300 font-semibold">{{ d.name }}</td>
-              <td class="px-4 py-2.5 text-gray-500 font-mono">{{ (d.weight * 100).toFixed(0) }}%</td>
+            <tr v-for="d in health.dimensions" :key="d.key || d.name"
+              :style="{ borderBottom: '1px solid rgba(255,255,255,0.04)', opacity: d.covered ? 1 : 0.5 }">
+              <td class="px-4 py-2.5 text-gray-300 font-semibold">
+                {{ d.name }}
+                <span v-if="!d.applicable" class="ml-1 text-[10px] px-1 py-0.5 rounded"
+                  style="background: rgba(255,255,255,0.05); color:#6b7280">不适用</span>
+              </td>
+              <td class="px-4 py-2.5 text-gray-500 font-mono"
+                :title="`原始权重 ${(d.raw_weight * 100).toFixed(0)}%`">
+                {{ d.covered ? `${(d.weight * 100).toFixed(0)}%` : '—' }}
+              </td>
               <td class="px-4 py-2.5">
-                <span class="font-bold font-mono" :style="{ color: dimColor(d.score) }">{{ d.score }}</span>
+                <span v-if="d.covered" class="font-bold font-mono" :style="{ color: dimColor(d.score) }">{{ d.score }}</span>
+                <span v-else class="text-[11px] text-gray-600">未覆盖</span>
               </td>
               <td class="px-4 py-2.5 text-gray-500">{{ d.reason }}</td>
             </tr>
@@ -108,7 +136,8 @@ const levelStyle = (level: string) => {
   const c = levelColor(level)
   return { background: `${c}14`, border: `1px solid ${c}44` }
 }
-const dimColor = (score: number) => (score >= 85 ? '#00D9A5' : score >= 50 ? '#ffc107' : '#FF4757')
+const dimColor = (score: number | null) =>
+  score === null ? '#6b7280' : score >= 85 ? '#00D9A5' : score >= 50 ? '#ffc107' : '#FF4757'
 
 const fmtTime = (ts: number) => new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false })
 
@@ -118,22 +147,30 @@ const load = async () => {
   try {
     const res: any = await instanceApi.getHealth(selectedId.value)
     health.value = res as InstanceHealth
-    await nextTick()
-    await renderRadar()
   } catch (e: any) {
     console.error('加载健康分失败', e)
     health.value = null
   } finally {
     loading.value = false
   }
+  // 必须先关掉 loading 再画：v-if="loading" 优先级高于 v-else-if="health"，
+  // loading 为 true 时雷达图容器不在 DOM 里，radarEl 是 null，renderRadar 会
+  // 静默 return —— 表现就是「右边一大块空白」，而控制台没有任何报错。
+  await nextTick()
+  await renderRadar()
 }
 
 const renderRadar = async () => {
-  if (!radarEl.value || !health.value?.dimensions.length) return
+  // 只画已覆盖维度：未覆盖维度没有分数，画成 0 会被读成「这一维很糟」，
+  // 而事实是「这一维没测」—— 这正是 M2 修正的那类误导。
+  const dims = health.value?.dimensions.filter(d => d.covered) ?? []
+  if (!radarEl.value || dims.length === 0) {
+    radarChart?.clear?.()
+    return
+  }
   if (!echarts) echarts = await import('echarts')
   if (!radarChart) radarChart = echarts.init(radarEl.value)
 
-  const dims = health.value.dimensions
   radarChart.setOption({
     backgroundColor: 'transparent',
     radar: {
@@ -148,7 +185,7 @@ const renderRadar = async () => {
     series: [{
       type: 'radar',
       data: [{
-        value: dims.map(d => d.score),
+        value: dims.map(d => d.score ?? 0),
         name: '健康维度',
         areaStyle: { color: 'rgba(30,144,255,0.25)' },
         lineStyle: { color: '#1E90FF', width: 1.5 },
@@ -159,7 +196,10 @@ const renderRadar = async () => {
   }, true)
 }
 
+const onResize = () => radarChart?.resize?.()
+
 onMounted(async () => {
+  window.addEventListener('resize', onResize)
   const data: any = await instanceApi.list()
   instances.value = Array.isArray(data) ? data : (data?.data ?? [])
   const routeId = Number(route.params.id)
@@ -168,6 +208,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  window.removeEventListener('resize', onResize)
   radarChart?.dispose?.()
   radarChart = null
 })

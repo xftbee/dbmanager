@@ -1,11 +1,12 @@
 """
 告警相关数据模型
 
-4 张表：
-    alert_rules      告警规则（阈值 + 持续时长 + 级别）
-    alert_events     告警事件（pending → firing → ack → resolved 状态机）
-    alert_channels   通知渠道（webhook 地址 Fernet 加密存储）
-    metric_targets   指标采集清单（开关 / 间隔 / 失败计数）
+5 张表：
+    alert_rules        告警规则（阈值 + 持续时长 + 级别）
+    alert_rule_templates 规则模板（按库类型的默认规则集，无实例维度）
+    alert_events       告警事件（pending → firing → ack → resolved 状态机）
+    alert_channels     通知渠道（webhook 地址 Fernet 加密存储）
+    metric_targets     指标采集清单（开关 / 间隔 / 失败计数）
 
 设计要点：
 - 规则与事件分离：规则是"条件"，事件是"某次满足条件的事实"，
@@ -13,9 +14,14 @@
 - `source` 区分 rule（阈值告警）与 baseline（动态基线异常），
   两类告警共用同一事件表，告警中心只有一个数据源。
 - `dedup_key` 唯一索引实现抑制：同一规则同一实例在冷却期内不重复建事件。
+- **模板与规则分离**：模板回答「这类库该配哪些告警」，是跨实例的知识；
+  规则回答「本实例当前生效什么」。改造前 `alert_rules` 有 0 条，
+  告警评估器每 30s 空转一轮 —— 规则链路「能跑但没内容」，
+  没有任何报错，也没有任何告警。模板让新实例一键获得一套经过校准的规则。
 """
 from sqlalchemy import (
     Column, Integer, String, Boolean, DateTime, Text, Float, ForeignKey, Index,
+    UniqueConstraint,
 )
 from sqlalchemy.sql import func
 from db.database import Base
@@ -47,6 +53,41 @@ class AlertRule(Base):
     created_by = Column(Integer, ForeignKey("users.id"), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+
+
+class AlertRuleTemplate(Base):
+    """告警规则模板：按库类型的默认规则集。
+
+    为什么单独一张表而不是给 `alert_rules.instance_id` 加 NULL：
+    规则表有 `instance_id NOT NULL` 的外键约束与 `idx_rule_instance` 索引，
+    让同一张表既存「某实例的规则」又存「某库类型的模板」，查询时每个消费者
+    都要记得加 `WHERE instance_id IS NOT NULL` —— 漏一次就会把模板当规则去评估
+    （评估器取 enabled 规则时不带实例过滤，模板会被当成 instance_id=NULL 的规则
+    去查 PromQL，然后静默失败）。分表后两个概念各自干净。
+
+    `metric` 用 TREND_METRICS 的语义名，不是 PromQL —— 与 alert_rules 一致，
+    阈值可被前端直接展示和编辑。
+    """
+    __tablename__ = "alert_rule_templates"
+
+    id = Column(Integer, primary_key=True, index=True)
+    db_type = Column(String(20), nullable=False, index=True)
+    name = Column(String(100), nullable=False)
+    metric = Column(String(50), nullable=False)
+    operator = Column(String(5), nullable=False, default="gt")
+    threshold = Column(Float, nullable=False)
+    for_seconds = Column(Integer, default=0, nullable=False)
+    level = Column(String(20), default="warning", nullable=False)
+    description = Column(String(255), nullable=True)
+    enabled = Column(Boolean, default=True, nullable=False)
+    sort_order = Column(Integer, default=0, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+
+    __table_args__ = (
+        # 幂等 seed 的锚点：同一库类型下同名模板只有一条，重复 seed 走 update
+        UniqueConstraint("db_type", "name", name="uq_alert_tpl_db_name"),
+    )
 
 
 class AlertEvent(Base):

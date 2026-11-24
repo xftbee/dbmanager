@@ -12,12 +12,12 @@
 | 技术栈 | Vue 3 + TypeScript + Tailwind CSS v4 / FastAPI + SQLAlchemy 2.0 (async) + MySQL |
 | Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
 | Node | 22.x |
-| 后端 API 路由 | 214 条 /api/v1（28 个 endpoint 模块）+ /metrics + /api/health |
-| Service 服务 | 51 个文件 |
-| ORM 模型 | 36 张表（20 个模型文件） |
+| 后端 API 路由 | 224 条 /api/v1（31 个 endpoint 模块）+ /metrics + /api/health |
+| Service 服务 | 58 个文件（含 metrics/ 指标框架 10 个） |
+| ORM 模型 | 37 张表（21 个模型文件） |
 | Pydantic Schema | 15 个文件 |
 | 前端页面 | 44 个页面（49 个 .vue：views 44 + components 4 + App.vue） |
-| 前端 API 层 | 14 个 TypeScript 文件 |
+| 前端 API 层 | 20 个 TypeScript 文件 |
 | Pinia Store | 4 个 |
 | 支持数据库类型 | 12 种 |
 | 知识库文档 | 75 篇（14 种数据库） |
@@ -113,7 +113,7 @@ npm run build        # 构建到 dist/
 
 ```bash
 cd dbmanager/backend && source venv/bin/activate
-python tests/run_all.py            # 十二个套件，约 35s（详见「踩坑记录」第 17 条）
+python tests/run_all.py            # 十三个套件，约 32s（详见「踩坑记录」第 17 条）
 
 # 一次性启用 pre-push 钩子（新克隆必做，钩子文件本身随仓库分发）
 git config core.hooksPath .githooks
@@ -153,7 +153,7 @@ curl http://localhost:8000/api/health
 │                                                           │
 │  api/v1/router.py (prefix=/api/v1)                        │
 │      │                                                    │
-│  api/v1/endpoints/ (29 模块, 218 路由)                    │
+│  api/v1/endpoints/ (31 模块, 224 路由)                    │
 │      │                                                    │
 │  services/ (51 服务 + metrics/ 指标框架)                        │
 │      │                                                    │
@@ -925,6 +925,7 @@ list_recent_alerts    search_knowledge
 | 故障案例库 | `/aiops/cases` | 历史故障沉淀与召回，相似度/置信度双指标，诊断页可就地投票 |
 | 自动初诊 | `/aiops/triage` | 告警 firing 后自动产出初诊：最可疑项 / 证据计数 / 历史案例 / 建议动作 |
 | 处置验证 | `/aiops/verifications` | 处置后回采同一指标，判有效/无效/恶化/无法归因，恶化提示回滚 |
+| 指标目录 | `/aiops/metric-catalog` | 「有哪些指标 / 采到了吗 / 对齐云厂商哪一项」的唯一事实来源，灰显即待接入 |
 
 - 状态机：`suggested → pending_approval → approved → executing → succeeded/failed`（+ rejected/skipped）
 - 高风险动作（`kill_session` / `custom_sql`）强制走工单审批；低风险（`analyze_table` / `collect_stats`）可直执行但仍落审计
@@ -1035,6 +1036,8 @@ MCP 对接（Claude Desktop / Cursor）：
 | **cases** | `/aiops/cases` | **8** | **故障案例库：列表/详情/沉淀/编辑/删除/反馈/match/from-rca** |
 | **triage** | `/aiops/triage` | **5** | **自动初诊：列表/统计/详情/手动触发/重跑** |
 | **verifications** | `/aiops/verifications` | **6** | **处置验证：列表/统计/详情/补排/重采/案例回写** |
+| **metric_catalog** | `/metrics/*` | **6** | **指标目录：catalog/coverage/categories/unsupported/trends/live** |
+| **alert_templates** | `/alerts/templates` | **4** | **规则模板：列表/实例状态/seed/apply** |
 | **health** | `/api/health` | **1** | **健康检查（根级）** |
 | **metrics** | `/metrics` | **1** | **Prometheus 抓取端点（根级，Token + IP 白名单）** |
 
@@ -1042,7 +1045,7 @@ MCP 对接（Claude Desktop / Cursor）：
 
 ## 前端页面路由
 
-共 **29 条业务路由**，默认首页 `/query`。
+共 **30 条业务路由**，默认首页 `/query`。
 
 | 路径 | 页面 | 说明 |
 |------|------|------|
@@ -1074,6 +1077,7 @@ MCP 对接（Claude Desktop / Cursor）：
 | `/aiops/actions` | RemediationView | 处置中心（审批 → 执行 → 审计） |
 | `/aiops/inspection` | InspectionView | AI 巡检报告（Markdown 渲染 + 下载） |
 | `/aiops/slo` | SloView | SLO 错误预算（目标 CRUD + 实时状态 + 多窗口燃烧率） |
+| `/aiops/metric-catalog` | MetricCatalogView | 指标目录（按库类型/类别/层级查看已采集与待接入，含云厂商对齐率） |
 
 路由守卫：
 - 未登录访问需认证页面 → 重定向 `/login`
@@ -1535,6 +1539,43 @@ None 是「没测到」，只有前者可以进健康分与告警。这条改动
   Prometheus 判为格式错误并**整批丢弃**这个 target 的所有指标 —— 一次采集白干，
   日志里只有一行 duplicate metrics。测试里专门断言 `out.count("# HELP ...") == 1`。
 
+### 27. 区间函数套 `last_over_time` 会静默返回空
+
+健康分取「慢查询率」用的是 `rate(dbm_slow_queries_total[5m])`。为了「取最近 30s 的最新点」，
+原代码统一包了一层 `last_over_time(...)`，于是变成：
+
+```promql
+last_over_time(rate(dbm_slow_queries_total{instance_id="1"}[5m])[30s])
+```
+
+在 VictoriaMetrics 上这条返回的是**空向量**：不报错、HTTP 200、`result: []`。
+后果是慢查询维度永远 `None` → 被判定「尚未采集」→ 不计入分母，5 维恒少 1 维，
+而这台库其实每 15s 都在采。更麻烦的是它看起来完全正常：页面显示「1 个维度没有数据」，
+读起来像「确实没配从库」，完全指向错误的方向。
+
+规则：**派生指标（rate / increase / irate / delta）本身在查询时刻就有值，直接查即可**。
+取数函数因此加了 `derived=True` 开关，回归里断言实际发出的表达式不含 `[5m])[` 子查询。
+
+### 28. `v-if="loading"` 会让「等数据到了再画图」永远画不出来
+
+健康分页面的雷达图右侧一直是一块空卡片，控制台没有任何报错。
+
+```js
+loading.value = true
+health.value = res
+await nextTick()
+await renderRadar()      // radarEl.value === null → 静默 return
+loading.value = false    // 画完才关 loading
+```
+
+模板里 `v-if="loading"` 在 `v-else-if="health"` **前面**，所以此刻渲染的是 loading 转圈，
+雷达图容器还没进 DOM，`ref` 是 null。`renderRadar` 里 `if (!radarEl.value) return` 把
+这个错误吞掉了 —— 和「这张图本来就没数据」的表现一模一样。
+
+规则：**先关 loading，再 `nextTick`，最后初始化依赖 DOM 的图表**；
+并且图表初始化失败时不要只 `return`，至少在 dev 下 `console.warn`，
+否则「容器不存在」和「没有数据」永远分不清。
+
 ---
 
-*最后更新：2026-11-24*
+*最后更新：2026-11-24（M2 完成）*

@@ -32,7 +32,7 @@
 
       <!-- Tabs -->
       <div class="flex mb-4" style="border-bottom: 1px solid rgba(255,255,255,0.07)">
-        <button v-for="t in tabs" :key="t.key" @click="activeTab = t.key"
+        <button v-for="t in tabs" :key="t.key" @click="switchTab(t.key)"
           class="px-4 py-2 text-sm transition-all relative"
           :class="activeTab === t.key ? 'text-white' : 'text-gray-500 hover:text-gray-300'">
           {{ t.label }}
@@ -185,6 +185,83 @@
             <Bell class="w-8 h-8 mb-2 opacity-20" />
             <p>还没有告警规则</p>
             <p class="text-[11px] mt-1">新建规则后，评估器会每 30 秒检查一次是否满足条件</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- ============ 规则模板 ============ -->
+      <div v-else-if="activeTab === 'templates'">
+        <div class="rounded-xl px-4 py-3 mb-3"
+          style="background: rgba(30,144,255,0.05); border: 1px solid rgba(30,144,255,0.18)">
+          <p class="text-[11px] leading-relaxed" style="color:#8b949e">
+            模板是<b class="text-gray-300">按库类型预置的阈值集</b>（MySQL 18 条，PG / OceanBase / Oracle 各一套）。
+            套用只装<b class="text-gray-300">该实例真正能出数</b>的规则 —— 指标还没采集的会被跳过并给出原因，
+            避免装进去一堆永不触发的死规则，让人误以为已经在监控。
+          </p>
+        </div>
+
+        <div class="flex items-center gap-2 mb-3 flex-wrap">
+          <select v-model.number="tplInstanceId" @change="loadTemplates"
+            class="px-2.5 py-1.5 text-xs rounded-lg text-gray-300 focus:outline-none appearance-none"
+            style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08)">
+            <option :value="0" style="background: #1a2744">选择实例</option>
+            <option v-for="i in instances" :key="i.id" :value="i.id" style="background: #1a2744">
+              {{ i.name }}（{{ i.db_type }}）
+            </option>
+          </select>
+          <label class="flex items-center gap-1.5 text-[11px] text-gray-500">
+            <input type="checkbox" v-model="tplOverwrite" /> 覆盖已存在同名规则
+          </label>
+          <button @click="applyTemplates" :disabled="tplApplying || !tplInstanceId"
+            class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs text-white disabled:opacity-40"
+            style="background: #1E90FF">
+            <ShieldCheck class="w-3.5 h-3.5" /> {{ tplApplying ? '套用中…' : '套用到该实例' }}
+          </button>
+          <span v-if="tplStatus" class="text-[11px] text-gray-600">
+            模板 {{ tplStatus.template_total }} 条 · 已装
+            <b style="color:#00D9A5">{{ tplStatus.installed }}</b> · 可装
+            <b style="color:#60a5fa">{{ tplStatus.installable }}</b> · 待接入
+            <b style="color:#6b7280">{{ tplStatus.blocked }}</b>
+          </span>
+        </div>
+
+        <p v-if="tplMsg" class="text-[11px] mb-2" :style="`color:${tplOk ? '#00D9A5' : '#FF4757'}`">{{ tplMsg }}</p>
+
+        <div class="rounded-xl overflow-hidden" style="border: 1px solid rgba(255,255,255,0.07)">
+          <table class="w-full border-collapse text-xs">
+            <thead>
+              <tr style="background: #0d1117; border-bottom: 1px solid rgba(255,255,255,0.07)">
+                <th v-for="h in ['规则名', '指标', '条件', '持续', '级别', '说明', '状态']" :key="h"
+                  class="px-3 py-2.5 text-left text-gray-500 font-semibold whitespace-nowrap">{{ h }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="t in tplItems" :key="t.id"
+                :style="{ borderBottom: '1px solid rgba(255,255,255,0.04)', opacity: t.available ? 1 : 0.45 }">
+                <td class="px-3 py-2 text-gray-300">{{ t.name }}</td>
+                <td class="px-3 py-2 text-gray-400">{{ t.metric_title }}</td>
+                <td class="px-3 py-2 font-mono text-gray-400">{{ opLabel(t.operator) }} {{ t.threshold }}<span class="text-gray-600">{{ t.unit }}</span></td>
+                <td class="px-3 py-2 text-gray-500">{{ t.for_seconds }}s</td>
+                <td class="px-3 py-2">
+                  <span class="px-2 py-0.5 rounded text-[10px]" :style="levelStyle(t.level)">{{ levelText(t.level) }}</span>
+                </td>
+                <td class="px-3 py-2 text-gray-600 text-[11px] max-w-xs">{{ t.description }}</td>
+                <td class="px-3 py-2 whitespace-nowrap">
+                  <span v-if="t.installed" class="text-[10px] px-1.5 py-0.5 rounded"
+                    :style="t.threshold_changed
+                      ? 'background: rgba(255,193,7,0.12); color:#ffc107'
+                      : 'background: rgba(0,217,165,0.12); color:#00D9A5'">
+                    {{ t.threshold_changed ? '已装（阈值已改）' : '已装' }}
+                  </span>
+                  <span v-else-if="t.available" class="text-[10px] px-1.5 py-0.5 rounded"
+                    style="background: rgba(30,144,255,0.12); color:#60a5fa">可装</span>
+                  <span v-else class="text-[10px] text-gray-600" :title="t.unavailable_reason">待接入</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <div v-if="!tplItems.length" class="py-12 text-center text-xs text-gray-700">
+            {{ tplInstanceId ? '该库类型暂无规则模板' : '先选择一个实例' }}
           </div>
         </div>
       </div>
@@ -385,6 +462,7 @@ import {
   type AlertRule, type AlertEvent, type AlertChannel, type AlertStats,
 } from '../../api/alert'
 import { instanceApi } from '../../api/instance'
+import { alertTemplateApi } from '../../api/metrics'
 
 const activeTab = ref('events')
 const loading = ref(false)
@@ -403,8 +481,53 @@ const eventFilter = reactive({ status: '', level: '', page: 1, page_size: 20 })
 const tabs = [
   { key: 'events', label: '事件流' },
   { key: 'rules', label: '告警规则' },
+  { key: 'templates', label: '规则模板' },
   { key: 'channels', label: '通知渠道' },
 ]
+
+// ── 规则模板 ──
+const tplInstanceId = ref(0)
+const tplStatus = ref<any>(null)
+const tplOverwrite = ref(false)
+const tplApplying = ref(false)
+const tplMsg = ref('')
+const tplOk = ref(true)
+const tplItems = computed<any[]>(() => tplStatus.value?.items ?? [])
+
+const loadTemplates = async () => {
+  if (!tplInstanceId.value) { tplStatus.value = null; return }
+  try {
+    tplStatus.value = await alertTemplateApi.status(tplInstanceId.value)
+  } catch (e: any) {
+    tplMsg.value = '加载模板失败：' + (e?.detail || e?.message || e)
+    tplOk.value = false
+  }
+}
+
+const applyTemplates = async () => {
+  if (!tplInstanceId.value) return
+  tplApplying.value = true
+  tplMsg.value = ''
+  try {
+    const res: any = await alertTemplateApi.apply({
+      instance_id: tplInstanceId.value,
+      overwrite: tplOverwrite.value,
+    })
+    tplOk.value = true
+    tplMsg.value = res?.message || `已应用 ${res?.created ?? 0} 条规则`
+    await Promise.all([loadTemplates(), loadRules(), loadStats()])
+  } catch (e: any) {
+    tplOk.value = false
+    tplMsg.value = '套用失败：' + (e?.detail || e?.message || e)
+  } finally {
+    tplApplying.value = false
+  }
+}
+
+const switchTab = (key: string) => {
+  activeTab.value = key
+  if (key === 'templates' && tplInstanceId.value) loadTemplates()
+}
 
 const statCards = computed(() => [
   { label: '触发中', value: stats.value.firing, bg: 'rgba(255,71,87,0.08)', border: 'rgba(255,71,87,0.2)', color: '#FF4757' },
@@ -613,5 +736,8 @@ const deleteChannel = async (ch: AlertChannel) => {
   } catch (e: any) { alert('删除失败: ' + (e?.detail || e?.message)) }
 }
 
-onMounted(reloadAll)
+onMounted(async () => {
+  await reloadAll()
+  tplInstanceId.value = instances.value[0]?.id ?? 0
+})
 </script>

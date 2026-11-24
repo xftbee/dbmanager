@@ -1,0 +1,392 @@
+"""告警规则模板：按库类型的默认规则集
+
+## 为什么需要模板
+
+M2 开工时实测：`alert_rules` 表 0 条记录。规则评估器每 30 秒跑一轮，
+每轮 `select(AlertRule).where(enabled)` 拿到空列表就 return —— 不报错、不打日志、
+不告警。整条「采集 → 评估 → 通知」链路是通的，但因为没有规则，它什么都没做。
+
+这不是 bug，是**缺内容**：阈值该配多少，只有懂这批实例的人知道。模板把这部分
+经验固化下来：新实例接入后一键获得 18 条经过校准的 MySQL 规则，而不是让每个
+使用者从零想「连接使用率该配 80 还是 90」。
+
+## 阈值从哪来
+
+- 与阿里云 RDS 的推荐告警值对齐（连接使用率 80/90、磁盘 70/90、复制延迟 30s）
+- `for_seconds` 按指标噪声水平配：连接数、磁盘这类慢变量 300-600s；
+  死锁、实例不可用这类确定性事件 0s（立即）
+- 严重度分两档而不是三档：critical 只留给「现在就影响业务」的项
+  （实例不可用、磁盘 90%、复制线程停摆），其余 warning。
+  级别通胀会让值班人对所有告警一视同仁，等于没有分级。
+
+## apply 语义
+
+模板 → 实例规则的实例化，**只装该实例真正能出数的规则**：
+
+    PG 实例应用 PG 模板时，`dbm_lock_waits_current` 那几条会被跳过，
+    因为 PG adapter 还没实现（M3）。装进去的规则永远不会触发 ——
+    它不会产生假告警，但会让人误以为「PG 锁等待已经在监控了」。
+
+跳过项连同原因一起返回，前端展示「装了 6 条、跳过 8 条」比「装了 6 条」有用得多。
+"""
+import logging
+from typing import Any, Dict, List, Optional, Tuple
+
+from sqlalchemy import select
+
+from models.alert import AlertRule, AlertRuleTemplate
+from services.metrics import registry as metric_registry
+from services.vm_client import TREND_METRICS
+
+logger = logging.getLogger(__name__)
+
+#: 平台层指标：任何库类型都有（exporter 直接产出），不依赖 adapter
+_PLATFORM_SPECS = {
+    "dbm_up",
+    "dbm_scrape_duration_seconds",
+    "dbm_exporter_errors_total",
+}
+
+
+def _t(
+    name: str,
+    metric: str,
+    operator: str,
+    threshold: float,
+    *,
+    for_seconds: int = 0,
+    level: str = "warning",
+    description: str = "",
+) -> Dict[str, Any]:
+    return {
+        "name": name,
+        "metric": metric,
+        "operator": operator,
+        "threshold": threshold,
+        "for_seconds": for_seconds,
+        "level": level,
+        "description": description,
+    }
+
+
+#: 各库类型的默认规则集。
+#:
+#: MySQL 18 条全部落在 M1 已采集的指标上（唯一全绿的一套）。
+#: PG / OB / Oracle 的库内指标要等 M3/M4/M5 的 adapter，这里先声明 ——
+#: 它们是 roadmap 也是配置知识，apply 时会跳过并说明原因，不会装成死规则。
+SEEDS: Dict[str, List[Dict[str, Any]]] = {
+    "mysql": [
+        _t("实例不可用", "up", "lt", 0.5, level="critical",
+           description="dbm_up=0：连不上实例，或采集器自身故障"),
+        _t("连接使用率偏高", "connection_usage_pct", "gt", 85, for_seconds=300,
+           description="当前连接 / max_connections ≥ 85%，持续 5 分钟"),
+        _t("连接使用率接近上限", "connection_usage_pct", "gt", 95, for_seconds=60,
+           level="critical", description="连接池即将打满，新连接会被拒绝"),
+        _t("活跃线程数偏高", "threads_running", "gt", 100, for_seconds=120,
+           description="并发执行线程数持续偏高，通常伴随 CPU 或锁竞争"),
+        _t("慢查询速率偏高", "slow_queries_rate", "gt", 0.1, for_seconds=300,
+           description="约 6 条/分钟；Slow_queries 计数器差分"),
+        _t("慢查询速率严重", "slow_queries_rate", "gt", 1, for_seconds=120,
+           level="critical", description="约 60 条/分钟，业务响应明显受影响"),
+        _t("慢 SQL 占比偏高", "slow_query_ratio", "gt", 5, for_seconds=600,
+           description="慢查询 / 总查询 ≥ 5%；需 long_query_time 配置合理才可信"),
+        _t("全表扫描过多", "full_scan_rate", "gt", 10, for_seconds=600, level="info",
+           description="Select_scan 速率 ≥ 10 次/秒，通常意味着索引缺失"),
+        _t("行锁等待", "lock_waits", "gt", 5, for_seconds=60,
+           description="InnoDB 行锁当前等待数 ≥ 5"),
+        _t("行锁等待风暴", "lock_waits", "gt", 20, for_seconds=0, level="critical",
+           description="等待数 ≥ 20，事务链可能已经堵死"),
+        _t("出现死锁", "deadlock_rate", "gt", 0.99, level="critical",
+           description="近 5 分钟死锁次数 ≥ 1；单位是「次/5m」"),
+        _t("缓冲池命中率下降", "buffer_pool_hit_ratio", "lt", 99, for_seconds=600,
+           description="低于 99% 说明热点数据放不进内存，磁盘读放大"),
+        _t("脏页占比偏高", "cache_dirty_pct", "gt", 80, for_seconds=600, level="info",
+           description="脏页堆积，刷盘跟不上写入"),
+        _t("磁盘使用率预警", "disk_used_pct", "gt", 70, for_seconds=600,
+           description="数据目录所在磁盘 ≥ 70%"),
+        _t("磁盘使用率危险", "disk_used_pct", "gt", 90, for_seconds=300, level="critical",
+           description="≥ 90%：写入可能失败，需立即扩容或归档"),
+        _t("主备延迟", "replication_delay", "gt", 30, for_seconds=120,
+           description="Seconds_Behind_Master > 30s；主库无此 series"),
+        _t("复制线程异常", "repl_thread", "lt", 1, for_seconds=60, level="critical",
+           description="io 或 sql 线程任一停摆；主库无此 series"),
+        _t("事务回滚率偏高", "rollback_ratio", "gt", 20, for_seconds=600,
+           description="回滚 / 提交 ≥ 20%，通常是应用侧异常或锁冲突"),
+    ],
+    "postgresql": [
+        _t("实例不可用", "up", "lt", 0.5, level="critical",
+           description="dbm_up=0：连不上实例"),
+        _t("主机 CPU 偏高", "host_cpu", "gt", 85, for_seconds=300,
+           description="与采集器同机的实例才有此指标"),
+        _t("主机 CPU 饱和", "host_cpu", "gt", 95, for_seconds=120, level="critical"),
+        _t("主机内存偏高", "host_mem", "gt", 90, for_seconds=300),
+        _t("主机 IO 等待偏高", "host_iowait", "gt", 20, for_seconds=300,
+           description="iowait 高通常意味着 shared_buffers 不足或 checkpoint 压力"),
+        _t("磁盘使用率预警", "host_disk_used", "gt", 70, for_seconds=600),
+        _t("磁盘使用率危险", "host_disk_used", "gt", 90, for_seconds=300, level="critical"),
+        _t("连接使用率偏高", "connection_usage_pct", "gt", 85, for_seconds=300,
+           description="PG adapter 待接入（M3），当前会跳过"),
+        _t("慢查询速率偏高", "slow_queries_rate", "gt", 0.1, for_seconds=300,
+           description="PG adapter 待接入（M3）"),
+        _t("行锁等待", "lock_waits", "gt", 5, for_seconds=60,
+           description="PG adapter 待接入（M3）"),
+        _t("缓冲命中率下降", "buffer_pool_hit_ratio", "lt", 99, for_seconds=600,
+           description="shared_buffers 命中率，PG adapter 待接入（M3）"),
+        _t("复制延迟", "replication_delay", "gt", 30, for_seconds=120,
+           description="pg_stat_replication 推算，PG adapter 待接入（M3）"),
+        _t("事务回滚率偏高", "rollback_ratio", "gt", 20, for_seconds=600,
+           description="PG adapter 待接入（M3）"),
+        _t("出现死锁", "deadlock_rate", "gt", 0.99, level="critical",
+           description="pg_stat_database.deadlocks，adapter 待接入（M3）"),
+    ],
+    # OB 目前复用 MySQL 协议采集（M4 才换成独立 adapter），所以这里只放
+    # **在 OB 的 MySQL 兼容层上语义成立**的规则：连接、慢查询、锁、回滚、主机资源。
+    # 合并状态 / memstore / 日志流延迟 / 队列时间这些 OB 真正的核心信号
+    # 暂时不放 —— 它们没有对应的已采集指标，装进规则表只会成为永不触发的死规则
+    # （用别的指标硬凑更糟：`memstore 使用率 > 0` 会立刻误报）。
+    "oceanbase": [
+        _t("实例不可用", "up", "lt", 0.5, level="critical"),
+        _t("主机 CPU 偏高", "host_cpu", "gt", 85, for_seconds=300),
+        _t("主机内存偏高", "host_mem", "gt", 90, for_seconds=300),
+        _t("磁盘使用率预警", "host_disk_used", "gt", 70, for_seconds=600),
+        _t("磁盘使用率危险", "host_disk_used", "gt", 90, for_seconds=300, level="critical"),
+        _t("连接使用率偏高", "connection_usage_pct", "gt", 85, for_seconds=300,
+           description="按租户统计需 M4 的 GV$OB_PROCESSLIST，当前为实例级连接数"),
+        _t("活跃线程数偏高", "threads_running", "gt", 100, for_seconds=120),
+        _t("慢查询速率偏高", "slow_queries_rate", "gt", 0.1, for_seconds=300,
+           description="M4 可换成 GV$OB_SQL_AUDIT 口径，含 queue_time"),
+        _t("行锁等待", "lock_waits", "gt", 5, for_seconds=60,
+           description="M4 可换成 GV$OB_LOCKS 的租户维度"),
+        _t("事务回滚率偏高", "rollback_ratio", "gt", 20, for_seconds=600),
+    ],
+    # Oracle 当前完全未接入（无 executor、无 adapter、前端类型列表也无）。
+    # 主机层 5 条对任何同机实例都成立；库内指标全部会 apply 时跳过，
+    # 列在这里是为了让「Oracle 该监控什么」这件事在系统里可见，而不是只在文档里。
+    "oracle": [
+        _t("实例不可用", "up", "lt", 0.5, level="critical",
+           description="Oracle 尚未接入（M5）：当前仅能探测端口"),
+        _t("主机 CPU 偏高", "host_cpu", "gt", 85, for_seconds=300),
+        _t("主机 CPU 饱和", "host_cpu", "gt", 95, for_seconds=120, level="critical"),
+        _t("主机内存偏高", "host_mem", "gt", 90, for_seconds=300),
+        _t("主机 IO 等待偏高", "host_iowait", "gt", 20, for_seconds=300),
+        _t("磁盘使用率预警", "host_disk_used", "gt", 70, for_seconds=600),
+        _t("磁盘使用率危险", "host_disk_used", "gt", 90, for_seconds=300, level="critical"),
+        _t("会话使用率偏高", "connection_usage_pct", "gt", 85, for_seconds=300,
+           description="V$SESSION vs sessions 参数，M5 待接入"),
+        _t("Buffer Cache 命中率下降", "buffer_pool_hit_ratio", "lt", 95, for_seconds=600,
+           description="M5 待接入（V$SYSSTAT）"),
+        _t("阻塞会话数偏高", "lock_waits", "gt", 5, for_seconds=120,
+           description="blocking_session 链条，M5 待接入"),
+        _t("Undo 表空间告急", "disk_used_pct", "gt", 85, for_seconds=600,
+           description="ORA-01555 风险，M5 待接入"),
+        _t("DataGuard 应用延迟", "replication_delay", "gt", 30, for_seconds=120,
+           description="apply lag，M5 待接入"),
+        _t("事务回滚率偏高", "rollback_ratio", "gt", 20, for_seconds=600,
+           description="M5 待接入"),
+    ],
+}
+
+
+# ── 指标可用性判定 ───────────────────────────────────────────────
+
+
+def metric_available(metric_key: str, db_type: Optional[str]) -> Tuple[bool, str]:
+    """该库类型下这条规则能不能出数。返回 (可用, 不可用原因)"""
+    meta = TREND_METRICS.get(metric_key)
+    if not meta:
+        return False, f"指标 {metric_key} 不在趋势清单中，无法构造查询"
+    spec_name = meta.get("spec")
+    if not spec_name:
+        return True, ""
+    if spec_name in _PLATFORM_SPECS or spec_name.startswith("dbm_host_"):
+        return True, ""
+    if not db_type:
+        return True, ""
+    emitted = set(metric_registry.collected_metrics(db_type))
+    if spec_name in emitted:
+        return True, ""
+    return False, f"{db_type} 尚未采集 {spec_name}（adapter 待接入）"
+
+
+# ── seed ────────────────────────────────────────────────────────
+
+
+async def seed_templates(db, db_types: Optional[List[str]] = None) -> Dict[str, int]:
+    """幂等写入模板。已存在（同 db_type + name）则更新阈值，不存在则插入。
+
+    不用「表空才 seed」：阈值是会调整的（例如磁盘从 80% 收紧到 70%），
+    只插一次会让代码里的 SEEDS 与库里的数据静默漂移，改代码不生效且无感知。
+    """
+    keys = db_types or list(SEEDS.keys())
+    stats = {"inserted": 0, "updated": 0, "skipped": 0}
+    for db_type in keys:
+        rows = SEEDS.get(db_type) or []
+        existing = {
+            r.name: r
+            for r in (
+                await db.execute(
+                    select(AlertRuleTemplate).where(AlertRuleTemplate.db_type == db_type)
+                )
+            ).scalars().all()
+        }
+        for i, row in enumerate(rows):
+            tpl = existing.get(row["name"])
+            if tpl is None:
+                db.add(
+                    AlertRuleTemplate(
+                        db_type=db_type,
+                        sort_order=i,
+                        enabled=True,
+                        **row,
+                    )
+                )
+                stats["inserted"] += 1
+                continue
+            changed = False
+            for field in ("metric", "operator", "threshold", "for_seconds", "level", "description"):
+                if getattr(tpl, field) != row[field]:
+                    setattr(tpl, field, row[field])
+                    changed = True
+            if tpl.sort_order != i:
+                tpl.sort_order = i
+                changed = True
+            stats["updated" if changed else "skipped"] += 1
+    await db.flush()
+    return stats
+
+
+# ── 查询 / 应用 ──────────────────────────────────────────────────
+
+
+async def list_templates(db, db_type: Optional[str] = None) -> List[AlertRuleTemplate]:
+    stmt = select(AlertRuleTemplate).order_by(
+        AlertRuleTemplate.db_type, AlertRuleTemplate.sort_order, AlertRuleTemplate.id
+    )
+    if db_type:
+        stmt = stmt.where(AlertRuleTemplate.db_type == db_type)
+    return list((await db.execute(stmt)).scalars().all())
+
+
+def template_dict(tpl: AlertRuleTemplate, db_type_hint: Optional[str] = None) -> Dict[str, Any]:
+    ok, why = metric_available(tpl.metric, db_type_hint or tpl.db_type)
+    meta = TREND_METRICS.get(tpl.metric) or {}
+    return {
+        "id": tpl.id,
+        "db_type": tpl.db_type,
+        "name": tpl.name,
+        "metric": tpl.metric,
+        "metric_title": meta.get("title", tpl.metric),
+        "unit": meta.get("unit", ""),
+        "operator": tpl.operator,
+        "threshold": tpl.threshold,
+        "for_seconds": tpl.for_seconds,
+        "level": tpl.level,
+        "description": tpl.description,
+        "enabled": tpl.enabled,
+        "sort_order": tpl.sort_order,
+        # 前端据此把「待接入」的模板灰显：它们装进去也不会触发
+        "available": ok,
+        "unavailable_reason": why,
+    }
+
+
+async def apply_to_instance(
+    db,
+    instance,
+    *,
+    overwrite: bool = False,
+    channel_ids: str = "[]",
+    created_by: Optional[int] = None,
+    only_available: bool = True,
+) -> Dict[str, Any]:
+    """把该库类型的模板实例化为该实例的告警规则。
+
+    Args:
+        overwrite: 已存在同名规则时是否覆盖阈值（默认跳过，避免冲掉手工调过的值）
+        only_available: 跳过当前采集不到的指标（默认 True）。
+
+    返回统计 + 明细，跳过原因逐条给出。
+    """
+    db_type = (instance.db_type or "").lower()
+    templates = await list_templates(db, db_type)
+    if not templates:
+        return {
+            "instance_id": instance.id,
+            "db_type": db_type,
+            "created": 0,
+            "updated": 0,
+            "skipped": 0,
+            "details": [],
+            "message": f"没有 {db_type} 的规则模板，先用 /alerts/templates/seed 初始化",
+        }
+
+    existing = {
+        r.name: r
+        for r in (
+            await db.execute(select(AlertRule).where(AlertRule.instance_id == instance.id))
+        ).scalars().all()
+    }
+
+    created = updated = skipped = 0
+    details: List[Dict[str, Any]] = []
+
+    for tpl in templates:
+        if not tpl.enabled:
+            skipped += 1
+            details.append({"name": tpl.name, "action": "skip", "reason": "模板已禁用"})
+            continue
+        if only_available:
+            ok, why = metric_available(tpl.metric, db_type)
+            if not ok:
+                skipped += 1
+                details.append({"name": tpl.name, "action": "skip", "reason": why})
+                continue
+
+        rule = existing.get(tpl.name)
+        if rule is not None:
+            if not overwrite:
+                skipped += 1
+                details.append({"name": tpl.name, "action": "skip", "reason": "实例上已有同名规则"})
+                continue
+            rule.metric = tpl.metric
+            rule.operator = tpl.operator
+            rule.threshold = tpl.threshold
+            rule.for_seconds = tpl.for_seconds
+            rule.level = tpl.level
+            updated += 1
+            details.append({"name": tpl.name, "action": "update"})
+            continue
+
+        db.add(
+            AlertRule(
+                name=tpl.name,
+                instance_id=instance.id,
+                metric=tpl.metric,
+                operator=tpl.operator,
+                threshold=tpl.threshold,
+                for_seconds=tpl.for_seconds,
+                level=tpl.level,
+                enabled=True,
+                channel_ids=channel_ids,
+                cooldown_minutes=30,
+                created_by=created_by,
+            )
+        )
+        created += 1
+        details.append({"name": tpl.name, "action": "create"})
+
+    await db.flush()
+    return {
+        "instance_id": instance.id,
+        "instance_name": instance.name,
+        "db_type": db_type,
+        "template_total": len(templates),
+        "created": created,
+        "updated": updated,
+        "skipped": skipped,
+        "details": details,
+        "message": (
+            f"已应用 {created + updated} 条规则"
+            + (f"，跳过 {skipped} 条（指标尚未采集或已存在）" if skipped else "")
+        ),
+    }

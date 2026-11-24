@@ -31,6 +31,20 @@ async def lifespan(app: FastAPI):
         await init_knowledge_data(db)
         await db.commit()
     logger.info("✅ 数据库初始化完成")
+
+    # 告警规则模板：幂等 seed（表空则插入，已有则按代码里的阈值更新）。
+    # 单独 try：模板是「内容」不是「结构」，seed 失败不该阻断服务启动 ——
+    # 没有模板时 apply 会返回明确提示，而不是让整个平台起不来。
+    try:
+        from services.rule_template_service import seed_templates
+        from db.database import AsyncSessionLocal as TplSessionFactory
+        async with TplSessionFactory() as db:
+            stats = await seed_templates(db)
+            await db.commit()
+        if stats["inserted"] or stats["updated"]:
+            logger.info("✅ 告警规则模板已同步: %s", stats)
+    except Exception as e:
+        logger.warning(f"⚠️ 告警规则模板初始化失败（不影响主服务）: {e}")
     os.makedirs("logs", exist_ok=True)
 
     # 启动 APScheduler（定时任务）

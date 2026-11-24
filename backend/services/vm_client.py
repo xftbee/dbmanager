@@ -304,6 +304,15 @@ TREND_METRICS: Dict[str, Dict[str, Any]] = {
         "note": "max_connect 与 aborted 合计。要分因由时用 by (type) 查原始指标",
     },
     # ── 复制 ──
+    "replication_delay": {
+        "promql": 'dbm_replication_delay_seconds{{instance_id="{iid}"}}',
+        "unit": "s",
+        "title": "主备延迟",
+        "spec": "dbm_replication_delay_seconds",
+        "category": "replication",
+        "note": "Seconds_Behind_Master；主库不输出该 series。M1 漏了这一项，"
+                "健康分一直在用但它不在趋势可选清单里",
+    },
     "repl_thread": {
         "promql": 'min(dbm_repl_thread_up{{instance_id="{iid}"}})',
         "unit": "bool",

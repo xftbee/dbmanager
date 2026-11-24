@@ -189,16 +189,18 @@ async def get_instance_health(ctx: ToolContext, args: Dict[str, Any]) -> Dict[st
     from services.health_score import compute_health
     iid = _resolve_instance_id(ctx, args)
     inst = await ctx.ensure_access(iid)
-    health = await compute_health(iid, inst.name)
+    health = await compute_health(iid, inst.name, getattr(inst, "db_type", None))
     return {
         "instance_id": iid,
         "instance_name": inst.name,
         "score": health.get("score"),
         "level": health.get("level"),
         "available": health.get("available"),
+        "covered_dimensions": health.get("covered_dimensions"),
+        "total_dimensions": health.get("total_dimensions"),
         "dimensions": [
             {"name": d.get("name"), "score": d.get("score"), "weight": d.get("weight"),
-             "reason": _trim(d.get("reason"), 200)}
+             "covered": d.get("covered"), "reason": _trim(d.get("reason"), 200)}
             for d in health.get("dimensions", [])
         ],
     }

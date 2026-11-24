@@ -446,8 +446,27 @@ CREATE TABLE `user_instance_access` (
 
 DROP TABLE IF EXISTS `alert_events`;
 DROP TABLE IF EXISTS `alert_rules`;
+DROP TABLE IF EXISTS `alert_rule_templates`;
 DROP TABLE IF EXISTS `alert_channels`;
 DROP TABLE IF EXISTS `metric_targets`;
+
+CREATE TABLE `alert_rule_templates` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `db_type` VARCHAR(20) NOT NULL COMMENT '库类型：mysql/postgresql/oceanbase/oracle',
+  `name` VARCHAR(100) NOT NULL COMMENT '规则名称（同库类型内唯一）',
+  `metric` VARCHAR(50) NOT NULL COMMENT '趋势指标语义名，如 connection_usage_pct',
+  `operator` VARCHAR(5) NOT NULL DEFAULT 'gt' COMMENT 'gt/gte/lt/lte/eq',
+  `threshold` FLOAT NOT NULL COMMENT '阈值',
+  `for_seconds` INT NOT NULL DEFAULT 0 COMMENT '持续满足N秒才触发，0=立即',
+  `level` VARCHAR(20) NOT NULL DEFAULT 'warning' COMMENT 'critical/warning/info',
+  `description` VARCHAR(255) COMMENT '规则意图说明',
+  `enabled` TINYINT(1) NOT NULL DEFAULT 1 COMMENT '模板是否参与应用',
+  `sort_order` INT NOT NULL DEFAULT 0 COMMENT '展示顺序',
+  `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME,
+  UNIQUE KEY `uq_alert_tpl_db_name` (`db_type`, `name`),
+  INDEX `idx_alert_tpl_db` (`db_type`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='告警规则模板（按库类型的默认规则集）';
 
 CREATE TABLE `alert_rules` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,

@@ -8,6 +8,7 @@
 分层：
     L1 静态      compileall（不依赖任何服务）
     L2 离线      security_regression / topology_regression / host_metrics_regression
+                 / metrics_catalog_regression / m2_regression / slo / case / triage / verification
                  （进程内 ASGI 或纯本地采样，只需要 MySQL 在跑）
     L3 链路      alert_storm_e2e（评估器→合并，需要后端 + VM 在跑）
                  p1_p4_e2e_acceptance（P0-P4 跨模块端到端，需要后端 + VM）
@@ -182,6 +183,14 @@ def build_suites(full: bool) -> List[Dict]:
             "title": "指标目录回归（声明/目录/覆盖度/渲染契约）",
             "layer": "L2",
             "cmd": [py, str(tests / "metrics_catalog_regression.py")],
+            "needs": ["mysql"],
+            "timeout": 300,
+        },
+        {
+            "name": "m2",
+            "title": "健康分分母 + 规则模板（覆盖度/磁盘口径/幂等）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "m2_regression.py")],
             "needs": ["mysql"],
             "timeout": 300,
         },
