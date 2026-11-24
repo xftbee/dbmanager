@@ -1,5 +1,5 @@
 """
-指标目录与采集框架回归（M0）
+指标目录与采集框架回归（M0 + M1）
 
 覆盖：
     A 注册表自检：命名/分类/层级/kind 校验真的生效；adapter EMITS 与注册表双向一致
@@ -46,7 +46,9 @@ from services.metrics import (  # noqa: E402
     get,
 )
 from services.metrics.spec import CATEGORIES, LAYERS, MetricSpec  # noqa: E402
-from services.metrics.specs import ALL_SPECS  # noqa: E402
+from services.metrics.adapters import mysql as mysql_adapter  # noqa: E402
+from services.metrics.adapters.base import labeled  # noqa: E402
+from services.metrics.specs import ALL_SPECS, MYSQL_METRICS  # noqa: E402
 
 PASS, FAIL, SKIP = [], [], []
 
@@ -177,9 +179,15 @@ def test_catalog() -> None:
     conn_only = catalog(db_type="mysql", category="connection")
     eq("类别过滤只剩一组", [g["category"] for g in conn_only["groups"]], ["connection"])
 
-    # native 过滤（M0 还没有原生层指标，两个方向都要能正常返回空）
+    # native 过滤：M1 起 MySQL 有 12 个原生层指标
     native_only = catalog(db_type="mysql", native=True)
-    eq("原生层过滤（M0 为空）", sum(len(g["metrics"]) for g in native_only["groups"]), 0)
+    native_count = sum(len(g["metrics"]) for g in native_only["groups"])
+    eq("原生层过滤（M1 为 12）", native_count, len(MYSQL_METRICS))
+    check("原生层指标都带 dbm_mysql_ 前缀",
+          all(m["name"].startswith("dbm_mysql_") for g in native_only["groups"]
+              for m in g["metrics"]),
+          [m["name"] for g in native_only["groups"] for m in g["metrics"]
+           if not m["name"].startswith("dbm_mysql_")])
 
     std = catalog(db_type="mysql", native=False)
     check("标准层过滤有内容", sum(len(g["metrics"]) for g in std["groups"]) > 0)
@@ -220,8 +228,11 @@ def test_coverage() -> None:
     pg = coverage("postgresql")
     eq("PG 已采集 0 项", pg["collected"], 0)
     eq("PG 覆盖率 0", pg["pct"], 0.0)
-    check("PG 无 adapter 时对齐率为 0 而非 None",
-          pg["cloud_pct"] == 0.0, f"{pg['cloud_pct']}")
+    # M1 起对齐率的分母是**外部基准清单**（阿里云 RDS），PG 还没建基准。
+    # 没建基准不等于「全部对齐」，所以必须是 None 而不是 100%/0%：
+    # 把「没测」显示成一个数字，是这个项目一开始就在修的那类错。
+    check("PG 未建基准时对齐率为 None（不是 0 也不是 100）",
+          pg["cloud_pct"] is None, f"{pg['cloud_pct']}")
 
     # 全局口径：不对齐实现，只描述注册表本身
     glob = coverage(None)
@@ -388,6 +399,206 @@ async def test_contract_live() -> None:
 
 
 # ─────────────────────────────────────────────────────────────
+# G M1：MySQL 对齐阿里云（声明 / 折算口径 / 标签 / 对齐率）
+# ─────────────────────────────────────────────────────────────
+
+#: M1 新增的标准层指标。写死在测试里而不是从注册表 diff 出来：
+#: 如果哪天有人删掉一条，从注册表 diff 出来的清单会跟着变，测试就永远不会失败。
+M1_STANDARD = (
+    "dbm_conn_errors_total", "dbm_threads_cached", "dbm_threads_created_total",
+    "dbm_commit_total", "dbm_rollback_total", "dbm_queries_read_total",
+    "dbm_queries_write_total", "dbm_full_scan_total", "dbm_query_latency_avg_seconds",
+    "dbm_slow_query_ratio", "dbm_cache_hit_ratio", "dbm_cache_dirty_pct",
+    "dbm_cache_used_bytes", "dbm_tmp_disk_pct", "dbm_sort_disk_pct",
+    "dbm_table_cache_hit_ratio", "dbm_lock_wait_seconds_total",
+    "dbm_lock_wait_avg_seconds", "dbm_deadlocks_total", "dbm_log_waits_total",
+    "dbm_rollback_ratio", "dbm_repl_thread_up", "dbm_binlog_bytes", "dbm_disk_used_pct",
+)
+
+
+def test_m1_specs() -> None:
+    section("G M1 声明")
+
+    missing = [n for n in M1_STANDARD if n not in REGISTRY]
+    eq("M1 标准指标全部已注册", missing, [])
+
+    # 每条指标都要有 note。note 不是装饰：口径（分母、单位、何时不输出）只能写在这里，
+    # 没有 note 的指标，下一个人接手时一定会算错。
+    no_note = [n for n in M1_STANDARD if REGISTRY[n].note.strip() == ""]
+    eq("M1 标准指标都写了口径说明", no_note, [])
+
+    # 原生层必须 native=True 且只对 mysql 生效：它带引擎特征，别的库没有对应物
+    bad_native = [n for n in MYSQL_METRICS if not n.native]
+    eq("原生层全部标记 native", bad_native, [])
+    bad_scope = [n.name for n in MYSQL_METRICS if n.db_types != ("mysql",)]
+    eq("原生层只声明 mysql", bad_scope, [])
+
+    # 标签类指标：声明了 labels 就必须真的用上（渲染测试覆盖），且不能漏声明
+    conn_err = get("dbm_conn_errors_total")
+    eq("conn_errors_total 声明 type 标签", list(conn_err.labels), ["type"])
+    repl = get("dbm_repl_thread_up")
+    eq("repl_thread_up 声明 thread 标签", list(repl.labels), ["thread"])
+
+    # 磁盘两个口径不能混：一个是数据量绝对值（L2），一个是使用率（L1 主机资源）
+    eq("disk_used_bytes 属于数据库容量", get("dbm_disk_used_bytes").layer, "L2")
+    eq("disk_used_pct 属于主机资源", get("dbm_disk_used_pct").layer, "L1")
+
+    # counter 必须能 rate()，gauge 必须不能 —— 声明层已校验，这里确认没有漏网的
+    bad = [s.name for s in REGISTRY.values()
+           if s.kind == "counter" and not s.name.endswith("_total")]
+    eq("所有 counter 以 _total 结尾", bad, [])
+
+
+def test_m1_derivation() -> None:
+    section("H M1 折算口径")
+
+    # 1) 「取不到」必须返回 None 而不是 0 —— M1 最重要的一条
+    eq("缺失状态变量返回 None", mysql_adapter._s({}, "Innodb_buffer_pool_reads"), None)
+    eq("空值返回 None", mysql_adapter._s({"X": ""}, "X"), None)
+    eq("非法值返回 None", mysql_adapter._s({"X": "abc"}, "X"), None)
+    eq("正常值转 float", mysql_adapter._s({"X": "42"}, "X"), 42.0)
+
+    eq("分母为 0 返回 None", mysql_adapter._ratio(5, 0), None)
+    eq("分子缺失返回 None", mysql_adapter._ratio(None, 10), None)
+    eq("比值正常计算", mysql_adapter._ratio(1, 4), 0.25)
+    eq("百分比上限 100", mysql_adapter._pct(30, 10), 100.0)
+
+    # 2) 非 InnoDB 库（StarRocks/Doris）只有 Com_* 时，不能产出任何 cache_* 指标。
+    #    旧写法补 0 会得到「缓冲池命中率 100%」「脏页 0%」，比不显示更糟。
+    values: dict = {}
+    mysql_adapter._collect_derived(values, {"Com_select": "10"}, {})
+    eq("无 InnoDB 变量时不输出命中率", [k for k in values if "cache" in str(k)], [])
+    eq("无 InnoDB 变量时不输出脏页比", [k for k in values if "dirty" in str(k)], [])
+
+    # 3) 正常输入下的折算
+    status = {
+        "Innodb_buffer_pool_reads": "100",
+        "Innodb_buffer_pool_read_requests": "10000",
+        "Innodb_buffer_pool_pages_total": "1000",
+        "Innodb_buffer_pool_pages_dirty": "50",
+        "Innodb_buffer_pool_pages_data": "800",
+        "Created_tmp_disk_tables": "2",
+        "Created_tmp_tables": "8",
+        "Sort_merge_passes": "10",
+        "Sort_scan": "1",
+        "Sort_range": "0",
+        "Table_open_cache_hits": "900",
+        "Table_open_cache_misses": "100",
+        "Slow_queries": "5",
+        "Questions": "1000",
+        "Com_commit": "30",
+        "Com_rollback": "10",
+        "Innodb_row_lock_waits": "4",
+        "Innodb_row_lock_time": "2000",
+        "Innodb_row_lock_time_avg": "250",
+    }
+    values = {}
+    mysql_adapter._collect_derived(values, status, {})
+    eq("命中率 = 1 - 物理读/逻辑读", values["dbm_cache_hit_ratio"], 0.99)
+    eq("历史名与标准名同值", values["dbm_innodb_buffer_pool_hit_ratio"], 0.99)
+    eq("脏页占比", values["dbm_cache_dirty_pct"], 5.0)
+    eq("缓冲池已用字节 = 页数 × 16K", values["dbm_cache_used_bytes"], 800 * 16384.0)
+    eq("磁盘临时表占比", values["dbm_tmp_disk_pct"], 25.0)
+    # 10 轮归并 / 1 次排序 = 1000%，必须被截到 100：这个比值不是百分比分子，
+    # 只借它表达「排序在落盘」的强弱，超过 100% 会让看板刻度彻底失真
+    eq("磁盘排序占比封顶 100", values["dbm_sort_disk_pct"], 100.0)
+    eq("表缓存命中率", values["dbm_table_cache_hit_ratio"], 0.9)
+    eq("慢查询占比", values["dbm_slow_query_ratio"], 0.005)
+    eq("回滚率 = rollback/(commit+rollback)", values["dbm_rollback_ratio"], 0.25)
+    # 引擎已经给了均值（毫秒）就直接用，不再自己算一遍
+    eq("行锁平均等待优先用引擎值", values["dbm_lock_wait_avg_seconds"], 0.25)
+
+    # 4) 写 QPS 四项相加，缺项不补 0 也不报错
+    values = {}
+    mysql_adapter._collect_basic(values, {"Com_insert": "1", "Com_update": "2",
+                                          "Com_delete": "3", "Com_replace": "4"}, {})
+    eq("写 QPS = 四类之和", values["dbm_queries_write_total"], 10.0)
+    values = {}
+    mysql_adapter._collect_basic(values, {"Com_insert": "1", "Com_delete": "3"}, {})
+    eq("缺项时按已有项求和", values["dbm_queries_write_total"], 4.0)
+
+    # 5) 连接失败必须拆两类，混成一个数就区分不了「客户端风暴」与「服务端拒绝」
+    values = {}
+    mysql_adapter._collect_basic(values, {"Connection_errors_max_connections": "5",
+                                          "Aborted_connects": "7"}, {})
+    labeled_keys = {k for k in values if not isinstance(k, str)}
+    eq("连接失败拆成两个 type", len(labeled_keys), 2)
+    eq("type=max_connect 取拒绝次数",
+       values[labeled("dbm_conn_errors_total", type="max_connect")], 5.0)
+    eq("type=aborted 取握手断开次数",
+       values[labeled("dbm_conn_errors_total", type="aborted")], 7.0)
+
+    # 6) 行锁累计时长毫秒 → 秒
+    values = {}
+    mysql_adapter._collect_basic(values, {"Innodb_row_lock_time": "1500"}, {})
+    eq("行锁等待时长折算成秒", values["dbm_lock_wait_seconds_total"], 1.5)
+
+    # 7) 原生层 gate：非 mysql 不输出原生指标，哪怕状态变量取得到
+    values = {}
+    mysql_adapter._collect_native(values, {"Com_select": "10"}, "starrocks")
+    eq("StarRocks 不输出 dbm_mysql_*", values, {})
+    values = {}
+    mysql_adapter._collect_native(values, {"Com_select": "10"}, "mysql")
+    eq("MySQL 输出原生 com_select", values.get("dbm_mysql_com_select_total"), 10.0)
+
+
+async def test_m1_render() -> None:
+    section("I M1 标签渲染")
+
+    # 同一个指标多条 series：HELP / TYPE 只能写一次。写两次是**格式错误**，
+    # Prometheus 会整批丢弃这个 target 的所有指标 —— 一次采集白干。
+    class _Labeled:
+        EMITS = ("dbm_conn_errors_total", "dbm_repl_thread_up")
+
+        @staticmethod
+        async def collect(*_a, **_k):
+            return {
+                labeled("dbm_conn_errors_total", type="aborted"): 14.0,
+                labeled("dbm_conn_errors_total", type="max_connect"): 0.0,
+                labeled("dbm_repl_thread_up", thread="io"): 1.0,
+            }
+
+    import services.metrics_exporter as me
+
+    orig = me.adapter_for
+    me.adapter_for = lambda _db_type: _Labeled
+    try:
+        out = await _render(_fake(db_type="mysql"), iid=777)
+    finally:
+        me.adapter_for = orig
+
+    _, _, series, problems = _parse(out)
+    eq("标签 series 无格式问题", problems, [])
+    eq("HELP 只出现一次", out.count("# HELP dbm_conn_errors_total"), 1)
+    eq("TYPE 只出现一次", out.count("# TYPE dbm_conn_errors_total"), 1)
+    check("两条 type series 都在",
+          sum(1 for s in series if s.startswith("dbm_conn_errors_total{")) == 2, series)
+    check("标签值写进 series", 'type="aborted"' in out, [s for s in series if "conn_errors" in s])
+    check("复制线程标签写进 series", 'thread="io"' in out, [s for s in series if "repl_thread" in s])
+
+
+def test_m1_cloud() -> None:
+    section("J M1 云厂商对齐")
+
+    cov = coverage("mysql")
+    # 分母来自外部基准清单（阿里云 RDS MySQL 标准监控），不是「我们声明了多少」。
+    # 后者删一个指标就能让比例变好看，那不叫对齐率。
+    eq("基准清单 43 项", cov["cloud_total"], 43)
+    eq("已对齐 40 项", cov["cloud_covered"], 40)
+    eq("对齐率 93.0%", cov["cloud_pct"], 93.0)
+    eq("缺口 3 项", len(cov["cloud_missing"]), 3)
+    check("缺口列出的都是真正缺的",
+          set(cov["cloud_missing"]) == {"IOPS使用率", "binlog日志生成量", "连接使用率"},
+          cov["cloud_missing"])
+    # 每个缺口都要有原因，否则「为什么没有」永远只能靠猜
+    gaps = cov["cloud_gaps"]
+    check("每个缺口都有原因说明",
+          all(g in gaps and gaps[g].strip() for g in cov["cloud_missing"]),
+          [g for g in cov["cloud_missing"] if g not in gaps])
+    check("未建基准的库不下结论", coverage("postgresql")["cloud_pct"] is None)
+
+
+# ─────────────────────────────────────────────────────────────
 # F HTTP
 # ─────────────────────────────────────────────────────────────
 
@@ -447,6 +658,10 @@ async def main_async() -> int:
     test_coverage()
     await test_render()
     await test_contract_live()
+    test_m1_specs()
+    test_m1_derivation()
+    await test_m1_render()
+    test_m1_cloud()
     await test_http()
 
     # 释放元数据库连接池：不 dispose 的话 pool 里的 aiomysql 连接会拖到进程退出、

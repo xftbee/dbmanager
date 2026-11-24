@@ -113,7 +113,7 @@ npm run build        # 构建到 dist/
 
 ```bash
 cd dbmanager/backend && source venv/bin/activate
-python tests/run_all.py            # 十二个套件，约 65s（详见「踩坑记录」第 17 条）
+python tests/run_all.py            # 十二个套件，约 35s（详见「踩坑记录」第 17 条）
 
 # 一次性启用 pre-push 钩子（新克隆必做，钩子文件本身随仓库分发）
 git config core.hooksPath .githooks
@@ -153,7 +153,7 @@ curl http://localhost:8000/api/health
 │                                                           │
 │  api/v1/router.py (prefix=/api/v1)                        │
 │      │                                                    │
-│  api/v1/endpoints/ (29 模块, 217 路由)                    │
+│  api/v1/endpoints/ (29 模块, 218 路由)                    │
 │      │                                                    │
 │  services/ (51 服务 + metrics/ 指标框架)                        │
 │      │                                                    │
@@ -1505,6 +1505,36 @@ host）在 registry 里单独识别，覆盖度统计也与 adapter 覆盖度分
 66 行里 HELP、TYPE、指标顺序全部一致，只有耗时数值不同。自测只能证明被断言的
 行为没坏，diff 才能证明没被断言的行为也没坏。
 
+### 26. 「取不到」和「等于 0」在类型系统里长得一样
+
+M1 把 MySQL 指标从 12 项补到 47 项时，最容易犯的错不是公式算错，是 `dict.get(key, 0)`。
+
+adapter 被 TiDB / StarRocks / Doris / OceanBase 复用（都走 MySQL 协议），但它们的
+`SHOW GLOBAL STATUS` 里没有 `Innodb_*`。M0 的写法是 `_num(status.get("Innodb_buffer_pool_read_requests"))`，
+缺值补 0，于是 `1 - reads/requests` 在分母为 0 时返回 **1.0** ——「缓冲池命中率 100%」。
+健康分给它满分，看板上一条笔直的绿线，而这台库根本没有 InnoDB。
+
+M1 统一改成 `_s()` 返回 `Optional[float]`：取不到就**不输出该 series**。0 是「确定是这个值」，
+None 是「没测到」，只有前者可以进健康分与告警。这条改动比多采 35 个指标重要得多。
+
+配套的两个坑：
+
+1. 原生层必须按 `db_type` gate。StarRocks 上真取到 `Com_select` 时，不 gate 就会输出
+   `dbm_mysql_com_select_total` —— 指标名里的 mysql 从此不是事实，所有按名字前缀过滤的逻辑
+   （看板分组、告警规则、目录页）同时失效。宁可少一个数字，不要一个标签错误的数字。
+2. 对齐率的分母必须来自**外部**。第一版用「我们自己声明了 cloud_name 的指标数」当分母，
+   删掉一个指标反而让比例上升 —— 那不叫对齐率，叫自评。换成 `CLOUD_BASELINE`
+   （阿里云 RDS 43 项固定清单）后，93.0% 的含义才是「还差 3 项」。
+
+另外两个只在真机上才暴露的细节：
+
+- **MySQL 8.4 移除了 `Innodb_deadlocks` 与 `Innodb_history_list_length`**，改到
+  `information_schema.INNODB_METRICS`（`lock_deadlocks` / `trx_rseg_history_len`）。
+  只按 8.0 的变量名写，这两项在 8.4 上永远「未采集」，目录页看着像 adapter 没实现。
+- **HELP / TYPE 对同一指标只能出现一次**。带标签的指标若每条 series 都写一遍 HELP，
+  Prometheus 判为格式错误并**整批丢弃**这个 target 的所有指标 —— 一次采集白干，
+  日志里只有一行 duplicate metrics。测试里专门断言 `out.count("# HELP ...") == 1`。
+
 ---
 
-*最后更新：2026-11-23*
+*最后更新：2026-11-24*

@@ -41,6 +41,56 @@ def supports(name: str, db_type: Optional[str]) -> bool:
     return bool(spec and spec.supports(db_type))
 
 
+#: 云厂商监控项基准清单（外部标准，不随我们实现了什么而变）。
+#:
+#: 为什么必须写死在这里：如果分母取「我们自己声明了 cloud_name 的指标」，那删掉一个
+#: 指标就能让对齐率从 90% 涨到 100% —— 等于自证。有了这份固定清单，`cloud_pct` 才是
+#: 「和阿里云 RDS 还差多少」的答案，`cloud_missing` 才是下一步该补什么。
+#:
+#: 来源：阿里云 RDS MySQL「标准监控」（2026-11 核对）。腾讯云 CDB 的并集差异项
+#: （代理层、备份进度、线程池队列深度）不在此列 —— 它们是云产品自身的组件指标，
+#: 自建实例上不存在，硬凑没有意义。
+CLOUD_BASELINE: Dict[str, Tuple[str, ...]] = {
+    "mysql": (
+        # 资源与可用性
+        "CPU使用率", "内存使用率", "磁盘使用率", "磁盘吞吐量", "IOPS使用率",
+        "网络流入带宽", "网络流出带宽", "实例状态", "运行时长",
+        # 连接
+        "连接数", "活跃连接数", "连接使用率", "最大连接数", "最大连接数（历史峰值）",
+        "连接失败数", "线程池中线程数", "创建线程数",
+        # 吞吐与延迟
+        "QPS", "TPS", "读QPS", "写QPS", "慢查询数", "慢SQL占比", "全表扫描", "平均响应时间",
+        # 缓存
+        "InnoDB缓冲池命中率", "脏页占比", "缓冲池使用量", "磁盘临时表占比",
+        "磁盘排序占比", "表缓存命中率", "打开表数",
+        # 锁与事务
+        "InnoDB行锁等待次数", "InnoDB行锁等待时间", "行锁平均等待时间",
+        "死锁次数", "InnoDB日志等待次数", "事务回滚率",
+        # 复制与日志
+        "主备延迟", "复制线程状态", "binlog日志占用量", "binlog日志生成量",
+        # 容量
+        "表空间使用量",
+    ),
+}
+
+#: 已知缺口的原因。放这里而不是散在文档里，是为了让 `/metrics/unsupported` 能
+#: 直接回答「为什么这项没有」，而不是让运维自己去翻代码。
+CLOUD_GAPS: Dict[str, Dict[str, str]] = {
+    "mysql": {
+        "IOPS使用率": "宿主机只采了字节速率，没有 IOPS 计数器（需 /proc/diskstats 的 "
+                      "reads/writes completed，M2 补 dbm_host_disk_iops）",
+        "binlog日志生成量": "MySQL 不暴露 binlog 写入字节的累计计数器；用文件总量差分会被 "
+                            "purge 打断（总量下降 → rate 为负），需在查询侧加 clamp 估算",
+        "连接使用率": "已具备数据（connections_current / connections_limit），"
+                      "但由前端 PromQL 现算，未固化为独立指标",
+    },
+}
+
+
+def cloud_baseline(db_type: Optional[str]) -> Tuple[str, ...]:
+    return CLOUD_BASELINE.get((db_type or "").lower(), ())
+
+
 def adapter_for(db_type: Optional[str]):
     """按库类型取 adapter 类；未实现返回 None。
 
@@ -200,8 +250,21 @@ def coverage(db_type: Optional[str] = None) -> Dict[str, Any]:
         if spec.name in emitted or spec.name in platform:
             b["collected"] += 1
 
-    cloud_items = {s.cloud_name for s in applicable if s.cloud_name}
-    covered = {s.cloud_name for s in collected if s.cloud_name}
+    # 平台指标（dbm_up / dbm_host_*）与云监控项直接对应（「实例状态」「CPU 使用率」），
+    # 它们由 exporter 直接产出、不在 adapter EMITS 里。不算进来的话，阿里云 19 项里会有
+    # 6 项永远显示「未对齐」，而实际上这些图早就在画了。
+    covered = {
+        s.cloud_name
+        for s in applicable
+        if s.cloud_name and (s.name in emitted or s.name in platform)
+    }
+    # 分母用外部基准而不是「自己声明过的项」：前者固定，删指标不会让比例变好看。
+    # 没有基准的库类型返回 None 而不是 100% —— 「没建基准」和「全部对齐」是两件事，
+    # 把前者显示成后者，正是这个项目一开始犯的错（无数据的维度按满分算）。
+    baseline = cloud_baseline(key)
+    missing = [c for c in baseline if c not in covered]
+    cloud_total = len(baseline)
+    cloud_covered = len([c for c in baseline if c in covered])
 
     def pct(a: int, b: int) -> float:
         return round(a / b * 100, 1) if b else 0.0
@@ -214,9 +277,11 @@ def coverage(db_type: Optional[str] = None) -> Dict[str, Any]:
         "collected": len(collected),
         "collected_platform": len([n for n in platform if supports(n, key)]),
         "pct": pct(len(collected), len(adapter_scope)),
-        "cloud_total": len(cloud_items),
-        "cloud_covered": len(covered),
-        "cloud_pct": pct(len(covered), len(cloud_items)) if cloud_items else None,
+        "cloud_total": cloud_total,
+        "cloud_covered": cloud_covered,
+        "cloud_pct": pct(cloud_covered, cloud_total) if cloud_total else None,
+        "cloud_missing": missing,
+        "cloud_gaps": CLOUD_GAPS.get(key, {}),
         "by_category": by_category,
         "by_layer": by_layer,
     }

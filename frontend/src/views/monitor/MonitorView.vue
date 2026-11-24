@@ -103,7 +103,7 @@
             <optgroup v-for="g in trendMetricGroups" :key="g.label" :label="g.label"
               style="background: #1a2744; color: #8b9bb4">
               <option v-for="m in g.items" :key="m.key" :value="m.key" style="background: #1a2744">
-                {{ m.label }}
+                {{ m.label }}{{ m.host_only ? '（仅本机实例）' : '' }}
               </option>
             </optgroup>
           </select>
@@ -607,7 +607,9 @@ const loadInstances = async () => {
   }
 }
 
-const onInstanceChange = () => {
+const onInstanceChange = async () => {
+  // 指标清单跟库类型绑定：换实例必须重拉，否则 PG 实例的下拉里还留着 InnoDB 项
+  await loadTrendMetrics()
   refreshAll()
 }
 
@@ -697,8 +699,9 @@ const loadTransactions = async () => {
 }
 
 // ── 趋势 Tab ──────────────────────────────────────────────
-// 宿主机指标只有「与采集器同机部署」的实例有数据，远程实例选到会显示空曲线
-const trendMetricGroups = [
+// 指标清单由后端 /metrics/trends 按库类型下发（PG 实例不该出现「缓冲池脏页」）。
+// 下面这份硬编码只在接口不可用时兜底 —— 它一定会过时，所以不作为主数据源。
+const FALLBACK_TREND_GROUPS = [
   {
     label: '数据库指标',
     items: [
@@ -706,24 +709,37 @@ const trendMetricGroups = [
       { key: 'connections', label: '连接数' },
       { key: 'threads_running', label: '活跃线程' },
       { key: 'slow_queries_rate', label: '慢查询速率' },
-      { key: 'buffer_pool_hit_ratio', label: '缓冲池命中率' },
-      { key: 'lock_waits', label: '锁等待' },
-      { key: 'disk_used', label: '磁盘占用' },
       { key: 'up', label: '连通性' },
     ],
   },
-  {
-    label: '宿主机指标（仅本机实例）',
-    items: [
-      { key: 'host_cpu', label: '宿主机 CPU' },
-      { key: 'host_iowait', label: '宿主机 iowait' },
-      { key: 'host_mem', label: '宿主机内存' },
-      { key: 'host_disk_used', label: '宿主机磁盘使用率' },
-      { key: 'host_disk_read', label: '宿主机磁盘读吞吐' },
-      { key: 'host_disk_write', label: '宿主机磁盘写吞吐' },
-    ],
-  },
 ]
+const trendMetricGroups = ref<any[]>(FALLBACK_TREND_GROUPS)
+
+const currentInstanceDbType = computed(() => {
+  const hit = instances.value.find((i: any) => i.id === selectedInstanceId.value)
+  return hit?.db_type as string | undefined
+})
+
+const loadTrendMetrics = async () => {
+  try {
+    const res: any = await monitorApi.getTrendMetrics(currentInstanceDbType.value)
+    const groups = res?.groups ?? []
+    trendMetricGroups.value = groups.length ? groups : FALLBACK_TREND_GROUPS
+  } catch (e) {
+    // 接口挂了也要能画图：退回最小可用集合，而不是让下拉空掉
+    console.warn('趋势指标清单加载失败，使用内置兜底', e)
+    trendMetricGroups.value = FALLBACK_TREND_GROUPS
+  }
+  // 切实例后当前选中的指标可能不适用（MySQL → PG 时 lock_waits 仍在，但
+  // cache_dirty_pct 会消失）。不纠正的话会请求一个该库没有的指标，然后画一条空线。
+  const keys = new Set<string>(
+    trendMetricGroups.value.flatMap((g: any) => g.items.map((i: any) => i.key))
+  )
+  if (!keys.has(trendMetric.value)) {
+    trendMetric.value = trendMetricGroups.value[0]?.items?.[0]?.key ?? 'qps'
+  }
+}
+
 const trendRangeOptions = [
   { key: '1h', label: '1 小时' },
   { key: '24h', label: '24 小时' },
@@ -834,6 +850,7 @@ watch([trendMetric, trendRange], () => {
 // Lifecycle
 onMounted(async () => {
   await loadInstances()
+  await loadTrendMetrics()
   if (selectedInstanceId.value) {
     await refreshAll()
   }

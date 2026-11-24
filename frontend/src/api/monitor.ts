@@ -164,6 +164,14 @@ export const monitorApi = {
     return http.get(`${BASE}/trend`, { params: { instance_id: instanceId, metric, range } })
   },
 
+  /**
+   * 趋势图可选的指标清单（后端按库类型过滤并按语义类别分组）。
+   * 加指标时只改后端 TREND_METRICS，前端不必再硬编码一份。
+   */
+  getTrendMetrics(dbType?: string) {
+    return http.get('/metrics/trends', { params: dbType ? { db_type: dbType } : {} })
+  },
+
   // VM 采集链路健康状态
   getVMStatus() {
     return http.get(`${BASE}/vm-status`)

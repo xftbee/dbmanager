@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional
 from models.connection import DbConnection
 from services.host_metrics import is_local_host, sample_host_metrics
 from services.metrics import adapter_for, get as get_spec
+from services.metrics.adapters.base import split_key
 
 logger = logging.getLogger(__name__)
 
@@ -107,41 +108,55 @@ class MetricsExporter:
             logger.warning("实例 %s 采集失败: %s", instance_id, e)
 
         lines: List[str] = []
+        # 同一指标可能有多条 series（conn_errors_total{type}、repl_thread_up{thread}），
+        # HELP / TYPE 只能出现一次 —— 重复写会被 Prometheus 判为格式错误整批丢弃。
+        declared: set = set()
 
-        def emit(name: str, help_text: str, mtype: str, value: Any) -> None:
-            lines.append(f"# HELP {name} {help_text}")
-            lines.append(f"# TYPE {name} {mtype}")
-            lines.append(f"{name}{{{labels}}} {value}")
-
-        def emit_spec(name: str, value: Any, fallback_help: Optional[str] = None,
-                      fallback_kind: Optional[str] = None) -> None:
-            """按注册表输出。注册表缺失时退回旧逻辑并记 warning —— 这种情况说明
-            adapter 输出了一个没声明的指标，测试会失败，生产上不能因此丢数据。"""
+        def emit(name: str, value: Any, labels_extra: Optional[Dict[str, str]] = None) -> None:
+            """按注册表输出一条 series。注册表缺失时退回旧逻辑并记 warning ——
+            这种情况说明 adapter 输出了一个没声明的指标，测试会失败，生产上不能因此丢数据。"""
             spec = get_spec(name)
             if spec is None:
                 logger.warning("指标 %s 未在注册表声明，按默认规则输出", name)
-                kind = fallback_kind or ("counter" if name.endswith("_total") else "gauge")
-                emit(name, fallback_help or name, kind, value)
-                return
-            emit(name, spec.help, spec.kind, value)
+                kind = "counter" if name.endswith("_total") else "gauge"
+                help_text = name
+            else:
+                kind = spec.kind
+                help_text = spec.help
+                # 声明了标签却输出不带标签的 series，会让下游 sum() 与 by() 行为不一致；
+                # 反过来输出未声明的标签，则是实现与目录脱节。两种都只在本进程日志里提示，
+                # 真正的拦截在 tests/metrics_catalog_regression.py。
+                want = set(spec.labels)
+                got = set((labels_extra or {}).keys())
+                if want != got:
+                    logger.debug("指标 %s 标签不符（声明 %s / 实际 %s）", name, want, got)
+            if name not in declared:
+                declared.add(name)
+                lines.append(f"# HELP {name} {help_text}")
+                lines.append(f"# TYPE {name} {kind}")
+            full = labels
+            if labels_extra:
+                full += "," + ",".join(
+                    f'{k}="{_escape_label(v)}"' for k, v in labels_extra.items()
+                )
+            lines.append(f"{name}{{{full}}} {value}")
 
-        emit_spec("dbm_up", up)
-        emit_spec(
-            "dbm_scrape_duration_seconds",
-            round(time.perf_counter() - started, 4),
-        )
-        emit_spec("dbm_exporter_errors_total", _error_counter.get(instance_id, 0))
+        emit("dbm_up", up)
+        emit("dbm_scrape_duration_seconds", round(time.perf_counter() - started, 4))
+        emit("dbm_exporter_errors_total", _error_counter.get(instance_id, 0))
 
-        for name, value in values.items():
-            emit_spec(name, value)
+        for key, value in values.items():
+            name, extra = split_key(key)
+            emit(name, value, extra)
 
         # ── 宿主机层指标（仅与 exporter 同机的实例）─────────────────
         # 远程实例不输出 dbm_host_*：没有 agent 就采不到，编一个 0 会污染基线告警。
         # 单独 try 包裹，主机采集失败绝不影响已经渲染好的 DB 指标。
         if is_local_host(getattr(instance, "host", None)):
             try:
-                for name, value in sample_host_metrics().items():
-                    emit_spec(name, value)
+                for key, value in sample_host_metrics().items():
+                    name, extra = split_key(key)
+                    emit(name, value, extra)
             except Exception as e:  # noqa: BLE001
                 logger.debug("宿主机指标渲染失败 instance=%s: %s", instance_id, e)
 

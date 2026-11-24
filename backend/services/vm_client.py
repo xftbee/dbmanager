@@ -107,86 +107,325 @@ class VMClient:
 
 # ── 指标语义层：前端语义名 → PromQL ──────────────────────────────
 
-# 每个语义名的取值函数接收 instance_id，返回 PromQL 字符串
-TREND_METRICS: Dict[str, Dict[str, str]] = {
-    # name: {promql, unit, title}
+# 每个语义名对应一段 PromQL 模板（{iid} 会被替换成实例 ID）。
+#
+# `spec` 指向注册表里的指标名，有两个用途：
+#   1. 按库类型过滤 —— PG 实例的下拉里不该出现「缓冲池脏页」（它没有 InnoDB）；
+#   2. 让「趋势图能画哪些」与「采集了哪些」由同一份声明驱动，不再两边各写一遍。
+# `category` 用注册表同一套语义类别，前端按它分组，加指标不用改前端。
+#
+# 需要标签的指标一律在这里聚合成单条曲线（min/sum）。前端趋势图目前是单曲线，
+# 多系列要等画布支持多 y 轴/图例，到时候把 by() 加回来即可，不要为此改指标名。
+TREND_METRICS: Dict[str, Dict[str, Any]] = {
+    # ── 吞吐 ──
     "qps": {
         "promql": 'rate(dbm_questions_total{{instance_id="{iid}"}}[5m])',
         "unit": "queries/s",
         "title": "QPS（每秒查询数）",
+        "spec": "dbm_questions_total",
+        "category": "throughput",
     },
+    "tps": {
+        "promql": 'rate(dbm_commit_total{{instance_id="{iid}"}}[5m]) + rate(dbm_rollback_total{{instance_id="{iid}"}}[5m])',
+        "unit": "tps",
+        "title": "TPS（提交+回滚）",
+        "spec": "dbm_commit_total",
+        "category": "throughput",
+        "note": "回滚也算事务，只统计 commit 会把「大量回滚」误读成业务量下降",
+    },
+    "read_qps": {
+        "promql": 'rate(dbm_queries_read_total{{instance_id="{iid}"}}[5m])',
+        "unit": "queries/s",
+        "title": "读 QPS",
+        "spec": "dbm_queries_read_total",
+        "category": "throughput",
+    },
+    "write_qps": {
+        "promql": 'rate(dbm_queries_write_total{{instance_id="{iid}"}}[5m])',
+        "unit": "queries/s",
+        "title": "写 QPS",
+        "spec": "dbm_queries_write_total",
+        "category": "throughput",
+    },
+    "full_scan_rate": {
+        "promql": 'rate(dbm_full_scan_total{{instance_id="{iid}"}}[5m])',
+        "unit": "次/s",
+        "title": "全表扫描速率",
+        "spec": "dbm_full_scan_total",
+        "category": "throughput",
+    },
+    # ── 连接 ──
     "connections": {
         "promql": 'dbm_connections_current{{instance_id="{iid}"}}',
         "unit": "count",
         "title": "当前连接数",
+        "spec": "dbm_connections_current",
+        "category": "connection",
     },
     "connection_usage_pct": {
         "promql": 'dbm_connections_current{{instance_id="{iid}"}} / clamp_min(dbm_connections_limit{{instance_id="{iid}"}}, 1) * 100',
         "unit": "%",
         "title": "连接使用率",
+        "spec": "dbm_connections_current",
+        "category": "connection",
     },
     "threads_running": {
         "promql": 'dbm_connections_running{{instance_id="{iid}"}}',
         "unit": "count",
         "title": "活跃线程数",
+        "spec": "dbm_connections_running",
+        "category": "connection",
     },
+    "threads_cached": {
+        "promql": 'dbm_threads_cached{{instance_id="{iid}"}}',
+        "unit": "count",
+        "title": "线程缓存空闲数",
+        "spec": "dbm_threads_cached",
+        "category": "connection",
+    },
+    # ── 延迟 ──
     "slow_queries_rate": {
         "promql": 'rate(dbm_slow_queries_total{{instance_id="{iid}"}}[5m])',
         "unit": "queries/s",
         "title": "慢查询速率",
+        "spec": "dbm_slow_queries_total",
+        "category": "latency",
     },
+    "slow_query_ratio": {
+        "promql": 'dbm_slow_query_ratio{{instance_id="{iid}"}} * 100',
+        "unit": "%",
+        "title": "慢查询占比",
+        "spec": "dbm_slow_query_ratio",
+        "category": "latency",
+        "note": "slow_query_log 关闭时恒为 0，这个 0 是「没测」不是「没问题」",
+    },
+    "query_latency_ms": {
+        "promql": 'dbm_query_latency_avg_seconds{{instance_id="{iid}"}} * 1000',
+        "unit": "ms",
+        "title": "语句平均耗时",
+        "spec": "dbm_query_latency_avg_seconds",
+        "category": "latency",
+        "note": "自实例启动至今的累计平均，钝化严重，只看长期漂移",
+    },
+    # ── 缓存 ──
     "buffer_pool_hit_ratio": {
         "promql": 'dbm_innodb_buffer_pool_hit_ratio{{instance_id="{iid}"}} * 100',
         "unit": "%",
         "title": "缓冲池命中率",
+        "spec": "dbm_innodb_buffer_pool_hit_ratio",
+        "category": "cache",
     },
+    "cache_dirty_pct": {
+        "promql": 'dbm_cache_dirty_pct{{instance_id="{iid}"}}',
+        "unit": "%",
+        "title": "缓冲池脏页占比",
+        "spec": "dbm_cache_dirty_pct",
+        "category": "cache",
+    },
+    "cache_used": {
+        "promql": 'dbm_cache_used_bytes{{instance_id="{iid}"}} / 1024 / 1024',
+        "unit": "MB",
+        "title": "缓冲池使用量",
+        "spec": "dbm_cache_used_bytes",
+        "category": "cache",
+    },
+    "tmp_disk_pct": {
+        "promql": 'dbm_tmp_disk_pct{{instance_id="{iid}"}}',
+        "unit": "%",
+        "title": "磁盘临时表占比",
+        "spec": "dbm_tmp_disk_pct",
+        "category": "cache",
+    },
+    "sort_disk_pct": {
+        "promql": 'dbm_sort_disk_pct{{instance_id="{iid}"}}',
+        "unit": "%",
+        "title": "磁盘排序占比",
+        "spec": "dbm_sort_disk_pct",
+        "category": "cache",
+    },
+    "table_cache_hit": {
+        "promql": 'dbm_table_cache_hit_ratio{{instance_id="{iid}"}} * 100',
+        "unit": "%",
+        "title": "表缓存命中率",
+        "spec": "dbm_table_cache_hit_ratio",
+        "category": "cache",
+    },
+    # ── 锁与事务 ──
     "lock_waits": {
         "promql": 'dbm_lock_waits_current{{instance_id="{iid}"}}',
         "unit": "count",
         "title": "行锁等待数",
+        "spec": "dbm_lock_waits_current",
+        "category": "lock",
     },
+    "lock_wait_time": {
+        "promql": 'rate(dbm_lock_wait_seconds_total{{instance_id="{iid}"}}[5m])',
+        "unit": "s/s",
+        "title": "行锁等待时长速率",
+        "spec": "dbm_lock_wait_seconds_total",
+        "category": "lock",
+    },
+    "lock_wait_avg": {
+        "promql": 'dbm_lock_wait_avg_seconds{{instance_id="{iid}"}} * 1000',
+        "unit": "ms",
+        "title": "行锁平均等待时长",
+        "spec": "dbm_lock_wait_avg_seconds",
+        "category": "lock",
+    },
+    "deadlock_rate": {
+        "promql": 'increase(dbm_deadlocks_total{{instance_id="{iid}"}}[5m])',
+        "unit": "次/5m",
+        "title": "死锁次数（5 分钟增量）",
+        "spec": "dbm_deadlocks_total",
+        "category": "lock",
+        "note": "用 increase 而不是 rate：死锁是稀疏事件，rate 会把一次死锁摊成一条永远不为 0 的细线",
+    },
+    "log_waits_rate": {
+        "promql": 'rate(dbm_log_waits_total{{instance_id="{iid}"}}[5m])',
+        "unit": "次/s",
+        "title": "InnoDB 日志等待速率",
+        "spec": "dbm_log_waits_total",
+        "category": "transaction",
+    },
+    "rollback_ratio": {
+        "promql": 'dbm_rollback_ratio{{instance_id="{iid}"}} * 100',
+        "unit": "%",
+        "title": "事务回滚率",
+        "spec": "dbm_rollback_ratio",
+        "category": "transaction",
+    },
+    # ── 错误 ──
+    "conn_errors_rate": {
+        "promql": 'sum(rate(dbm_conn_errors_total{{instance_id="{iid}"}}[5m]))',
+        "unit": "次/s",
+        "title": "连接失败速率（合计）",
+        "spec": "dbm_conn_errors_total",
+        "category": "error",
+        "note": "max_connect 与 aborted 合计。要分因由时用 by (type) 查原始指标",
+    },
+    # ── 复制 ──
+    "repl_thread": {
+        "promql": 'min(dbm_repl_thread_up{{instance_id="{iid}"}})',
+        "unit": "bool",
+        "title": "复制线程状态（io/sql 取低）",
+        "spec": "dbm_repl_thread_up",
+        "category": "replication",
+        "note": "取 min：io 或 sql 任一停摆都算异常；主库无此 series，曲线为空",
+    },
+    # ── 容量 ──
     "disk_used": {
         "promql": 'dbm_disk_used_bytes{{instance_id="{iid}"}} / 1024 / 1024',
         "unit": "MB",
         "title": "数据磁盘占用",
+        "spec": "dbm_disk_used_bytes",
+        "category": "capacity",
     },
+    "disk_used_pct": {
+        "promql": 'dbm_disk_used_pct{{instance_id="{iid}"}}',
+        "unit": "%",
+        "title": "数据盘使用率",
+        "spec": "dbm_disk_used_pct",
+        "category": "capacity",
+        "note": "判容量用这个，不是「数据磁盘占用」—— 后者是数据量绝对值",
+    },
+    "binlog_size": {
+        "promql": 'dbm_binlog_bytes{{instance_id="{iid}"}} / 1024 / 1024',
+        "unit": "MB",
+        "title": "binlog 占用",
+        "spec": "dbm_binlog_bytes",
+        "category": "capacity",
+    },
+    # ── 可用性 ──
     "up": {
         "promql": 'dbm_up{{instance_id="{iid}"}}',
         "unit": "bool",
         "title": "实例连通性",
+        "spec": "dbm_up",
+        "category": "availability",
     },
-    # ── 宿主机层（仅本机部署的实例有数据，远程实例返回空曲线）──
+    # ── 宿主机层（仅与采集器同机的实例有数据，远程实例曲线为空）──
     "host_cpu": {
         "promql": 'dbm_host_cpu_percent{{instance_id="{iid}"}}',
         "unit": "%",
         "title": "宿主机 CPU 使用率",
+        "spec": "dbm_host_cpu_percent",
+        "category": "resource",
     },
     "host_iowait": {
         "promql": 'dbm_host_iowait_percent{{instance_id="{iid}"}}',
         "unit": "%",
         "title": "宿主机 iowait 占比",
+        "spec": "dbm_host_iowait_percent",
+        "category": "resource",
     },
     "host_mem": {
         "promql": 'dbm_host_mem_used_percent{{instance_id="{iid}"}}',
         "unit": "%",
         "title": "宿主机内存使用率",
+        "spec": "dbm_host_mem_used_percent",
+        "category": "resource",
     },
     "host_disk_used": {
         "promql": 'dbm_host_disk_used_percent{{instance_id="{iid}"}}',
         "unit": "%",
         "title": "宿主机磁盘使用率",
+        "spec": "dbm_host_disk_used_percent",
+        "category": "resource",
     },
     "host_disk_write": {
         "promql": 'dbm_host_disk_io_write_bytes_per_sec{{instance_id="{iid}"}}',
         "unit": "B/s",
         "title": "宿主机磁盘写入吞吐",
+        "spec": "dbm_host_disk_io_write_bytes_per_sec",
+        "category": "resource",
     },
     "host_disk_read": {
         "promql": 'dbm_host_disk_io_read_bytes_per_sec{{instance_id="{iid}"}}',
         "unit": "B/s",
         "title": "宿主机磁盘读取吞吐",
+        "spec": "dbm_host_disk_io_read_bytes_per_sec",
+        "category": "resource",
     },
 }
+
+#: 宿主机指标只在实例与采集器同机时才有数据。趋势下拉里单独分组并标注，
+#: 避免运维在远程实例上选到一条永远空白的曲线然后怀疑采集坏了。
+HOST_TREND_PREFIX = "host_"
+
+
+def available_trends(db_type: Optional[str] = None) -> List[Dict[str, Any]]:
+    """按库类型过滤 + 按语义类别分组，供前端趋势下拉直接渲染。
+
+    过滤依据是 `spec` 在注册表里是否适用该库类型：PG 实例不会列出
+    「缓冲池脏页占比」，MySQL 实例会。没有 `spec` 的项（理论上不该有）一律保留，
+    宁可多显示一个空曲线，也不要因为漏字段把整组指标藏起来。
+    """
+    from services.metrics import supports
+    from services.metrics.spec import CATEGORIES
+
+    groups: Dict[str, List[Dict[str, Any]]] = {}
+    for key, meta in TREND_METRICS.items():
+        spec_name = meta.get("spec")
+        if db_type and spec_name and not supports(str(spec_name), db_type):
+            continue
+        cat = str(meta.get("category") or "meta")
+        groups.setdefault(cat, []).append({
+            "key": key,
+            "label": meta.get("title") or key,
+            "unit": meta.get("unit"),
+            "note": meta.get("note", ""),
+            "host_only": key.startswith(HOST_TREND_PREFIX),
+        })
+
+    # 按 CATEGORIES 的定义顺序输出：从「能不能用」到「用得怎么样」，
+    # 与指标目录页保持一致，读者不用记两套顺序。
+    ordered: List[Dict[str, Any]] = []
+    for ckey, clabel in CATEGORIES.items():
+        items = groups.get(ckey)
+        if items:
+            ordered.append({"category": ckey, "label": clabel, "items": items})
+    return ordered
+
 
 # 区间范围 → (start_offset 秒, step)
 RANGE_PRESETS: Dict[str, Any] = {
