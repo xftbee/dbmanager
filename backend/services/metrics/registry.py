@@ -121,6 +121,15 @@ def adapter_for(db_type: Optional[str]):
             logger.warning("OceanBase adapter 导入失败（检查 aiomysql 是否安装）")
             return None
         return OceanBaseAdapter
+    # Oracle：M5 起接入。驱动是 python-oracledb（thin 模式，不需要 Instant Client），
+    # 同步 API，adapter 内部整轮丢进线程池。漏装驱动时降级为「待接入」而不是 500。
+    if key == "oracle":
+        try:
+            from services.metrics.adapters.oracle import OracleAdapter
+        except ImportError:
+            logger.warning("Oracle adapter 导入失败（检查 oracledb 是否安装）")
+            return None
+        return OracleAdapter
     return None
 
 

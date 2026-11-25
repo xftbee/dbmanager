@@ -4,6 +4,7 @@ Database executor services for MySQL, PostgreSQL, MongoDB, Redis
 import time
 import json
 import asyncio
+import datetime
 from typing import Any, Dict, List, Optional, Tuple
 from models.connection import DbConnection
 from services.connection_service import ConnectionService
@@ -742,3 +743,258 @@ class DM8Executor:
             return {"columns": columns, "indexes": []}
         except Exception as e:
             raise Exception(f"获取达梦表结构失败: {str(e)}")
+
+
+# ============= Oracle Executor (python-oracledb thin 模式) =============
+class OracleExecutor:
+    """Oracle：python-oracledb **thin 模式**（不需要 Instant Client）
+
+    两个与 MySQL/PG 不同、必须写清楚的前提：
+
+    1. **thin 模式只认 service_name，不认 SID**。DSN 只能是
+       `host:port/service_name`；想用 SID（如 `ORCL`）就得装 Instant Client 走
+       thick 模式，那样部署成本陡增（每台机器都要装几百 MB 的客户端库）。
+       所以平台里实例的 `database` 字段在 Oracle 上表示 **service_name**
+       （`ORCLPDB1` / `XEPDB1` / `pdb1.xxx.oraclecloud.com`），不是 schema。
+       schema 由连接用户决定（`SCOTT` 就是 `SCOTT` 的 schema）。
+
+    2. **oracledb 是同步驱动**（2.x 没有 async API）。所有调用都丢进线程池，
+       否则一次网络超时会把整个事件循环钉住 5 秒 —— 采集是 15s 一次的定时任务，
+       一旦钉住，同进程里其他实例的采集和 API 请求一起卡。
+
+    `cursor.fetchmany(limit)` 就够了，**不要**去包 `ROWNUM <= n`：
+    thin 模式是分批取数，服务端不会一次把全部结果推过来；而给任意 SQL 外包一层
+    `SELECT * FROM (...) WHERE ROWNUM <= n` 会在 SQL 本身带 ORDER BY / 集合运算 /
+    hints 时直接语法报错（DM8 executor 那种拼字符串还顺带留了注入面）。
+    """
+    _CONNECT_TIMEOUT = 5
+
+    @staticmethod
+    def _dsn(conn: DbConnection) -> str:
+        host = getattr(conn, "host", None) or "127.0.0.1"
+        port = int(getattr(conn, "port", None) or 1521)
+        service = (getattr(conn, "database", None) or "").strip()
+        return f"{host}:{port}/{service}" if service else f"{host}:{port}"
+
+    @staticmethod
+    def _connect(conn: DbConnection, password: str):
+        """同步建连（调用方负责放进线程池）。"""
+        import oracledb
+
+        kwargs = dict(
+            user=getattr(conn, "username", None) or "system",
+            password=password or "",
+            dsn=OracleExecutor._dsn(conn),
+        )
+        try:
+            return oracledb.connect(tcp_connect_timeout=OracleExecutor._CONNECT_TIMEOUT, **kwargs)
+        except TypeError:
+            # 2.x 早期版本没有 tcp_connect_timeout，退化后靠 socket 层默认超时
+            return oracledb.connect(**kwargs)
+
+    @staticmethod
+    def _cell(value: Any) -> Any:
+        """Oracle 类型 → 可 JSON 序列化的字符串。
+
+        thin 模式下 DATE/TIMESTAMP 直接给 datetime，RAW 给 bytes，
+        CLOB/BLOB 给 LOB 句柄（不 read 出来会显示成 `<oracledb.LOB object>`）。
+        """
+        if value is None:
+            return None
+        if isinstance(value, (bytes, bytearray)):
+            return value.hex()
+        if isinstance(value, str):
+            return value
+        if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+            return value.isoformat(sep=" ") if isinstance(value, datetime.datetime) else value.isoformat()
+        if hasattr(value, "read"):  # LOB
+            try:
+                content = value.read()
+                return content.hex() if isinstance(content, (bytes, bytearray)) else content
+            except Exception:  # noqa: BLE001  LOB 已被消费/连接已关
+                return None
+        return str(value)
+
+    @staticmethod
+    async def test_connection(conn: DbConnection, password: str) -> Tuple[bool, str, float]:
+        start = time.time()
+        loop = asyncio.get_event_loop()
+
+        def _probe() -> str:
+            c = OracleExecutor._connect(conn, password)
+            try:
+                with c.cursor() as cur:
+                    cur.execute("SELECT banner FROM v$version WHERE ROWNUM = 1")
+                    row = cur.fetchone()
+                return str(row[0]) if row else ""
+            finally:
+                c.close()
+
+        try:
+            banner = await loop.run_in_executor(None, _probe)
+            latency = (time.time() - start) * 1000
+            msg = "连接成功"
+            if banner:
+                msg = f"连接成功（{banner.splitlines()[0][:60]}）"
+            return True, msg, latency
+        except ImportError:
+            return False, "未安装 Oracle 驱动(python-oracledb)，请 pip install oracledb", 0
+        except Exception as e:  # noqa: BLE001
+            return False, _friendly_oracle_error(e, conn), 0
+
+    @staticmethod
+    async def execute_query(conn: DbConnection, password: str, database: str, sql: str, limit: int = 1000) -> Dict[str, Any]:
+        start = time.time()
+        loop = asyncio.get_event_loop()
+
+        def _run() -> Dict[str, Any]:
+            c = OracleExecutor._connect(conn, password)
+            try:
+                with c.cursor() as cur:
+                    cur.execute(sql)
+                    head = sql.strip().lstrip("(").upper()
+                    # WITH 必须算查询：Oracle 里 CTE 是常规写法，判成写操作会执行 commit
+                    # 并把结果集丢掉，界面显示「执行成功，影响 0 行」—— 静默吞结果
+                    if head.startswith(("SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN")):
+                        rows_raw = cur.fetchmany(limit)
+                        columns = [d[0] for d in cur.description] if cur.description else []
+                        rows = [[OracleExecutor._cell(v) for v in row] for row in rows_raw]
+                        return {"columns": columns, "rows": rows, "total_rows": len(rows),
+                                "execution_time_ms": 0, "affected_rows": None, "sql_type": "SELECT"}
+                    affected = cur.rowcount
+                    c.commit()
+                    return {"columns": [], "rows": [], "total_rows": 0,
+                            "execution_time_ms": 0, "affected_rows": affected,
+                            "sql_type": head.split()[0] if head else "",
+                            "message": f"执行成功，影响 {affected} 行"}
+            finally:
+                c.close()
+
+        try:
+            result = await loop.run_in_executor(None, _run)
+            result["execution_time_ms"] = (time.time() - start) * 1000
+            return result
+        except ImportError:
+            raise Exception("未安装 Oracle 驱动(python-oracledb)，请执行 pip install oracledb")
+        except Exception as e:  # noqa: BLE001
+            raise Exception(f"Oracle 执行错误: {_friendly_oracle_error(e, conn)}")
+
+    @staticmethod
+    async def get_databases(conn: DbConnection, password: str) -> List[str]:
+        """返回可访问的 schema（Oracle 的 user）。
+
+        平台前端把「数据库」下拉当作 schema 用（与 DM8 一致）。`ALL_USERS`
+        含大量 Oracle 自建账户（SYS/SYSTEM/各种内部账户），所以先试
+        `ORACLE_MAINTAINED='N'` 过滤（12c+），字段不存在时退回全量 —— 宁可多，
+        不可因为版本差异返回空列表让用户以为连不上。
+        """
+        for sql in (
+            "SELECT username FROM all_users WHERE oracle_maintained = 'N' ORDER BY username",
+            "SELECT username FROM all_users ORDER BY username",
+        ):
+            try:
+                result = await OracleExecutor.execute_query(conn, password, None, sql, 1000)
+                names = [row[0] for row in result.get("rows", []) if row and row[0]]
+                if names:
+                    return names
+            except Exception:  # noqa: BLE001
+                continue
+        return []
+
+    @staticmethod
+    async def get_tables(conn: DbConnection, password: str, database: str) -> List[Dict]:
+        # owner 只来自实例配置（service_name / 登录用户）并统一大写 + 去引号，
+        # 不接受用户自由输入，所以这里直接内联；execute_query 的签名不带绑定参数，
+        # 为一条 SQL 改全局接口代价更大。
+        owner = (database or getattr(conn, "username", None) or "").upper().replace("'", "")
+        sql = (
+            f"SELECT table_name, 'TABLE' AS table_type FROM all_tables WHERE owner = '{owner}' "
+            "UNION ALL "
+            f"SELECT view_name, 'VIEW' FROM all_views WHERE owner = '{owner}' "
+            "ORDER BY 1"
+        )
+        result = await OracleExecutor.execute_query(conn, password, owner, sql, 2000)
+        return [{"name": row[0], "type": row[1]} for row in result.get("rows", [])]
+
+    @staticmethod
+    async def get_table_schema(conn: DbConnection, password: str, database: str, table: str) -> Dict:
+        owner = (database or getattr(conn, "username", None) or "").upper().replace("'", "")
+        tbl = (table or "").upper().replace("'", "")
+        cols_sql = (
+            "SELECT column_name, data_type, nullable, data_default, data_length, data_precision, data_scale "
+            f"FROM all_tab_columns WHERE owner = '{owner}' AND table_name = '{tbl}' ORDER BY column_id"
+        )
+        result = await OracleExecutor.execute_query(conn, password, owner, cols_sql, 2000)
+        columns = []
+        for row in result.get("rows", []):
+            dtype = row[1] or ""
+            if row[5] not in (None, "", "None"):
+                dtype = f"{dtype}({row[5]}" + (f",{row[6]})" if row[6] not in (None, "", "None") else ")")
+            elif row[4] not in (None, "", "None") and dtype.upper() in ("VARCHAR2", "CHAR", "NVARCHAR2", "NCHAR", "RAW"):
+                dtype = f"{dtype}({row[4]})"
+            columns.append({
+                "field": row[0], "type": dtype,
+                "null": "YES" if row[2] == "Y" else "NO",
+                "default": row[3], "extra": "",
+            })
+
+        idx_sql = (
+            "SELECT i.index_name, i.uniqueness, c.column_name, i.index_type "
+            f"FROM all_indices i LEFT JOIN all_ind_columns c "
+            f"ON i.index_name = c.index_name AND i.owner = c.index_owner "
+            f"WHERE i.owner = '{owner}' AND i.table_name = '{tbl}' "
+            "ORDER BY i.index_name, c.column_position"
+        )
+        indexes: List[Dict] = []
+        try:
+            idx = await OracleExecutor.execute_query(conn, password, owner, idx_sql, 2000)
+            merged: Dict[str, Dict] = {}
+            for row in idx.get("rows", []):
+                name = row[0]
+                if not name:
+                    continue
+                item = merged.setdefault(name, {
+                    "name": name,
+                    "unique": (row[1] or "").upper() == "UNIQUE",
+                    "type": row[3] or "",
+                    "columns": [],
+                })
+                if row[2]:
+                    item["columns"].append(row[2])
+            indexes = list(merged.values())
+        except Exception:  # noqa: BLE001  索引取不到不影响看表结构
+            indexes = []
+        return {"columns": columns, "indexes": indexes}
+
+
+def _friendly_oracle_error(err: Exception, conn: DbConnection) -> str:
+    """把 Oracle 的裸错误码翻成「下一步该改什么」。
+
+    这几个是接 Oracle 时必然撞上的，原始报文（`DPI-1047` / `ORA-12514`）对使用者
+    没有指导意义，只会让人以为是平台的问题。
+    """
+    text = str(err)
+    upper = text.upper()
+    service = getattr(conn, "database", None) or "(空)"
+    if "DPI-1047" in upper or "CLIENT LIBRARY" in upper:
+        return ("Oracle 客户端库缺失：请确认 oracledb 以 thin 模式安装（无需 Instant Client），"
+                "或实例连接串误写成了 SID 形式")
+    # 顺序要紧：thin 模式连不上时把底层 ORA 码塞在 DPY-6005 的括号里，
+    # 先判 DPY 会把「服务名写错」误报成「网络不通」
+    if "ORA-12514" in upper or "ORA-12505" in upper:
+        return f"监听上没有这个服务名：{service}。thin 模式只支持 service_name，不支持 SID"
+    if "ORA-12541" in upper:
+        return f"无法连接监听（{getattr(conn, 'host', '')}:{getattr(conn, 'port', 1521)}），请检查监听是否启动"
+    if "DPY-6005" in upper or "DPY-6001" in upper or "DPY-4011" in upper:
+        # thin 模式连不上时只会丢一个 CONNECTION_ID，对使用者毫无信息量
+        return (f"无法连接 {getattr(conn, 'host', '')}:{getattr(conn, 'port', 1521)}"
+                f"（网络不通 / 监听未启动 / 安全组未放行；已按 5 秒超时放弃）")
+    if "ORA-01017" in upper:
+        return "用户名或密码错误（Oracle 密码默认区分大小写，注意是否被引号包过）"
+    if "ORA-28000" in upper:
+        return "账户已被锁定（ORA-28000）：需 DBA 执行 ALTER USER ... ACCOUNT UNLOCK"
+    if "ORA-28001" in upper:
+        return "密码已过期（ORA-28001）：Oracle 默认 180 天强制改密"
+    if "ORA-00942" in upper:
+        return "对象不存在或无权访问（ORA-00942）：采集系统视图需要 SELECT_CATALOG_ROLE 或 DBA 权限"
+    return text

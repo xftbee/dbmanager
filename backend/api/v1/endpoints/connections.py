@@ -8,7 +8,8 @@ from services.connection_service import ConnectionService
 from services.db_executor import (
     MySQLExecutor, PostgreSQLExecutor, MongoDBExecutor, RedisExecutor,
     TiDBExecutor, OceanBaseExecutor, OpenGaussExecutor,
-    ClickHouseExecutor, StarRocksExecutor, DorisExecutor, GreenplumExecutor, DM8Executor
+    ClickHouseExecutor, StarRocksExecutor, DorisExecutor, GreenplumExecutor, DM8Executor,
+    OracleExecutor
 )
 from core.security import get_current_user
 from core.sql_safety import validate_identifier, SqlSafetyError
@@ -44,6 +45,7 @@ def get_executor(db_type: str):
         "doris": DorisExecutor,
         "greenplum": GreenplumExecutor,
         "dm8": DM8Executor,
+        "oracle": OracleExecutor,
     }
     return executors.get(db_type.lower())
 

@@ -130,8 +130,8 @@ SEEDS: Dict[str, List[Dict[str, Any]]] = {
            description="PG adapter 待接入（M3）"),
         _t("行锁等待", "lock_waits", "gt", 5, for_seconds=60,
            description="PG adapter 待接入（M3）"),
-        _t("缓冲命中率下降", "buffer_pool_hit_ratio", "lt", 99, for_seconds=600,
-           description="shared_buffers 命中率，PG adapter 待接入（M3）"),
+        _t("缓冲命中率下降", "cache_hit_ratio", "lt", 99, for_seconds=600,
+           description="shared_buffers 命中率；原指向 dbm_innodb_* 所以在 PG 上永远跳过"),
         _t("复制延迟", "replication_delay", "gt", 30, for_seconds=120,
            description="pg_stat_replication 推算，PG adapter 待接入（M3）"),
         _t("事务回滚率偏高", "rollback_ratio", "gt", 20, for_seconds=600,
@@ -172,30 +172,67 @@ SEEDS: Dict[str, List[Dict[str, Any]]] = {
         _t("SQL 错误率偏高", "ob_sql_error_ratio", "gt", 5, for_seconds=300,
            description="ret_code<>0 占比 ≥ 5%；含超时（-4012/-4013）与队列满（-4040）"),
     ],
-    # Oracle 当前完全未接入（无 executor、无 adapter、前端类型列表也无）。
-    # 主机层 5 条对任何同机实例都成立；库内指标全部会 apply 时跳过，
-    # 列在这里是为了让「Oracle 该监控什么」这件事在系统里可见，而不是只在文档里。
+    # Oracle：M5 起有独立 adapter（21 项标准 + 17 项原生），模板里每条都能出数。
+    # 选的规则以「Oracle 实际会死人」的形态为准，不是把 MySQL 那套照搬：
+    #   - 进程数 / 游标打满：报错是 ORA-00020 / ORA-01000，此时不是慢而是连不上
+    #   - AAS 超过核数：排队已经形成，与「活跃会话数」不是一回事
+    #   - 单表空间打满：全库合计 40% 而某个表空间 95% 是常见形态，看合计会漏
+    #   - 最长阻塞时长：量少但时长涨 = 有人持锁不放手，必须立刻定位
     "oracle": [
         _t("实例不可用", "up", "lt", 0.5, level="critical",
-           description="Oracle 尚未接入（M5）：当前仅能探测端口"),
-        _t("主机 CPU 偏高", "host_cpu", "gt", 85, for_seconds=300),
+           description="dbm_up=0：连不上实例，或采集器自身故障"),
+        _t("实例未 OPEN", "ora_instance_open", "lt", 0.5, level="critical",
+           description="MOUNTED/STARTED：进程活着、监听通，但业务 SQL 全报 ORA-01034"),
+        _t("主机 CPU 偏高", "host_cpu", "gt", 85, for_seconds=300,
+           description="与采集器同机的实例才有此指标"),
         _t("主机 CPU 饱和", "host_cpu", "gt", 95, for_seconds=120, level="critical"),
         _t("主机内存偏高", "host_mem", "gt", 90, for_seconds=300),
         _t("主机 IO 等待偏高", "host_iowait", "gt", 20, for_seconds=300),
         _t("磁盘使用率预警", "host_disk_used", "gt", 70, for_seconds=600),
         _t("磁盘使用率危险", "host_disk_used", "gt", 90, for_seconds=300, level="critical"),
         _t("会话使用率偏高", "connection_usage_pct", "gt", 85, for_seconds=300,
-           description="V$SESSION vs sessions 参数，M5 待接入"),
-        _t("Buffer Cache 命中率下降", "buffer_pool_hit_ratio", "lt", 95, for_seconds=600,
-           description="M5 待接入（V$SYSSTAT）"),
-        _t("阻塞会话数偏高", "lock_waits", "gt", 5, for_seconds=120,
-           description="blocking_session 链条，M5 待接入"),
-        _t("Undo 表空间告急", "disk_used_pct", "gt", 85, for_seconds=600,
-           description="ORA-01555 风险，M5 待接入"),
+           description="V$RESOURCE_LIMIT.sessions 当前值 / 上限"),
+        _t("会话使用率接近上限", "connection_usage_pct", "gt", 95, for_seconds=60,
+           level="critical", description="即将 ORA-00020，新连接会被直接拒绝"),
+        _t("进程数使用率偏高", "ora_process_pct", "gt", 85, for_seconds=300,
+           description="Oracle 是多进程模型，打满后新建连接失败但已有连接不受影响"),
+        _t("游标使用率偏高", "ora_open_cursors", "gt", 80, for_seconds=300,
+           description="超过后应用开始收 ORA-01000；典型原因是连接池复用但代码没关游标"),
+        _t("活跃会话数超核数", "ora_aas", "gt", 8, for_seconds=600,
+           description="AAS 即 DB Time/经过时间，超过本机 CPU 核数说明在排队；"
+                       "阈值 8 是示例，请按实际核数调整"),
+        _t("数据库 CPU 占比过高", "ora_db_cpu_pct", "gt", 90, for_seconds=600, level="info",
+           description="CPU 时间占 DB Time ≥ 90%：瓶颈在计算，优化方向是 SQL 而不是扩容"),
+        _t("硬解析占比偏高", "ora_hard_parse", "gt", 10, for_seconds=900,
+           description="长期 > 10% 说明应用没绑变量：CPU 高、共享池碎片化、并发上不去"),
+        _t("阻塞会话数偏高", "ora_blocked", "gt", 5, for_seconds=120,
+           description="V$SESSION.blocking_session 非空的会话数 ≥ 5"),
+        _t("阻塞时长过长", "ora_max_block", "gt", 60, for_seconds=60, level="critical",
+           description="有会话被阻塞超过 60 秒：多半是有人持锁不放手，会连锁拖垮连接池"),
+        _t("Library Cache 命中率下降", "ora_library_hit", "lt", 95, for_seconds=900,
+           description="低于 95% 且硬解析高 → 共享池不足或没绑变量"),
+        _t("Buffer Cache 命中率下降", "cache_hit_ratio", "lt", 95, for_seconds=600,
+           description="低于 95% 说明热点数据放不进内存，物理读放大"),
+        _t("表空间使用率预警", "ora_tablespace_max", "gt", 80, for_seconds=600,
+           description="最满的表空间 ≥ 80%；看最大值而不是全库合计，否则会漏掉单个撑满的表空间"),
+        _t("表空间使用率危险", "ora_tablespace_max", "gt", 90, for_seconds=300,
+           level="critical", description="≥ 90%：ORA-01653/01654 就在眼前，需立即扩容"),
+        _t("UNDO 表空间告急", "ora_undo", "gt", 85, for_seconds=600, level="critical",
+           description="用满会 ORA-30036；随后只读查询也开始报 ORA-01555"),
+        _t("Redo 生成速率异常", "ora_redo_rate", "gt", 50, for_seconds=600, level="info",
+           description="≥ 50MB/s：归档量与 DataGuard 带宽都会吃紧，多来自批量 DML"),
         _t("DataGuard 应用延迟", "replication_delay", "gt", 30, for_seconds=120,
-           description="apply lag，M5 待接入"),
+           description="apply lag：备库回放跟不上（CPU 或并行度不足）；非 DG 环境无此指标"),
+        _t("DataGuard 传输延迟", "ora_dg_transport", "gt", 30, for_seconds=120,
+           description="transport lag：网络或带宽不足，与 apply lag 要分开判断"),
         _t("事务回滚率偏高", "rollback_ratio", "gt", 20, for_seconds=600,
-           description="M5 待接入"),
+           description="回滚 / 提交 ≥ 20%，通常是应用侧异常或锁冲突"),
+        _t("出现死锁", "deadlock_rate", "gt", 0.99, level="critical",
+           description="enqueue deadlocks 近 5 分钟增量 ≥ 1；单位是「次/5m」"),
+        _t("失效对象增多", "ora_invalid_objects", "gt", 20, for_seconds=3600, level="info",
+           description="长期不降的 INVALID 对象要人工编译，否则应用随机报 ORA-04063/04098"),
+        _t("Oracle 自身存在未处理告警", "ora_alerts", "gt", 0, for_seconds=300,
+           description="DBA_OUTSTANDING_ALERTS 非空：归档区满/快照过旧/表空间不足都会在这里"),
     ],
 }
 
@@ -234,8 +271,12 @@ async def seed_templates(db, db_types: Optional[List[str]] = None) -> Dict[str, 
     stats = {"inserted": 0, "updated": 0, "skipped": 0}
     for db_type in keys:
         rows = SEEDS.get(db_type) or []
+        # 按名称大小写无关匹配。原因：唯一键在 MySQL 默认 collation
+        # （utf8mb4_general_ci）下是**大小写不敏感**的，把模板名从
+        # 「Undo 表空间告急」改成「UNDO 表空间告急」时，Python 侧的字符串比较
+        # 认为「不存在 → 插入」，数据库却认为「重复 → 1062」。M5 就是这么炸的。
         existing = {
-            r.name: r
+            r.name.casefold(): r
             for r in (
                 await db.execute(
                     select(AlertRuleTemplate).where(AlertRuleTemplate.db_type == db_type)
@@ -243,7 +284,7 @@ async def seed_templates(db, db_types: Optional[List[str]] = None) -> Dict[str, 
             ).scalars().all()
         }
         for i, row in enumerate(rows):
-            tpl = existing.get(row["name"])
+            tpl = existing.get(row["name"].casefold())
             if tpl is None:
                 db.add(
                     AlertRuleTemplate(

@@ -15,7 +15,8 @@ from services.permission_service import PermissionService
 from services.db_executor import (
     MySQLExecutor, PostgreSQLExecutor, MongoDBExecutor, RedisExecutor,
     TiDBExecutor, OceanBaseExecutor, OpenGaussExecutor,
-    ClickHouseExecutor, StarRocksExecutor, DorisExecutor, GreenplumExecutor, DM8Executor
+    ClickHouseExecutor, StarRocksExecutor, DorisExecutor, GreenplumExecutor, DM8Executor,
+    OracleExecutor
 )
 from services.audit_service import AuditService
 from services.favorite_service import FavoriteService
@@ -119,6 +120,7 @@ def get_executor_by_type(db_type: str):
         "doris": DorisExecutor,
         "greenplum": GreenplumExecutor,
         "dm8": DM8Executor,
+        "oracle": OracleExecutor,
     }.get(db_type.lower())
 
 

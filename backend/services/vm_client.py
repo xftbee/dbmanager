@@ -215,6 +215,17 @@ TREND_METRICS: Dict[str, Dict[str, Any]] = {
         "spec": "dbm_innodb_buffer_pool_hit_ratio",
         "category": "cache",
     },
+    "cache_hit_ratio": {
+        "promql": 'dbm_cache_hit_ratio{{instance_id="{iid}"}} * 100',
+        "unit": "%",
+        "title": "缓存命中率",
+        "spec": "dbm_cache_hit_ratio",
+        "category": "cache",
+        # MySQL 系同时采了 dbm_innodb_buffer_pool_hit_ratio（同一个量的历史名），
+        # 不排除的话 MySQL 实例上会出现两张几乎一样的图 —— 读者会以为是两个指标
+        "exclude_db_types": ("mysql", "tidb", "starrocks", "doris"),
+        "note": "PostgreSQL / Oracle / OceanBase 的缓冲命中率；MySQL 系请看「缓冲池命中率」",
+    },
     "cache_dirty_pct": {
         "promql": 'dbm_cache_dirty_pct{{instance_id="{iid}"}}',
         "unit": "%",
@@ -556,6 +567,143 @@ TREND_METRICS: Dict[str, Dict[str, Any]] = {
         "category": "latency",
         "note": "排队涨而执行不涨 = 租户 CPU/线程配额被打满，此时加索引无用",
     },
+    # ── Oracle 原生（M5）：AAS / SGA·PGA / 游标 是 Oracle 独有的故障入口 ──
+    "ora_instance_open": {
+        "promql": 'dbm_ora_instance_open{{instance_id="{iid}"}}',
+        "unit": "bool",
+        "title": "实例 OPEN 状态",
+        "spec": "dbm_ora_instance_open",
+        "category": "availability",
+        "note": "0 表示 MOUNTED/STARTED：进程活着、监听通，但业务 SQL 全报 ORA-01034",
+    },
+    "ora_aas": {
+        "promql": 'dbm_ora_aas{{instance_id="{iid}"}}',
+        "unit": "count",
+        "title": "平均活跃会话数（AAS）",
+        "spec": "dbm_ora_aas",
+        "category": "latency",
+        "note": "与 CPU 核数直接可比：AAS 持续大于核数即排队；取自 V$SYSMETRIC 60 秒窗口",
+    },
+    "ora_db_cpu_pct": {
+        "promql": 'dbm_ora_db_cpu_pct{{instance_id="{iid}"}}',
+        "unit": "%",
+        "title": "数据库 CPU 占比（CPU/DB Time）",
+        "spec": "dbm_ora_db_cpu_pct",
+        "category": "resource",
+        "note": "比例高说明瓶颈在计算（该优化 SQL）；低说明时间花在等待（该看 IO/锁）",
+    },
+    "ora_sga": {
+        "promql": 'dbm_ora_sga_bytes{{instance_id="{iid}"}} / 1024 / 1024',
+        "unit": "MB",
+        "title": "SGA 大小",
+        "spec": "dbm_ora_sga_bytes",
+        "category": "resource",
+        "note": "含 buffer cache / shared pool / redo buffer；由 sga_target 或 memory_target 管理",
+    },
+    "ora_pga": {
+        "promql": 'dbm_ora_pga_allocated_bytes{{instance_id="{iid}"}} / 1024 / 1024',
+        "unit": "MB",
+        "title": "PGA 已分配",
+        "spec": "dbm_ora_pga_allocated_bytes",
+        "category": "resource",
+        "note": "接近 pga_aggregate_limit 会出 ORA-04036，表现为大查询集体失败",
+    },
+    "ora_open_cursors": {
+        "promql": 'dbm_ora_open_cursors_used_pct{{instance_id="{iid}"}}',
+        "unit": "%",
+        "title": "游标使用率",
+        "spec": "dbm_ora_open_cursors_used_pct",
+        "category": "connection",
+        "note": "超过 80% 后应用开始收 ORA-01000；调大 open_cursors 只是把问题推后",
+    },
+    "ora_process_pct": {
+        "promql": 'dbm_ora_process_usage_pct{{instance_id="{iid}"}}',
+        "unit": "%",
+        "title": "进程数使用率",
+        "spec": "dbm_ora_process_usage_pct",
+        "category": "connection",
+        "note": "Oracle 是多进程模型，打满后新连接直接 ORA-00020，已有连接不受影响",
+    },
+    "ora_blocked": {
+        "promql": 'dbm_ora_blocked_sessions{{instance_id="{iid}"}}',
+        "unit": "count",
+        "title": "被阻塞会话数",
+        "spec": "dbm_ora_blocked_sessions",
+        "category": "lock",
+        "note": "V$SESSION.blocking_session 非空计数，与「锁等待次数」区分：这里只数有人在等",
+    },
+    "ora_max_block": {
+        "promql": 'dbm_ora_max_block_seconds{{instance_id="{iid}"}}',
+        "unit": "s",
+        "title": "最长阻塞时长",
+        "spec": "dbm_ora_max_block_seconds",
+        "category": "lock",
+        "note": "数量少但时长持续增长 = 有人持锁不放手，必须立刻定位，否则连锁拖垮连接池",
+    },
+    "ora_hard_parse": {
+        "promql": 'dbm_ora_hard_parse_ratio{{instance_id="{iid}"}} * 100',
+        "unit": "%",
+        "title": "硬解析占比",
+        "spec": "dbm_ora_hard_parse_ratio",
+        "category": "throughput",
+        "note": "长期 > 10% 说明没绑变量：CPU 高、共享池碎片化、并发上不去",
+    },
+    "ora_library_hit": {
+        "promql": 'dbm_ora_library_cache_hit_ratio{{instance_id="{iid}"}} * 100',
+        "unit": "%",
+        "title": "Library Cache 命中率",
+        "spec": "dbm_ora_library_cache_hit_ratio",
+        "category": "cache",
+        "note": "看的是 SQL 执行计划缓存，不是数据块；与 buffer cache 命中率是两件事",
+    },
+    "ora_tablespace_max": {
+        "promql": 'dbm_ora_tablespace_max_used_pct{{instance_id="{iid}"}}',
+        "unit": "%",
+        "title": "最满表空间使用率",
+        "spec": "dbm_ora_tablespace_max_used_pct",
+        "category": "capacity",
+        "note": "合计 40% 而其中某个 95% 是常见形态，所以要看最大值而不是全库合计",
+    },
+    "ora_undo": {
+        "promql": 'dbm_ora_undo_used_pct{{instance_id="{iid}"}}',
+        "unit": "%",
+        "title": "UNDO 表空间使用率",
+        "spec": "dbm_ora_undo_used_pct",
+        "category": "transaction",
+        "note": "用满会 ORA-30036；伴随长事务时只读查询也开始报 ORA-01555",
+    },
+    "ora_redo_rate": {
+        "promql": 'rate(dbm_ora_redo_bytes_total{{instance_id="{iid}"}}[5m]) / 1024 / 1024',
+        "unit": "MB/s",
+        "title": "Redo 生成速率",
+        "spec": "dbm_ora_redo_bytes_total",
+        "category": "transaction",
+        "note": "直接决定归档量与 DataGuard 带宽；突增多来自批量 DML 或索引维护",
+    },
+    "ora_dg_transport": {
+        "promql": 'dbm_ora_dg_transport_lag_seconds{{instance_id="{iid}"}}',
+        "unit": "s",
+        "title": "DG 日志传输延迟",
+        "spec": "dbm_ora_dg_transport_lag_seconds",
+        "category": "replication",
+        "note": "传输延迟大 = 网络/带宽；应用延迟（标准层 replication_delay）大 = 备库回放跟不上",
+    },
+    "ora_invalid_objects": {
+        "promql": 'dbm_ora_invalid_objects{{instance_id="{iid}"}}',
+        "unit": "count",
+        "title": "失效对象数",
+        "spec": "dbm_ora_invalid_objects",
+        "category": "error",
+        "note": "多数会在首次访问时自动重编译；持续不降的对象要人工编译，否则随机 ORA-04063",
+    },
+    "ora_alerts": {
+        "promql": 'dbm_ora_outstanding_alerts{{instance_id="{iid}"}}',
+        "unit": "count",
+        "title": "未处理告警数",
+        "spec": "dbm_ora_outstanding_alerts",
+        "category": "error",
+        "note": "DBA_OUTSTANDING_ALERTS，含归档区满/快照过旧/表空间不足，比 ORA- 错误码更早暴露",
+    },
 }
 
 #: 宿主机指标只在实例与采集器同机时才有数据。趋势下拉里单独分组并标注，
@@ -577,6 +725,11 @@ def available_trends(db_type: Optional[str] = None) -> List[Dict[str, Any]]:
     for key, meta in TREND_METRICS.items():
         spec_name = meta.get("spec")
         if db_type and spec_name and not supports(str(spec_name), db_type):
+            continue
+        # 同一个量在两个库上有两个名字时（MySQL 的 innodb_buffer_pool_hit_ratio vs
+        # 标准层 cache_hit_ratio），用白名单排掉重复的那一侧，避免画出两张一样的图
+        excluded = meta.get("exclude_db_types") or ()
+        if db_type and db_type.lower() in excluded:
             continue
         cat = str(meta.get("category") or "meta")
         groups.setdefault(cat, []).append({

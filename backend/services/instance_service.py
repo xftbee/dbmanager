@@ -118,6 +118,8 @@ class InstanceService:
                 result = await InstanceService._load_clickhouse_metadata(instance, password)
             elif instance.db_type == "dm8":
                 result = await InstanceService._load_dm8_metadata(instance, password)
+            elif instance.db_type == "oracle":
+                result = await InstanceService._load_oracle_metadata(instance, password)
             elif instance.db_type == "mongodb":
                 result = await InstanceService._load_mongo_metadata(instance, password)
             elif instance.db_type == "redis":
@@ -134,6 +136,43 @@ class InstanceService:
             return result
         except Exception as e:
             return {"success": False, "message": str(e)}
+
+    @staticmethod
+    async def _load_oracle_metadata(instance: DbInstance, password: Optional[str]) -> dict:
+        """加载 Oracle 元数据。
+
+        Oracle 没有「数据库列表」这一层：一个实例下是 **schema（user）**。
+        平台前端把下拉的第一级当「库」用（与 DM8 一致），所以这里返回的就是
+        可访问的 schema 列表。
+
+        不再在这里逐个 schema 抓表：`ALL_TABLES` 跨 schema 查一次可能几千行，
+        且用户真正要看的是某个 schema 的表。表的按需加载走
+        `OracleExecutor.get_tables(owner)`，与查询页的下拉一致。
+
+        过滤掉 Oracle 自己维护的账户（SYS/SYSTEM/XDB/…）：它们会淹没业务 schema。
+        11g 没有 `ORACLE_MAINTAINED` 列，此时退回不过滤（宁可多，不可空）。
+        """
+        from services.db_executor import OracleExecutor
+
+        try:
+            databases = await OracleExecutor.get_databases(instance, password)
+        except Exception as e:  # noqa: BLE001
+            return {"success": False, "message": f"获取 schema 失败: {str(e)}"}
+
+        if not databases:
+            return {"success": False,
+                    "message": "未读到任何 schema：请确认账号有权限，且实例配置里填了 "
+                               "service_name（thin 模式不支持 SID）"}
+
+        # 系统账户兜底过滤（get_databases 已优先用 oracle_maintained='N' 过滤过）
+        system_schemas = {
+            "SYS", "SYSTEM", "OUTLN", "XDB", "MDSYS", "CTXSYS", "OLAPSYS",
+            "WMSYS", "ORDDATA", "ORDSYS", "LBACSYS", "DVSYS", "AUDSYS",
+            "OJVMSYS", "APPQOSSYS", "GSMADMIN_INTERNAL", "DBSNMP", "ANONYMOUS",
+        }
+        business = [d for d in databases if d.upper() not in system_schemas]
+        # 只剩下系统账户时不要返回空列表 —— 那会让用户以为「连上了但没库」
+        return {"success": True, "databases": business or databases, "tables": {}}
 
     @staticmethod
     async def _load_mysql_metadata(instance: DbInstance, password: Optional[str]) -> dict:

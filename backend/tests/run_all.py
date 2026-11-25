@@ -8,7 +8,7 @@
 分层：
     L1 静态      compileall（不依赖任何服务）
     L2 离线      security_regression / topology_regression / host_metrics_regression
-                 / metrics_catalog_regression / pg_regression / ob_regression
+                 / metrics_catalog_regression / pg_regression / ob_regression / oracle_regression
                  / m2_regression / slo / case / triage / verification
                  （进程内 ASGI 或纯本地采样，只需要 MySQL 在跑）
     L3 链路      alert_storm_e2e（评估器→合并，需要后端 + VM 在跑）
@@ -204,6 +204,14 @@ def build_suites(full: bool) -> List[Dict]:
             "timeout": 300,
         },
         {
+            "name": "oracle",
+            "title": "Oracle 采集（实例/会话/统计/表空间/DG 降级）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "oracle_regression.py")],
+            "needs": ["mysql"],
+            "timeout": 300,
+        },
+        {
             "name": "m2",
             "title": "健康分分母 + 规则模板（覆盖度/磁盘口径/幂等）",
             "layer": "L2",
@@ -312,6 +320,11 @@ def _summary_line(out: str) -> str:
     lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
     for ln in reversed(lines):
         if len(ln) > 200 or ln.endswith(("：", ":")):
+            continue
+        # 跳过明细行（「⊘ 真机采集 — 未配置 DBM_XXX_HOST（跳过不等于通过）」）里
+        # 含「通过」二字，会被当成结果摘要抓出来。它描述的是**没验证**的事，
+        # 不能顶替「通过 N 项 / 失败 M 项」那一行
+        if ln.startswith(("⊘", "✗", "  ⊘", "  ✗")):
             continue
         if any(k in ln for k in keys):
             return ln

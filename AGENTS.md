@@ -13,13 +13,13 @@
 | Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
 | Node | 22.x |
 | 后端 API 路由 | 224 条 /api/v1（31 个 endpoint 模块）+ /metrics + /api/health |
-| Service 服务 | 58 个顶层文件 + metrics/ 指标框架 14 个（共 72 个 .py） |
+| Service 服务 | 58 个顶层文件 + metrics/ 指标框架 16 个（共 74 个 .py） |
 | ORM 模型 | 37 张表（21 个模型文件） |
 | Pydantic Schema | 15 个文件 |
 | 前端页面 | 44 个页面（49 个 .vue：views 44 + components 4 + App.vue） |
 | 前端 API 层 | 20 个 TypeScript 文件 |
 | Pinia Store | 4 个 |
-| 支持数据库类型 | 12 种 |
+| 支持数据库类型 | 13 种（M5 新增 Oracle，thin 模式无需 Instant Client） |
 | 知识库文档 | 75 篇（14 种数据库） |
 | 外部依赖进程 | 1 个（VictoriaMetrics:8428，本地二进制）；Docker 仅用于生产容器化 |
 | 后端端口 | 8000 |
@@ -113,7 +113,7 @@ npm run build        # 构建到 dist/
 
 ```bash
 cd dbmanager/backend && source venv/bin/activate
-python tests/run_all.py            # 十五个套件，约 32s（详见「踩坑记录」第 17 条）
+python tests/run_all.py            # 十六个套件，约 24s（详见「踩坑记录」第 17 条）
 
 # 一次性启用 pre-push 钩子（新克隆必做，钩子文件本身随仓库分发）
 git config core.hooksPath .githooks
@@ -481,7 +481,7 @@ dbmanager/
 │   │   │   │   ├── FavoritesSidebar.vue        # 收藏夹侧边栏
 │   │   │   │   └── SaveFavoriteModal.vue       # 保存收藏弹窗
 │   │   │   ├── connections/                     # 实例/连接管理
-│   │   │   │   ├── InstancesView.vue           # 实例列表（12 种数据库）
+│   │   │   │   ├── InstancesView.vue           # 实例列表（13 种数据库）
 │   │   │   │   ├── InstanceFormModal.vue       # 实例表单弹窗
 │   │   │   │   ├── ConnectionsView.vue         # 连接管理（旧版兼容）
 │   │   │   │   └── ConnectionFormModal.vue     # 连接表单弹窗
@@ -700,7 +700,7 @@ dbmanager/
 
 路由：`/instances`
 
-- 12 种数据库类型，CRUD + 连接测试 + 元数据加载
+- 13 种数据库类型，CRUD + 连接测试 + 元数据加载（Oracle 走 `oracledb` thin 模式，service_name 非 SID）
 - 密码 Fernet 加密存储，运行时解密
 - 每个实例可设置默认返回记录数限制（默认 200）
 - IDOR 防护：非 admin 只能操作自己创建的实例
@@ -964,7 +964,7 @@ MCP 对接（Claude Desktop / Cursor）：
 | 表名 | ORM 模型 | 说明 |
 |------|---------|------|
 | `users` | User | 用户（admin/user/readonly） |
-| `db_instances` | DbInstance | 数据库实例（12 种类型） |
+| `db_instances` | DbInstance | 数据库实例（13 种类型） |
 | `instance_databases` | InstanceDatabase | 实例中的数据库 |
 | `instance_tables` | InstanceTable | 数据库中的表（元数据缓存） |
 | `db_connections` | DbConnection | 连接管理（旧版兼容） |
@@ -1365,7 +1365,7 @@ python tests/run_all.py --only security,topology
 | 层 | 套件 | 依赖 |
 |---|---|---|
 | L1 | `compileall` | 无 |
-| L2 | security / topology / host / metrics / pg / ob / m2 / slo / case / triage / verification | MySQL（进程内 ASGI，不占 8000 端口） |
+| L2 | security / topology / host / metrics / pg / ob / oracle / m2 / slo / case / triage / verification | MySQL（进程内 ASGI，不占 8000 端口） |
 | L3 | alert_storm、P0-P4 端到端 | MySQL + 后端 + VictoriaMetrics |
 | L4 | `golden_eval`（Golden Set 20 条诊断 + 30 条 NL2SQL） | 诊断：无；NL2SQL：LLM（仅 `--full`） |
 
@@ -1680,6 +1680,31 @@ counter 的语义是单调递增，一旦下降：
 同理：**窗口内 0 条样本时不输出比例**。审计关闭的实例上，`0%` 错误率会被读成
 「一切正常」，而真相是「没有数据」。
 
+### 34. 采集字典的 key 与指标名大小写不一致，等于这个指标永远采不到
+
+Oracle 的 `V$SYSSTAT.NAME` 实际值是 `'DB time'`（混合大小写）。adapter 里为了方便
+按名字取值，统一 `name.lower()` 存进字典，但取值处写的是 `stats.get("DB time")` ——
+**字典里根本不存在这个 key**，`dbm_query_latency_avg_seconds` 与
+`dbm_ora_db_cpu_pct` 的降级路径因此在生产上静默消失，`/metrics` 里只是少两条线，
+没有任何报错。
+
+这不是 Oracle 独有的：任何「先规范化 key 再取值」的地方都有这个风险（PG 的
+`pg_stat_database` 列名、OB 的 `_pick()` 别名表同理）。所以：
+- 取值入口统一收敛成一个 `s(name)`，它内部做 `name.lower()`；
+- 回归里**必须有一条断言真的拿到值**（本套件断言「DB CPU 折算 = 8%」），
+  光断言「声明了且在 EMITS 里」抓不到这个。
+
+### 35. 唯一键的大小写敏感性不由 Python 决定
+
+`alert_rule_templates` 的唯一键是 `(db_type, name)`，MySQL 默认 collation
+（`utf8mb4_general_ci`）**大小写不敏感**。M5 把模板名从 `Undo 表空间告急` 改成
+`UNDO 表空间告急` 后，seed 的 Python 侧匹配认为「不存在 → 插入」，数据库却认为
+「重复 → 1062 Duplicate entry」，启动直接失败。
+
+修法是把匹配**两侧都 casefold**，而不是改回名字：只要比对规则与数据库的
+collation 不一致，任何一次「只改大小写」的编辑都会再炸一次。同类风险在所有
+`uq_*` 约束上都存在（用户名、实例名、指标名前缀）。
+
 ---
 
-*最后更新：2026-11-25（M4 OceanBase 代码完成，真机待验证）*
+*最后更新：2026-11-25（M5 Oracle 代码完成，真机待验证）*

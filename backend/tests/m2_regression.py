@@ -173,10 +173,20 @@ def test_applicability_text() -> None:
           and "不适用" not in by["lock_waits"]["reason"],
           by["lock_waits"]["reason"])
 
-    # 真正没接 adapter 的库（Oracle）才说「adapter 待接入」
+    # M5 起 Oracle 也有 adapter 了，缺数据的说法与 PG 一致（「已接入但没采到」）
     h = _pack(1.6, "ora", "oracle", {}, True)
     by = {d["key"]: d for d in h["dimensions"]}
-    check("Oracle 未覆盖原因说「adapter 待接入」",
+    check("Oracle 未覆盖原因说「已接入但无数据」",
+          "已接入" in by["lock_waits"]["reason"]
+          and "adapter 待接入" not in by["lock_waits"]["reason"],
+          by["lock_waits"]["reason"])
+
+    # 真正没接 adapter 的库（ClickHouse）才说「adapter 待接入」。
+    # 不能用 MongoDB：它没有「行锁等待」这个概念，会走「该维度不适用」分支 ——
+    # 那条文案是对的，但测不到「待接入」这一层
+    h = _pack(1.6, "ch", "clickhouse", {}, True)
+    by = {d["key"]: d for d in h["dimensions"]}
+    check("ClickHouse 未覆盖原因说「adapter 待接入」",
           "adapter 待接入" in by["lock_waits"]["reason"], by["lock_waits"]["reason"])
 
     h = _pack(2, "mysql", "mysql", {}, True)

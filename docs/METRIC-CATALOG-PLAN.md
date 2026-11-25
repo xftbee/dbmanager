@@ -21,7 +21,7 @@
 | M2 前端与消费侧 | ✅ 2026-11-24 | 指标目录页 + 健康分覆盖度改造 + 规则模板落库（MySQL 18 / PG 14 / OB 17 / Oracle 13）/ 74 项新回归 |
 | M3 PostgreSQL | ✅ 2026-11-24 真机验证 | 35 项语义适用 / 24 项已采集（7 项 PG 原生）/ 真机 19 项出数 / 91 项回归 |
 | M4 OceanBase | ✅ 2026-11-25 代码完成（⚠️ 未真机验证） | 37 项语义适用 / 30 项已采集（13 项 OB 原生）/ 覆盖率 81.1% / 139 项回归 |
-| M5 Oracle | 待开工 | — |
+| M5 Oracle | ✅ 2026-11-25 代码完成（⚠️ 未真机验证） | 49 项语义适用 / 38 项已采集（21 标准 + 17 原生）/ 覆盖率 100% / 185 项回归 / 新增 `OracleExecutor` 与前端类型 |
 
 ---
 
@@ -265,9 +265,9 @@ OceanBase 不能复用 MySQL 采集，必须独立 adapter，且**所有查询�
 
 ---
 
-## 七、Oracle（M5）
+## 七、Oracle（M5）✅ 已完成
 
-Oracle 当前**完全未接入**（无 executor、无采集、前端类型列表里也没有）。所以 M5 包含三件事：
+改造前 Oracle **完全未接入**（无 executor、无采集、前端类型列表里也没有）。所以 M5 包含三件事：
 新增 `OracleExecutor`（`python-oracledb` thin 模式，无需 Instant Client）、前端类型项、采集 adapter。
 
 | 类别 | 指标（来源视图） |
@@ -288,6 +288,27 @@ Oracle 当前**完全未接入**（无 executor、无采集、前端类型列表
 Oracle 指标全部是 `dbm_ora_*` 原生指标 + 少量映射到标准层（连接、TPS、命中率、复制延迟），
 不做全面标准化 —— Oracle 的 AAS/DB Time 语义在其他库里没有对应物，硬映射只会误导。
 
+### 实际交付（2026-11-25）
+
+| 项 | 结果 |
+|---|---|
+| 驱动与连接层 | `python-oracledb==2.5.1` **thin 模式**（不需 Instant Client）。thin 只认 `host:port/service_name`，**不支持 SID** —— 所以实例的 `database` 字段在 Oracle 上是 service_name，前端加了独立提示与保存前校验 |
+| `OracleExecutor` | 同步驱动整轮丢进线程池；`WITH` 开头的 CTE 必须当查询（判成写操作会 commit 并把结果集丢掉，界面显示「影响 0 行」）；LOB/RAW/DATE 统一转字符串；`ORA-12514/1017/28000/00942`、`DPY-6005` 逐个翻成「下一步该改什么」 |
+| 标准层 | 21 项（新增 16 项 Oracle 归属：uptime / 活跃会话 / 峰值连接 / execute count / commits·rollbacks·回滚率 / 死锁 / 锁等待时长·均值 / 全表扫描 / 磁盘排序 / 命中率 / 缓冲池用量 / 平均响应时间） |
+| 原生层 | 17 项 `dbm_ora_*`：实例 OPEN 状态、游标使用率、进程使用率、阻塞会话数、最长阻塞时长、硬解析占比、Redo 生成量、**AAS**、DB CPU 占比、SGA / PGA、Library Cache 命中率、UNDO 使用率、最满表空间、DG 传输延迟、失效对象、未处理告警 |
+| 覆盖度 | 语义适用 49（38 adapter + 11 平台）/ 已采 38 / **覆盖率 100%** / 缺口清单为空 / 云对齐率 `null`（未建 Oracle 云基准） |
+| 趋势图 | 新增 17 条 `ora_*`；顺带补了标准层 `cache_hit_ratio` 的趋势入口（原来只指向 MySQL 专属的 `dbm_innodb_*`，PG/Oracle 都画不出来），并用 `exclude_db_types` 避免 MySQL 上出现两张重复图 |
+| 告警模板 | 13 → **29 条，全部可出数**。新增项按「Oracle 实际会死人」的形态选：AAS 超核数、进程数打满（ORA-00020）、游标打满（ORA-01000）、单个表空间打满、最长阻塞时长、DG 传输延迟、未处理告警 |
+| 已知边界 | `DBA_TABLESPACE_USAGE_METRICS` / `DBA_OUTSTANDING_ALERTS` 要 `SELECT_CATALOG_ROLE`，云上常不给 → **读不到就不输出**；`V$SYSMETRIC` 不可读时命中率与 DB CPU 从 `V$SYSSTAT` 折算、AAS 不输出（单次采样拿不到速率）；`DBA_TABLESPACE_USAGE_METRICS` 不含 TEMP 表空间 |
+| 回归 | `tests/oracle_regression.py` **185 项**（12 组折算边界：视图全缺 / SYSMETRIC 缺失降级 / 非 DG / DG 值为 NULL 或为 0 / 负延迟 / `limit_value=UNLIMITED` / 分母为 0 / MOUNTED / 表空间缓存）；`run_all` 16 套件全绿 23.9s |
+
+**⚠️ 未真机验证**：本机无 Oracle 环境。以下 5 项须在真实库核对，已列入待办：
+`V$SYSMETRIC` 的 `Database CPU Time Ratio` 是否直接给百分比（代码按百分比直取，不再 ×100）、
+`V$SGASTAT` 中 `name='buffer_cache'` 在 11g/19c/23ai 是否都存在、
+`V$DATAGUARD_STATS.value` 在 19c 上的实际返回形态、
+`DBA_TABLESPACE_USAGE_METRICS.used_space` 的块单位与 `db_block_size` 是否恒等、
+`oracle_maintained` 列在 11g 上不存在时的降级路径。
+
 ---
 
 ## 八、前端与消费侧改造（M2）✅ 已完成
@@ -305,7 +326,7 @@ Oracle 指标全部是 `dbm_ora_*` 原生指标 + 少量映射到标准层（连
 | 实时值 | 新增 `GET /metrics/live?instance_id=`，一次 VM 查询取该实例全部 `dbm_*` 即时值；VM 不可用返回 `degraded=true` 而不是 500 |
 | 健康分 | 分母只算已覆盖维度，权重按覆盖维度归一化（`coverage_ratio` 一并返回）；磁盘改 `dbm_disk_used_pct`（70% 预警 / 90% 危险）；页面显示「已覆盖 4/5 维（85%）」+ 未覆盖维度原因条 + 雷达图只画已覆盖维度 |
 | 规则模板 | 新表 `alert_rule_templates`（seed 幂等，改阈值重启即生效）；`/alerts/templates`、`/templates/status`、`/templates/seed`、`/templates/apply` 四条路由；apply 默认跳过「已有同名规则」与「当前采集不到」的指标并逐条给出原因，`overwrite=true` 才覆盖阈值 |
-| 模板数量 | MySQL 18（全可用）/ PostgreSQL 14（7 可用，其余待 M3）/ OceanBase 17（M4 起 17 条全可用，含 MemStore 冻结、无主 LS、合并卡住、observer 掉线）/ Oracle 13（7 可用，其余待 M5） |
+| 模板数量 | MySQL 18 / PostgreSQL 14 / OceanBase 17 / Oracle 29 —— **四套全部可出数**（`metric_available` 逐条校验，回归断言不可用项为空）。Oracle 新增 AAS 超核数、游标/进程打满、表单空间打满、最长阻塞、DG 传输延迟、未处理告警 |
 | 回归 | 新增 `tests/m2_regression.py` 74 项；`run_all` 13 套件全绿 31.9s |
 
 ### M2 挖出的两个真实缺陷
@@ -485,7 +506,7 @@ DBM_OB_HOST=... DBM_OB_PORT=2881 DBM_OB_USER=root@sys DBM_OB_PASSWORD=... \
 | **M2** | 指标目录页 + 动态趋势图 + 健康分改造 + 规则模板落库 | 前端 3 页 + 后端 catalog/live/模板 6 条路由 | ✅ 非 MySQL 实例不再出现空图；健康分显式「已覆盖 4/5 维」；MySQL 实例一键写入 18 条规则 |
 | **M3** | PostgreSQL adapter + 7 项 PG 原生指标 | 后端 adapter + specs + 趋势 7 项 | ✅ 云上 PG 18.6 真机出数 19 项、`/metrics` 抓取 200；91 项回归（真机段 8 项已跑通，不再 SKIP） |
 | **M4** | OceanBase adapter（租户维度） | 后端 adapter + specs + 趋势 13 项 + OB 告警模板 7 条 | ✅ 30 项已采集（13 原生：MemStore/合并/无主 LS/审计）；7 项缺口显式列出；139 项回归。**真机未验证**（无 OB 环境），列出 5 项须核对项 |
-| **M5** | Oracle：executor + 前端类型 + adapter | 新增驱动依赖 + 3 处 | 连上真实 Oracle 出数；回归套件 |
+| **M5** | Oracle：executor + 前端类型 + adapter | 新增 `oracledb` 依赖 + `OracleExecutor` + 3 处映射 + specs/adapter/趋势 17 项 + 模板 29 条 | ✅ 38 项已采集（17 原生：AAS / SGA·PGA / 游标 / 进程 / 阻塞链 / 表空间 / DG 传输延迟）；185 项回归。**真机未验证**，5 项须在真实库核对 |
 
 顺序说明：**PG 先于 Oracle**，因为已有 `PostgreSQLExecutor`、无新依赖、指标视图成熟，
 可以先把「多库 adapter 框架」在低风险环境跑通；Oracle 需要新驱动 + 新连接层，放在框架稳定后。

@@ -8,7 +8,7 @@ const axios = http
 export interface InstanceForm {
   name: string
   db_type: 'mysql' | 'postgresql' | 'mongodb' | 'redis' | 'tidb' | 'oceanbase' | 'opengauss'
-    | 'clickhouse' | 'starrocks' | 'doris' | 'greenplum' | 'dm8'
+    | 'clickhouse' | 'starrocks' | 'doris' | 'greenplum' | 'dm8' | 'oracle'
   host: string
   port: number
   database?: string
@@ -24,7 +24,7 @@ export interface Instance {
   id: number
   name: string
   db_type: 'mysql' | 'postgresql' | 'mongodb' | 'redis' | 'tidb' | 'oceanbase' | 'opengauss'
-    | 'clickhouse' | 'starrocks' | 'doris' | 'greenplum' | 'dm8'
+    | 'clickhouse' | 'starrocks' | 'doris' | 'greenplum' | 'dm8' | 'oracle'
   host: string
   port: number
   database?: string

@@ -74,10 +74,17 @@
 
           <!-- Database name -->
           <div v-if="form.db_type !== 'redis'">
-            <label class="block text-[11px] font-semibold text-gray-500 uppercase tracking-wider mb-1.5">默认数据库</label>
+            <label class="block text-[11px] font-semibold text-gray-500 uppercase tracking-wider mb-1.5">
+              {{ form.db_type === 'oracle' ? '服务名 service_name' : '默认数据库' }}
+            </label>
             <input v-model="form.database" type="text"
-              :placeholder="form.db_type === 'mongodb' ? 'admin（默认认证库）' : '可选，留空则列出所有数据库'"
+              :placeholder="form.db_type === 'oracle'
+                ? '必填，如 ORCLPDB1 / XEPDB1（thin 模式不支持 SID）'
+                : form.db_type === 'mongodb' ? 'admin（默认认证库）' : '可选，留空则列出所有数据库'"
               class="input-field text-sm" />
+            <p v-if="form.db_type === 'oracle'" class="mt-1 text-[11px] text-amber-500/80">
+              Oracle 这里填的是 service_name，不是 schema；thin 模式连不上 SID 形式的库
+            </p>
           </div>
 
           <!-- Username + Password -->
@@ -185,7 +192,7 @@ const emit = defineEmits<{ close: []; saved: [] }>()
 const isEdit = computed(() => !!props.instance)
 
 type DbType = 'mysql' | 'postgresql' | 'mongodb' | 'redis' | 'tidb' | 'oceanbase' | 'opengauss'
-  | 'clickhouse' | 'starrocks' | 'doris' | 'greenplum' | 'dm8'
+  | 'clickhouse' | 'starrocks' | 'doris' | 'greenplum' | 'dm8' | 'oracle'
 
 const dbTypes = [
   { value: 'mysql',      label: 'MySQL',       emoji: '🐬' },
@@ -200,20 +207,21 @@ const dbTypes = [
   { value: 'doris',      label: 'Doris',       emoji: '🔷' },
   { value: 'greenplum',  label: 'Greenplum',   emoji: '🟢' },
   { value: 'dm8',        label: '达梦 DM8',    emoji: '🇨🇳' },
+  { value: 'oracle',     label: 'Oracle',      emoji: '🅾️' },
 ]
 
 const dbColors: Record<string, string> = {
   mysql: '#F97316', postgresql: '#3B82F6', mongodb: '#22C55E', redis: '#EF4444',
   tidb: '#1A73E8', oceanbase: '#00A1E0', opengauss: '#8B5CF6',
   clickhouse: '#FFCC00', starrocks: '#FF6B35', doris: '#4F86C6',
-  greenplum: '#00C853', dm8: '#C0392B',
+  greenplum: '#00C853', dm8: '#C0392B', oracle: '#C74634',
 }
 
 const defaultPortMap: Record<string, number> = {
   mysql: 3306, postgresql: 5432, mongodb: 27017, redis: 6379,
   tidb: 4000, oceanbase: 2883, opengauss: 5432,
   clickhouse: 8123, starrocks: 9030, doris: 9030,
-  greenplum: 5432, dm8: 5236,
+  greenplum: 5432, dm8: 5236, oracle: 1521,
 }
 
 const defaultPort = computed(() => String(defaultPortMap[form.db_type] || 3306))
@@ -260,6 +268,12 @@ async function testConnection() {
 
 async function handleSubmit() {
   if (!form.name || !form.host) return
+  // Oracle thin 模式没有 service_name 就连不上（只会得到 DPY-6005 的通用报错），
+  // 在这里拦住比让用户对着「网络不通」排查半小时要好
+  if (form.db_type === 'oracle' && !String(form.database || '').trim()) {
+    alert('Oracle 需要填写 service_name（如 ORCLPDB1 / XEPDB1），不能只填主机和端口')
+    return
+  }
   saving.value = true
   try {
     if (isEdit.value && props.instance) {

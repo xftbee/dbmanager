@@ -12,7 +12,8 @@ from services.instance_service import InstanceService
 from services.db_executor import (
     MySQLExecutor, PostgreSQLExecutor, MongoDBExecutor, RedisExecutor,
     TiDBExecutor, OceanBaseExecutor, OpenGaussExecutor,
-    ClickHouseExecutor, StarRocksExecutor, DorisExecutor, GreenplumExecutor, DM8Executor
+    ClickHouseExecutor, StarRocksExecutor, DorisExecutor, GreenplumExecutor, DM8Executor,
+    OracleExecutor
 )
 from core.security import get_current_user
 from models.user import User
@@ -34,6 +35,7 @@ def get_executor(db_type: str):
         "doris": DorisExecutor,
         "greenplum": GreenplumExecutor,
         "dm8": DM8Executor,
+        "oracle": OracleExecutor,
     }
     return executors.get(db_type.lower())
 

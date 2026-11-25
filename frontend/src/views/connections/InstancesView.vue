@@ -376,6 +376,7 @@ const dbTypeIcon = (type: string) => {
     doris: Database,
     greenplum: HardDrive,
     dm8: Database,
+    oracle: Database,
   }
   return map[type] || Database
 }
