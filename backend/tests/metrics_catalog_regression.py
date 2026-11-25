@@ -135,12 +135,16 @@ def test_registry() -> None:
         unsupported = [n for n in adapter.EMITS if not get(n).supports(adapter.db_type)]
         eq(f"{db_type}: EMITS 均声明支持该库类型", unsupported, [])
 
-    # M3 PG / M4 OB / M5 Oracle 均已接入；MongoDB / Redis / ClickHouse 等仍无 adapter，
-    # 必须返回 None 而不是抛 ImportError，否则目录页与 /metrics 会整批 500
+    # M3 PG / M4 OB / M5 Oracle / M6 MongoDB·Redis·ClickHouse 均已接入。
+    # 「未知库类型返回 None」这条仍要保：实例表里可能留着历史库类型，
+    # 目录页与 /metrics 不能因此整批 500。用平台不提供的类型名验证。
     check("postgresql adapter 已实现（M3）", adapter_for("postgresql") is not None)
     check("oceanbase adapter 已实现（M4）", adapter_for("oceanbase") is not None)
     check("oracle adapter 已实现（M5）", adapter_for("oracle") is not None)
-    check("未实现的库类型返回 None 而非抛错", adapter_for("mongodb") is None)
+    check("mongodb adapter 已实现（M6）", adapter_for("mongodb") is not None)
+    check("redis adapter 已实现（M6）", adapter_for("redis") is not None)
+    check("clickhouse adapter 已实现（M6）", adapter_for("clickhouse") is not None)
+    check("未知库类型返回 None 而非抛错", adapter_for("cassandra") is None)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -303,7 +307,7 @@ async def test_render() -> None:
     section("D 渲染")
 
     # 1) 未接入的库类型：不连库、不报错、up 仍为 1
-    out = await _render(_fake(db_type="mongodb"))
+    out = await _render(_fake(db_type="cassandra"))
     helps, types, series, problems = _parse(out)
     eq("未接库类型无格式问题", problems, [])
     emitted = {x.split("{")[0] for x in series}
@@ -651,17 +655,14 @@ async def test_http() -> None:
         check("categories 含 12 类", len(r.json()["categories"]) >= 11)
         check("categories 含库类型", "mysql" in r.json()["db_types"])
 
-        # M5 起 Oracle 的 21 项标准指标全部实现，缺口应为 0；
-        # 「有待接入指标」这件事改用仍未接入 adapter 的 mongodb 验证
-        r = await c.get("/api/v1/metrics/unsupported", headers=h,
-                        params={"db_type": "oracle"})
-        eq("unsupported 200", r.status_code, 200)
-        eq("oracle 已无待接入指标（M5 补齐）", r.json()["count"], 0)
-
-        r = await c.get("/api/v1/metrics/unsupported", headers=h,
-                        params={"db_type": "mongodb"})
-        eq("unsupported(mongodb) 200", r.status_code, 200)
-        check("mongodb 仍有待接入指标", r.json()["count"] > 0, r.json()["count"])
+        # M5 起 Oracle / M6 起 MongoDB 的标准指标全部实现，缺口均为 0。
+        # 「有待接入指标」这个能力本身改用平台不支持的库类型验证 ——
+        # 它返回的是「语义适用但没采集」，与 adapter 是否存在无关。
+        for db in ("oracle", "mongodb", "redis", "clickhouse"):
+            r = await c.get("/api/v1/metrics/unsupported", headers=h,
+                            params={"db_type": db})
+            eq(f"unsupported({db}) 200", r.status_code, 200)
+            eq(f"{db} 已无待接入指标", r.json()["count"], 0)
 
         r = await c.get("/api/v1/metrics/catalog", headers=h, params={"db_type": "不存在"})
         eq("未知库类型不 500", r.status_code, 200)

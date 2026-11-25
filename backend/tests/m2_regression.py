@@ -181,12 +181,13 @@ def test_applicability_text() -> None:
           and "adapter 待接入" not in by["lock_waits"]["reason"],
           by["lock_waits"]["reason"])
 
-    # 真正没接 adapter 的库（ClickHouse）才说「adapter 待接入」。
-    # 不能用 MongoDB：它没有「行锁等待」这个概念，会走「该维度不适用」分支 ——
-    # 那条文案是对的，但测不到「待接入」这一层
-    h = _pack(1.6, "ch", "clickhouse", {}, True)
+    # 第三档文案（有目录声明、但没有任何 adapter）只对「平台还不支持的库类型」成立。
+    # M6 起 13 种库类型全都有 adapter 了，所以这里用一个不存在的类型来固定这条文案：
+    # 它保护的是「历史实例里留着老库类型时别把待办说成结论」，与具体哪个库无关。
+    # 不能用 MongoDB：它没有「行锁等待」这个概念，会走「该维度不适用」分支。
+    h = _pack(1.6, "cx", "cassandra", {}, True)
     by = {d["key"]: d for d in h["dimensions"]}
-    check("ClickHouse 未覆盖原因说「adapter 待接入」",
+    check("未知库类型的未覆盖原因说「adapter 待接入」",
           "adapter 待接入" in by["lock_waits"]["reason"], by["lock_waits"]["reason"])
 
     h = _pack(2, "mysql", "mysql", {}, True)

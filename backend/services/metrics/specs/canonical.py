@@ -32,7 +32,7 @@ CANONICAL_METRICS = (
         unit="s",
         kind="gauge",
         help="数据库已运行时长（秒）",
-        db_types=SQL_LIKE + ("postgresql","oracle"),
+        db_types=SQL_LIKE + ("postgresql", "greenplum", "opengauss", "oracle", "clickhouse", "mongodb", "redis", "dm8"),
         cloud_name="运行时长",
         note="变小说明实例重启过；短时间反复重置是「自动重启」类故障的核心判据",
     ),
@@ -43,7 +43,7 @@ CANONICAL_METRICS = (
         unit="count",
         kind="gauge",
         help="当前连接数",
-        db_types=SQL_LIKE + ("postgresql", "oracle", "greenplum", "opengauss", "dm8", "redis", "mongodb"),
+        db_types=SQL_LIKE + ("postgresql", "oracle", "greenplum", "opengauss", "dm8", "redis", "mongodb", "clickhouse"),
         cloud_name="连接数",
     ),
     MetricSpec(
@@ -53,7 +53,7 @@ CANONICAL_METRICS = (
         unit="count",
         kind="gauge",
         help="当前活跃（执行中）线程数",
-        db_types=("mysql", "tidb", "oceanbase", "starrocks", "doris", "postgresql", "oracle"),
+        db_types=("mysql", "tidb", "oceanbase", "starrocks", "doris", "postgresql", "greenplum", "opengauss", "oracle", "mongodb", "clickhouse", "dm8"),
         cloud_name="活跃连接数",
         note="MySQL 的 Threads_running；含被阻塞的线程，不是「正在跑 CPU」的线程数",
     ),
@@ -75,8 +75,11 @@ CANONICAL_METRICS = (
         unit="count",
         kind="gauge",
         help="最大允许连接数",
-        db_types=SQL_LIKE + ("postgresql", "oracle", "greenplum", "opengauss", "dm8"),
+        db_types=SQL_LIKE + ("postgresql", "oracle", "greenplum", "opengauss", "dm8", "redis"),
         cloud_name="最大连接数",
+        note="Redis 取 maxclients（默认 10000）。MongoDB **没有**这一项：它的连接上限由 "
+             "ulimit / maxIncomingConnections 动态决定，硬塞一个常量会让「连接使用率」永远算错，"
+             "所以 mongodb 不声明本指标，改用 dbm_mongo_connections_used_pct",
     ),
     MetricSpec(
         name="dbm_questions_total",
@@ -85,10 +88,12 @@ CANONICAL_METRICS = (
         unit="count",
         kind="counter",
         help="累计查询请求数",
-        db_types=SQL_LIKE + ("postgresql","oracle"),
+        db_types=SQL_LIKE + ("postgresql", "greenplum", "opengauss", "oracle", "mongodb", "redis", "clickhouse", "dm8"),
         cloud_name="QPS",
         note="MySQL 的 Questions（不含 COM_PING 等内部命令）；PostgreSQL 取 "
              "pg_stat_statements.calls —— 未装该扩展时不输出，而不是拿别的计数冒充 QPS。"
+             "MongoDB 取 opcounters 六项之和，Redis 取 total_commands_processed，"
+             "ClickHouse 取 system.events.Query，DM8 取 V$SYSSTAT 的 execute count。"
              "下游用 rate() 换算 QPS",
     ),
     MetricSpec(
@@ -98,7 +103,7 @@ CANONICAL_METRICS = (
         unit="count",
         kind="counter",
         help="累计慢查询数",
-        db_types=SQL_LIKE + ("postgresql",),
+        db_types=SQL_LIKE + ("postgresql", "greenplum", "opengauss"),
         cloud_name="慢查询数",
         note="依赖 slow_query_log + long_query_time 配置；未开启时恒为 0，不能据此认为无慢查询",
     ),
@@ -109,9 +114,11 @@ CANONICAL_METRICS = (
         unit="count",
         kind="gauge",
         help="当前行锁等待数",
-        db_types=("mysql", "tidb", "oceanbase", "postgresql", "oracle"),
+        db_types=("mysql", "tidb", "oceanbase", "postgresql", "greenplum", "opengauss", "oracle", "clickhouse", "dm8"),
         cloud_name="InnoDB行锁等待次数",
-        note="Innodb_row_lock_current_waits 是瞬时值；累计次数与等待时长见 M1 的 lock_waits_total / lock_wait_seconds",
+        note="Innodb_row_lock_current_waits 是瞬时值；累计次数与等待时长见 M1 的 "
+             "lock_waits_total / lock_wait_seconds。ClickHouse 取 system.metrics.ContextLockWait"
+             "（等锁的查询数），DM8 取 V$LOCK 中处于阻塞的会话数",
     ),
     MetricSpec(
         name="dbm_innodb_buffer_pool_hit_ratio",
@@ -132,9 +139,10 @@ CANONICAL_METRICS = (
         unit="count",
         kind="gauge",
         help="当前打开的表数量",
-        db_types=("mysql", "tidb", "oceanbase"),
+        db_types=("mysql", "tidb", "oceanbase", "clickhouse"),
         cloud_name="打开表数",
-        note="持续接近 table_open_cache 会触发反复开关表，表现为 SQL 变慢但 CPU 不高",
+        note="持续接近 table_open_cache 会触发反复开关表，表现为 SQL 变慢但 CPU 不高。"
+             "ClickHouse 取 system.metrics.OpenTable（已打开的表描述符数）",
     ),
     MetricSpec(
         name="dbm_disk_used_bytes",
@@ -143,10 +151,13 @@ CANONICAL_METRICS = (
         unit="bytes",
         kind="gauge",
         help="用户库数据+索引占用字节数",
-        db_types=SQL_LIKE + ("postgresql", "oracle", "greenplum", "opengauss", "dm8"),
+        db_types=SQL_LIKE + ("postgresql", "oracle", "greenplum", "opengauss", "dm8",
+                            "mongodb", "clickhouse"),
         cloud_name="表空间使用量",
         note="**这是数据量绝对值，不是磁盘使用率**。小库永远不会被打低分、大库永远满分，"
-             "健康分不能直接用它判容量（M1 新增 dbm_disk_used_pct 修口径）",
+             "健康分不能直接用它判容量（M1 新增 dbm_disk_used_pct 修口径）。"
+             "MongoDB 取 dbStats 的 dataSize+indexSize，ClickHouse 取 system.parts 的 "
+             "bytes_on_disk（只算 active part）",
     ),
     MetricSpec(
         name="dbm_replication_delay_seconds",
@@ -155,9 +166,13 @@ CANONICAL_METRICS = (
         unit="s",
         kind="gauge",
         help="主从复制延迟（秒）",
-        db_types=SQL_LIKE + ("postgresql", "oracle", "greenplum", "opengauss", "dm8"),
+        db_types=SQL_LIKE + ("postgresql", "oracle", "greenplum", "opengauss", "dm8",
+                            "mongodb", "redis", "clickhouse"),
         cloud_name="主备延迟",
-        note="非从库不输出该 series（而不是输出 0）；下游必须按「无数据不参与判定」处理",
+        note="非从库不输出该 series（而不是输出 0）；下游必须按「无数据不参与判定」处理。"
+             "MongoDB 取副本集成员 optimeDate 与主节点之差；Redis 取 "
+             "master_last_io_seconds_ago（链路是否还活着，比 offset 差更可靠）；"
+             "ClickHouse 取 system.replicas.absolute_delay",
     ),
     # ── M1：连接 ────────────────────────────────────────────────────────
     MetricSpec(
@@ -204,7 +219,7 @@ CANONICAL_METRICS = (
         unit="count",
         kind="counter",
         help="累计提交事务数",
-        db_types=SQL_LIKE + ("postgresql","oracle"),
+        db_types=SQL_LIKE + ("postgresql", "greenplum", "opengauss", "oracle", "dm8"),
         cloud_name="TPS",
         note="`rate(commit_total) + rate(rollback_total)` 才是 TPS。"
              "只看 commit 会把「大量回滚」误判成业务量低",
@@ -216,7 +231,7 @@ CANONICAL_METRICS = (
         unit="count",
         kind="counter",
         help="累计回滚事务数",
-        db_types=SQL_LIKE + ("postgresql","oracle"),
+        db_types=SQL_LIKE + ("postgresql", "greenplum", "opengauss", "oracle", "dm8"),
         cloud_name="TPS",
         note="与 commit_total 共享同一云监控项，对齐率统计按监控项去重不会重复计数",
     ),
@@ -227,9 +242,10 @@ CANONICAL_METRICS = (
         unit="count",
         kind="counter",
         help="累计读类语句数（Com_select）",
-        db_types=SQL_LIKE,
+        db_types=SQL_LIKE + ("mongodb", "clickhouse"),
         cloud_name="读QPS",
-        note="MySQL 的 Com_select；不含 SELECT 走存储过程内部执行的次数",
+        note="MySQL 的 Com_select；不含 SELECT 走存储过程内部执行的次数。"
+             "MongoDB 取 opcounters 的 query+getmore，ClickHouse 取 SelectQuery",
     ),
     MetricSpec(
         name="dbm_queries_write_total",
@@ -238,9 +254,10 @@ CANONICAL_METRICS = (
         unit="count",
         kind="counter",
         help="累计写类语句数（insert/update/delete/replace）",
-        db_types=SQL_LIKE,
+        db_types=SQL_LIKE + ("mongodb", "clickhouse"),
         cloud_name="写QPS",
-        note="四项相加，不包含 DDL —— 建表删表跟写入压力不是一回事",
+        note="四项相加，不包含 DDL —— 建表删表跟写入压力不是一回事。"
+             "MongoDB 取 opcounters 的 insert+update+delete，ClickHouse 取 InsertQuery",
     ),
     MetricSpec(
         name="dbm_full_scan_total",
@@ -249,7 +266,7 @@ CANONICAL_METRICS = (
         unit="count",
         kind="counter",
         help="累计全表扫描次数",
-        db_types=("mysql","oracle"),
+        db_types=("mysql","oracle", "dm8"),
         cloud_name="全表扫描",
         note="Select_scan；上层用 rate() 看趋势。绝对值大不代表有问题（小表全扫更快），"
              "突增才是信号",
@@ -261,10 +278,11 @@ CANONICAL_METRICS = (
         unit="s",
         kind="gauge",
         help="语句平均响应耗时（秒，自实例启动累计平均）",
-        db_types=("mysql","oracle"),
+        db_types=("mysql","oracle", "clickhouse"),
         derived=True,
         cloud_name="平均响应时间",
-        note="来自 performance_schema 的累计平均，不是分位数；P_S 未开启时不输出该 series。"
+        note="ClickHouse 用 system.events 的 QueryTimeMicroseconds / Query 折算。"
+             "来自 performance_schema 的累计平均，不是分位数；P_S 未开启时不输出该 series。"
              "它是「从启动至今」的均值，钝化严重，只能看长期漂移，不能看分钟级抖动",
     ),
     MetricSpec(
@@ -274,7 +292,7 @@ CANONICAL_METRICS = (
         unit="ratio",
         kind="gauge",
         help="慢查询占比（0-1）",
-        db_types=SQL_LIKE + ("postgresql",),
+        db_types=SQL_LIKE + ("postgresql", "greenplum", "opengauss"),
         derived=True,
         cloud_name="慢SQL占比",
         note="Slow_queries / Questions。slow_query_log 关闭时分子恒为 0，"
@@ -288,13 +306,15 @@ CANONICAL_METRICS = (
         unit="ratio",
         kind="gauge",
         help="缓存命中率（0-1）",
-        db_types=("mysql", "postgresql", "oracle"),
+        db_types=("mysql", "postgresql", "greenplum", "opengauss", "oracle", "mongodb", "redis", "dm8"),
         derived=True,
         cloud_name="InnoDB缓冲池命中率",
         note="标准名。MySQL 取 InnoDB 缓冲池命中率（与历史指标 "
              "dbm_innodb_buffer_pool_hit_ratio 同值并存一个版本，迁移完成后旧名下线）；"
-             "PostgreSQL 取 shared_buffers 命中率 blks_hit/(blks_hit+blks_read)。"
-             "两者都是「逻辑读命中内存的比例」，可跨库比较",
+             "PostgreSQL 取 shared_buffers 命中率 blks_hit/(blks_hit+blks_read)；"
+             "MongoDB 取 WiredTiger 缓存 1 - pages_read_into_cache/pages_requested；"
+             "Redis 取 keyspace_hits/(hits+misses)（这是业务缓存有效性，不是引擎缓存）；"
+             "DM8 取 1 - 物理读/逻辑读。都是「逻辑读命中内存的比例」，可跨库比较",
     ),
     MetricSpec(
         name="dbm_cache_dirty_pct",
@@ -315,7 +335,7 @@ CANONICAL_METRICS = (
         unit="bytes",
         kind="gauge",
         help="缓冲池已用字节数",
-        db_types=("mysql","oracle"),
+        db_types=("mysql","oracle", "mongodb"),
         derived=True,
         cloud_name="缓冲池使用量",
         note="页数 × 页大小；与 buffer_pool_size 的差值才是真正的余量",
@@ -340,7 +360,7 @@ CANONICAL_METRICS = (
         unit="%",
         kind="gauge",
         help="磁盘排序占比（%）",
-        db_types=SQL_LIKE + ("oracle",),
+        db_types=SQL_LIKE + ("oracle", "mongodb", "dm8"),
         derived=True,
         cloud_name="磁盘排序占比",
         note="Sort_merge_passes / (Sort_scan + Sort_range)。MySQL 没有「磁盘排序次数」计数器，"
@@ -391,7 +411,7 @@ CANONICAL_METRICS = (
         unit="count",
         kind="counter",
         help="累计死锁次数",
-        db_types=("mysql", "tidb", "oceanbase", "postgresql", "oracle"),
+        db_types=("mysql", "tidb", "oceanbase", "postgresql", "greenplum", "opengauss", "oracle", "dm8"),
         cloud_name="死锁次数",
         note="正常应为 0；非 0 说明业务存在交叉更新顺序，改 SQL 比调参有效。"
              "MySQL 取 Innodb_deadlocks，PostgreSQL 取 pg_stat_database.deadlocks（按库求和）",
@@ -415,7 +435,7 @@ CANONICAL_METRICS = (
         unit="ratio",
         kind="gauge",
         help="事务回滚率（0-1）",
-        db_types=SQL_LIKE + ("postgresql","oracle"),
+        db_types=SQL_LIKE + ("postgresql", "greenplum", "opengauss", "oracle", "dm8"),
         derived=True,
         cloud_name="事务回滚率",
         note="rollback / (commit + rollback)。死锁与唯一键冲突都会推高它",
@@ -428,7 +448,7 @@ CANONICAL_METRICS = (
         unit="bool",
         kind="gauge",
         help="复制线程是否运行（1=运行）",
-        db_types=SQL_LIKE + ("postgresql",),
+        db_types=SQL_LIKE + ("postgresql", "redis"),
         labels=("thread",),
         cloud_name="复制线程状态",
         note="thread=io/sql。主库不输出该 series；"
@@ -455,7 +475,7 @@ CANONICAL_METRICS = (
         unit="%",
         kind="gauge",
         help="数据目录所在磁盘使用率（%）",
-        db_types=SQL_LIKE + ("postgresql", "oracle", "greenplum", "opengauss", "dm8"),
+        db_types=SQL_LIKE + ("postgresql", "oracle", "greenplum", "opengauss", "dm8", "clickhouse"),
         derived=True,
         cloud_name="磁盘使用率",
         note="与 dbm_disk_used_bytes（数据量绝对值）是两个口径，健康分必须用这个。"

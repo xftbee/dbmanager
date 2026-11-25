@@ -91,6 +91,22 @@ def cloud_baseline(db_type: Optional[str]) -> Tuple[str, ...]:
     return CLOUD_BASELINE.get((db_type or "").lower(), ())
 
 
+_WARNED: set = set()
+
+
+def _warn_once(key: str, message: str, *args: Any) -> None:
+    """同一个原因只告警一次。
+
+    `adapter_for()` 在目录页、规则可用性校验、每次采集里都会被调用。缺驱动时
+    每调用一次打一条 warning，一次页面刷新就能刷出几十行，真正需要看到的错误
+    反而被埋掉了。
+    """
+    if key in _WARNED:
+        return
+    _WARNED.add(key)
+    logger.warning(message, *args)
+
+
 def adapter_for(db_type: Optional[str]):
     """按库类型取 adapter 类；未实现返回 None。
 
@@ -108,7 +124,7 @@ def adapter_for(db_type: Optional[str]):
         try:
             from services.metrics.adapters.postgresql import PostgreSQLAdapter
         except ImportError:
-            logger.warning("PostgreSQL adapter 导入失败（检查 asyncpg 是否安装）")
+            _warn_once("pg", "PostgreSQL adapter 导入失败（检查 asyncpg 是否安装）")
             return None
         return PostgreSQLAdapter
     # OceanBase：M4 起独立 adapter。协议仍是 MySQL（aiomysql 直连 2881/2883），
@@ -118,7 +134,7 @@ def adapter_for(db_type: Optional[str]):
         try:
             from services.metrics.adapters.oceanbase import OceanBaseAdapter
         except ImportError:
-            logger.warning("OceanBase adapter 导入失败（检查 aiomysql 是否安装）")
+            _warn_once("ob", "OceanBase adapter 导入失败（检查 aiomysql 是否安装）")
             return None
         return OceanBaseAdapter
     # Oracle：M5 起接入。驱动是 python-oracledb（thin 模式，不需要 Instant Client），
@@ -127,9 +143,45 @@ def adapter_for(db_type: Optional[str]):
         try:
             from services.metrics.adapters.oracle import OracleAdapter
         except ImportError:
-            logger.warning("Oracle adapter 导入失败（检查 oracledb 是否安装）")
+            _warn_once("oracle", "Oracle adapter 导入失败（检查 oracledb 是否安装）")
             return None
         return OracleAdapter
+    # Greenplum / openGauss：M6 起复用 PG adapter。它们跑的是 PostgreSQL 协议，
+    # 系统视图（pg_stat_database / pg_stat_activity / pg_settings / pg_database）
+    # 基本一致 —— 之前不映射，导致这两个库类型在目录页恒为「0% 覆盖」，
+    # 而实例上其实一堆 pg_* 指标是能采到的。少数专属能力（pg_stat_statements
+    # 扩展、bgwriter）本身就是可选降级，不影响主链路。
+    if key in ("greenplum", "opengauss"):
+        try:
+            from services.metrics.adapters.postgresql import PostgreSQLAdapter
+        except ImportError:
+            _warn_once(key, "%s adapter 导入失败（检查 asyncpg 是否安装）", key)
+            return None
+        return PostgreSQLAdapter
+    # MongoDB：驱动 motor 是异步的，adapter 模块内按需导入，所以这里不需要捕
+    # ImportError 来防「服务起不来」；真的缺驱动会在采集时显式报错。
+    if key == "mongodb":
+        from services.metrics.adapters.mongodb import MongoDBAdapter
+
+        return MongoDBAdapter
+    if key == "redis":
+        from services.metrics.adapters.redis import RedisAdapter
+
+        return RedisAdapter
+    if key == "clickhouse":
+        from services.metrics.adapters.clickhouse import ClickHouseAdapter
+
+        return ClickHouseAdapter
+    # DM8：驱动 dmPython 由达梦随安装包分发，不在 PyPI。缺驱动时按 PG / Oracle
+    # 的先例降级为「待接入」（dbm_up 仍为 1、只是没有业务指标），
+    # 而不是让每个 DM8 实例都报「实例不可用」——那会把「驱动没装」误报成「库挂了」。
+    if key == "dm8":
+        from services.metrics.adapters.dm8 import DM8Adapter, driver_available
+
+        if not driver_available():
+            _warn_once("dm8", "DM8 指标暂不可采：未安装 dmPython 驱动（随 DM 安装包分发）")
+            return None
+        return DM8Adapter
     return None
 
 

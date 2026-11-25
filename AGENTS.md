@@ -13,7 +13,7 @@
 | Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
 | Node | 22.x |
 | 后端 API 路由 | 224 条 /api/v1（31 个 endpoint 模块）+ /metrics + /api/health |
-| Service 服务 | 58 个顶层文件 + metrics/ 指标框架 16 个（共 74 个 .py） |
+| Service 服务 | 58 个顶层文件 + metrics/ 指标框架 24 个（共 82 个 .py） |
 | ORM 模型 | 37 张表（21 个模型文件） |
 | Pydantic Schema | 15 个文件 |
 | 前端页面 | 44 个页面（49 个 .vue：views 44 + components 4 + App.vue） |
@@ -113,7 +113,7 @@ npm run build        # 构建到 dist/
 
 ```bash
 cd dbmanager/backend && source venv/bin/activate
-python tests/run_all.py            # 十六个套件，约 24s（详见「踩坑记录」第 17 条）
+python tests/run_all.py            # 十七个套件，约 27s（详见「踩坑记录」第 17 条）
 
 # 一次性启用 pre-push 钩子（新克隆必做，钩子文件本身随仓库分发）
 git config core.hooksPath .githooks
@@ -1365,7 +1365,7 @@ python tests/run_all.py --only security,topology
 | 层 | 套件 | 依赖 |
 |---|---|---|
 | L1 | `compileall` | 无 |
-| L2 | security / topology / host / metrics / pg / ob / oracle / m2 / slo / case / triage / verification | MySQL（进程内 ASGI，不占 8000 端口） |
+| L2 | security / topology / host / metrics / pg / ob / oracle / m6 / m2 / slo / case / triage / verification | MySQL（进程内 ASGI，不占 8000 端口） |
 | L3 | alert_storm、P0-P4 端到端 | MySQL + 后端 + VictoriaMetrics |
 | L4 | `golden_eval`（Golden Set 20 条诊断 + 30 条 NL2SQL） | 诊断：无；NL2SQL：LLM（仅 `--full`） |
 
@@ -1707,4 +1707,44 @@ collation 不一致，任何一次「只改大小写」的编辑都会再炸一�
 
 ---
 
-*最后更新：2026-11-25（M5 Oracle 代码完成，真机待验证）*
+### 36. gauge 不能以 `_total` 结尾，counter 不能不带
+
+`MetricSpec.__post_init__` 会拦两种错：gauge 带 `_total`、counter 不带。
+M6 写 Redis 的 key 总数时顺手命名成 `dbm_redis_keys_total` —— 导入期直接抛
+`ValueError`，整个后端起不来。
+
+这不是「命名洁癖」：以 `_total` 结尾的值会被下游当成**单调递增**，`rate()`
+作用在瞬时值上算出来的数毫无意义（例如 `dbm_redis_keys_total` 上下波动时，
+`rate()` 会给出负数，告警「key 增长过快」永远不会触发）。命名错了比少一个
+指标更危险，所以校验放在 dataclass 里、导入即失败。
+
+### 37. 采集器的「瞬时值 / 累计值」不能凭印象选
+
+ClickHouse 有两张很像的表：
+
+- `system.metrics`：**瞬时值**（`Query` = 此刻正在跑的查询数）
+- `system.events`：**累计计数器**（`Query` = 启动至今的总查询数）
+
+名字完全一样，语义相反。把前者当吞吐算 `rate()` 会得到负值，把后者当瞬时值
+画图会画出一条永远上涨的斜线 —— 两者都不会报错，只会让看板变成错的。
+
+同类陷阱：MongoDB 的 `asserts.rollovers`（不是错误计数，求和时要排除）、
+Redis 的 `SLOWLOG LEN`（环形缓冲，条数会下降 → 必须 gauge）。
+
+判据只有一条：**这个名字回答的是「现在是多少」还是「总共多少」**，
+回答不了就别猜，去找官方文档的字段说明。
+
+### 38. 库自己的「上限」是动态的，别用常量去当分母
+
+MongoDB 的 `connections.available` 是实时余量（`maxIncomingConnections` 默认无限），
+Redis 的 `maxmemory=0` 表示不限制。给它们套一个「连接使用率 = 当前/常量」会得到
+永远算错的百分比；`maxmemory=0` 时算出来的 0% 更糟 —— 它让「内存告急」告警
+永远不会触发。
+
+所以这两处**不声明** `dbm_connections_limit` / 不输出 `memory_used_pct`，
+由 adapter 各自给一个诚实的替代（`mongo_connections_used_pct` 用
+current+available 做分母）。**分母不存在就不给百分比**，是 M1 立下的规矩。
+
+---
+
+*最后更新：2026-11-25（M6 MongoDB/Redis/ClickHouse/DM8 代码完成，真机待验证）*

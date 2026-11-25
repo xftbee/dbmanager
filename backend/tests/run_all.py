@@ -9,6 +9,7 @@
     L1 静态      compileall（不依赖任何服务）
     L2 离线      security_regression / topology_regression / host_metrics_regression
                  / metrics_catalog_regression / pg_regression / ob_regression / oracle_regression
+                 / m6_regression
                  / m2_regression / slo / case / triage / verification
                  （进程内 ASGI 或纯本地采样，只需要 MySQL 在跑）
     L3 链路      alert_storm_e2e（评估器→合并，需要后端 + VM 在跑）
@@ -208,6 +209,14 @@ def build_suites(full: bool) -> List[Dict]:
             "title": "Oracle 采集（实例/会话/统计/表空间/DG 降级）",
             "layer": "L2",
             "cmd": [py, str(tests / "oracle_regression.py")],
+            "needs": ["mysql"],
+            "timeout": 300,
+        },
+        {
+            "name": "m6",
+            "title": "MongoDB / Redis / ClickHouse / DM8 采集（折算/降级/目录）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "m6_regression.py")],
             "needs": ["mysql"],
             "timeout": 300,
         },

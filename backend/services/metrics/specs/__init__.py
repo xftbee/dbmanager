@@ -7,23 +7,45 @@
   - `postgresql.py` PostgreSQL 原生层 `dbm_pg_*`（M3）
   - `oceanbase.py`  OceanBase 原生层 `dbm_ob_*`（M4）
   - `oracle.py`     Oracle 原生层 `dbm_ora_*`（M5）
+  - `mongodb.py`    MongoDB 原生层 `dbm_mongo_*`（M6）
+  - `redis.py`      Redis 原生层 `dbm_redis_*`（M6）
+  - `clickhouse.py` ClickHouse 原生层 `dbm_ck_*`（M6）
+  - `dm8.py`        达梦 DM8 原生层 `dbm_dm_*`（M6）
 """
 from services.metrics.specs.canonical import CANONICAL_METRICS
+from services.metrics.specs.clickhouse import CLICKHOUSE_METRICS
 from services.metrics.specs.common import COMMON_METRICS
+from services.metrics.specs.dm8 import DM8_METRICS
+from services.metrics.specs.mongodb import MONGODB_METRICS
 from services.metrics.specs.mysql import MYSQL_METRICS
 from services.metrics.specs.oceanbase import OCEANBASE_METRICS
 from services.metrics.specs.oracle import ORACLE_METRICS
 from services.metrics.specs.postgresql import POSTGRESQL_METRICS
+from services.metrics.specs.redis import REDIS_METRICS
 
-ALL_SPECS = (COMMON_METRICS + CANONICAL_METRICS + MYSQL_METRICS
-             + POSTGRESQL_METRICS + OCEANBASE_METRICS + ORACLE_METRICS)
+ALL_SPECS = (
+    COMMON_METRICS
+    + CANONICAL_METRICS
+    + MYSQL_METRICS
+    + POSTGRESQL_METRICS
+    + OCEANBASE_METRICS
+    + ORACLE_METRICS
+    + MONGODB_METRICS
+    + REDIS_METRICS
+    + CLICKHOUSE_METRICS
+    + DM8_METRICS
+)
 
 __all__ = [
     "ALL_SPECS",
-    "COMMON_METRICS",
     "CANONICAL_METRICS",
+    "CLICKHOUSE_METRICS",
+    "COMMON_METRICS",
+    "DM8_METRICS",
+    "MONGODB_METRICS",
     "MYSQL_METRICS",
     "OCEANBASE_METRICS",
     "ORACLE_METRICS",
     "POSTGRESQL_METRICS",
+    "REDIS_METRICS",
 ]

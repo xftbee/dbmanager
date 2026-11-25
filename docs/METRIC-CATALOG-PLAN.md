@@ -22,6 +22,7 @@
 | M3 PostgreSQL | ✅ 2026-11-24 真机验证 | 35 项语义适用 / 24 项已采集（7 项 PG 原生）/ 真机 19 项出数 / 91 项回归 |
 | M4 OceanBase | ✅ 2026-11-25 代码完成（⚠️ 未真机验证） | 37 项语义适用 / 30 项已采集（13 项 OB 原生）/ 覆盖率 81.1% / 139 项回归 |
 | M5 Oracle | ✅ 2026-11-25 代码完成（⚠️ 未真机验证） | 49 项语义适用 / 38 项已采集（21 标准 + 17 原生）/ 覆盖率 100% / 185 项回归 / 新增 `OracleExecutor` 与前端类型 |
+| M6 MongoDB / Redis / ClickHouse / DM8 | ✅ 2026-11-25 代码完成（⚠️ 未真机验证） | 注册表 144 项 / 四类库 93 项已采集（48 原生）/ MongoDB·Redis·ClickHouse 覆盖率 100%、DM8 95% / 238 项回归 / greenplum·opengauss 复用 PG adapter |
 
 ---
 
@@ -497,6 +498,89 @@ DBM_OB_HOST=... DBM_OB_PORT=2881 DBM_OB_USER=root@sys DBM_OB_PASSWORD=... \
 
 ---
 
+## 八之四、MongoDB / Redis / ClickHouse / DM8 接入（M6）✅ 代码完成 / ⚠️ 未真机验证
+
+M6 之前这四类库在指标目录里的「语义适用」分别是 12 / 12 / 11 / 16 项，其中 11 项是平台
+指标（up / 宿主机），真正与库有关的最多 1 项（连接数）。页面上等于空白，而实例列表里
+它们都是「已支持」的类型 —— 这是比缺功能更糟的状态：用户以为在监控，其实什么都没采。
+
+### 为什么不能互相复用
+
+| 库 | 如果复用 MySQL adapter 会怎样 |
+|---|---|
+| MongoDB | 只有一个 `ping`。`serverStatus` 的 WiredTiger 缓存、oplog 窗口、opcounters 全都拿不到 —— 而这三样正是 MongoDB 的全部失效模式 |
+| Redis | `INFO` 与 `SHOW GLOBAL STATUS` 毫无关系。内存、淘汰、阻塞、复制链路全在 INFO 里 |
+| ClickHouse | 走的是 HTTP 而不是 MySQL 协议；`system.metrics`（瞬时）与 `system.events`（累计）语义相反 |
+| DM8 | Oracle 兼容视图，但参数表是 `V$DM_INI` 而不是 `V$PARAMETER`，驱动是 `dmPython` |
+
+### 采集能力（93 项 = 45 标准 + 48 原生）
+
+| 库 | 标准层 | 原生层 | 覆盖率 |
+|---|---|---|---|
+| MongoDB | 11 | 13：`connections_available` / `wt_cache_used_pct` / `wt_cache_dirty_pct` / `wt_cache_max_bytes` / `queue_depth` / `cursors_open` / `asserts_total` / `page_faults_total` / `net_in·out_total` / `oplog_window_seconds` / `index_size_bytes` | 24/24 = 100% |
+| Redis | 7 | 16：`used_memory` / `used_memory_rss` / `memory_used_pct` / `mem_fragmentation_ratio` / `blocked_clients` / `evicted_keys` / `expired_keys` / `rejected_connections` / `ops_per_sec` / `keys` / `connected_slaves` / `slowlog_len` / `rdb_last_bgsave_ok` / `aof_enabled` / `latest_fork_seconds` / `cluster_state_ok` | 23/23 = 100% |
+| ClickHouse | 12 | 15：`memory_used` / `data_size` / `rows` / `parts_count` / `merges` / `mutations` / `replicas_readonly` / `replicas_queue` / `mark_cache_hit` / `uncompressed_cache_hit` / `failed_queries` / `slow_queries_recent` / `query_error_ratio` / `longest_query` / `delayed_inserts` | 27/27 = 100% |
+| DM8 | 15 | 4：`instance_ok` / `arch_mode_on` / `tablespace_max_used_pct` / `session_waiting` | 19/20 = 95%（复制延迟进缺口） |
+
+顺带补了两个「支持了但采不到」的库类型：**greenplum / openGauss 复用 PG adapter**
+（之前 `adapter_for()` 返回 None，目录恒为 0%，而它们跑的就是 PG 协议、
+`pg_stat_database` 等视图都在）。语义归属同步展开到 16 项标准指标。
+
+### 五个「补 0 就会误导」的地方
+
+1. **MongoDB 没有静态连接上限**。`maxIncomingConnections` 默认无限，容量由
+   `connections.available` 实时决定。硬塞一个常量当 `dbm_connections_limit`
+   会让「连接使用率」永远算错，所以 mongodb **不声明**该标准指标，
+   改用 `dbm_mongo_connections_used_pct`（分母 current+available）。
+2. **Redis `maxmemory=0` 是不限制**。没有分母就不输出使用率 —— 输出 0% 会让
+   「内存告急」类告警永远不触发。
+3. **Redis 链路断开时不算延迟**。`master_last_io_seconds_ago` 在断链后会一直涨，
+   与「延迟 3600 秒」混在一起会掩盖真正原因，所以只在 `master_link_status=up` 时输出。
+4. **ClickHouse `system.metrics` 是瞬时值**。`Query` 是「正在跑的查询数」，
+   当 counter 算 `rate()` 会得到负值；吞吐必须取 `system.events`。
+5. **ClickHouse `query_log` 可关闭**。关闭时慢查询与错误率整组不输出；
+   窗口内零样本也不输出比例 —— 0% 会被读成「一切正常」。
+
+### 驱动与降级
+
+- **MongoDB** 走 `motor`（已是依赖），`serverStatus` 需要 `clusterMonitor` 角色；
+  云上只读账号常没有 → 该组降级，复制与容量部分继续采。
+- **Redis** 只读 `INFO`（默认段），不读 `INFO all`：后者要算 commandstats/latencystats，
+  在千万级 key 上会占住单线程几十毫秒，采集本身变成抖动源。
+- **ClickHouse** 走 HTTP 8123；实例端口填成 **9000 / 9440（原生协议）时自动映射**到
+  8123 / 8443（后者 https）—— 这是最常见的「填对了主机连不上」。
+- **DM8** 的 `dmPython` 由达梦随安装包分发、**不在 PyPI**。缺驱动时 `adapter_for()`
+  返回 None，实例 `dbm_up` 保持 1、只是没有业务指标；不抛异常，否则「驱动没装」
+  会表现成「数据库挂了」。装上驱动后覆盖度自动从 0% 变为 95%。
+
+### 回归
+
+`tests/m6_regression.py` **238 项**：
+
+- **A 声明层**：4 类原生指标声明数、EMITS ↔ 注册表 ↔ 目录一致、
+  「EMITS 每项在源码出现 ≥2 次」、目录里不出现语义不成立的指标（mongodb 不含
+  `dbm_connections_limit`、redis 不含 `dbm_lock_waits_current`、clickhouse 不含 `dbm_binlog_bytes`）；
+- **B 折算**：Redis 25 组（`maxmemory=0`、主/从、断链、空 INFO、多 db 求和、cluster 解析）、
+  MongoDB 29 组（`serverStatus` 无权限、单机无副本、时钟漂移负延迟、容量缓存、系统库排除）、
+  ClickHouse 32 组（端口映射、磁盘按 path 去重、无副本表、`query_log` 关闭、单条 SQL 失败）、
+  DM8 30 组（视图全无权限、两套列名、统计项别名、表空间合并、MOUNT、NOARCHIVELOG）；
+- **C 注册路由**：缺驱动 / 有驱动两分支、greenplum·opengauss 复用 PG；
+- **D HTTP**：catalog / coverage / trends / 模板四接口 × 四类库；
+- **E 真机**：`DBM_MONGO_URI` / `DBM_REDIS_HOST` / `DBM_CK_HOST` / `DBM_DM_HOST`，未配显式 SKIP。
+
+### ⚠️ 尚未在真实实例上验证
+
+本机没有这四类实例，以下须在真实环境核对（已列入待办）：
+
+| 库 | 待核对 |
+|---|---|
+| MongoDB | `metrics.operation.scanAndOrder` 在各版本是否都在（4.4 之后字段名有调整）；`listDatabases` 是否需要 `listDatabases` 权限（Atlas 只读账号可能只给 `clusterMonitor`） |
+| Redis | `INFO` 的 `connected_slaves` 在 Cluster 模式下是否为主节点视角；`SLOWLOG LEN` 被 ACL 限制时的降级 |
+| ClickHouse | `system.metrics.ContextLockWait` 在 22.x 之前是否存在；`system.query_log` 各版本的 `type` 取值（`QueryFinish` / `ExceptionWhileProcessing`） |
+| DM8 | `V$SYSSTAT` 的统计项真名（`execute count` 还是 `EXECUTE_COUNT`）；`V$SESSION` 是 `STATE` 还是 `STATUS`；`V$DM_INI` 的 `MAX_SESSIONS` 是否存在（参数名可能是 `MAX_SESSIONS` 大小写差异） |
+
+---
+
 ## 九、里程碑与验收
 
 | 阶段 | 内容 | 改动面 | 验收 |
@@ -507,6 +591,7 @@ DBM_OB_HOST=... DBM_OB_PORT=2881 DBM_OB_USER=root@sys DBM_OB_PASSWORD=... \
 | **M3** | PostgreSQL adapter + 7 项 PG 原生指标 | 后端 adapter + specs + 趋势 7 项 | ✅ 云上 PG 18.6 真机出数 19 项、`/metrics` 抓取 200；91 项回归（真机段 8 项已跑通，不再 SKIP） |
 | **M4** | OceanBase adapter（租户维度） | 后端 adapter + specs + 趋势 13 项 + OB 告警模板 7 条 | ✅ 30 项已采集（13 原生：MemStore/合并/无主 LS/审计）；7 项缺口显式列出；139 项回归。**真机未验证**（无 OB 环境），列出 5 项须核对项 |
 | **M5** | Oracle：executor + 前端类型 + adapter | 新增 `oracledb` 依赖 + `OracleExecutor` + 3 处映射 + specs/adapter/趋势 17 项 + 模板 29 条 | ✅ 38 项已采集（17 原生：AAS / SGA·PGA / 游标 / 进程 / 阻塞链 / 表空间 / DG 传输延迟）；185 项回归。**真机未验证**，5 项须在真实库核对 |
+| **M6** | MongoDB / Redis / ClickHouse / DM8 adapter + greenplum·opengauss 复用 PG | 后端 4 个 specs + 4 个 adapter + 趋势 39 项 + 模板 59 条 + 3 处断言修正 | ✅ 93 项已采集（48 原生：WT 缓存/oplog、内存与阻塞、parts 与副本只读、表空间与归档）；238 项回归。**真机未验证**（本机无这四类实例，DM8 还缺 dmPython） |
 
 顺序说明：**PG 先于 Oracle**，因为已有 `PostgreSQLExecutor`、无新依赖、指标视图成熟，
 可以先把「多库 adapter 框架」在低风险环境跑通；Oracle 需要新驱动 + 新连接层，放在框架稳定后。
