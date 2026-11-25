@@ -139,11 +139,10 @@ SEEDS: Dict[str, List[Dict[str, Any]]] = {
         _t("出现死锁", "deadlock_rate", "gt", 0.99, level="critical",
            description="pg_stat_database.deadlocks，adapter 待接入（M3）"),
     ],
-    # OB 目前复用 MySQL 协议采集（M4 才换成独立 adapter），所以这里只放
-    # **在 OB 的 MySQL 兼容层上语义成立**的规则：连接、慢查询、锁、回滚、主机资源。
-    # 合并状态 / memstore / 日志流延迟 / 队列时间这些 OB 真正的核心信号
-    # 暂时不放 —— 它们没有对应的已采集指标，装进规则表只会成为永不触发的死规则
-    # （用别的指标硬凑更糟：`memstore 使用率 > 0` 会立刻误报）。
+    # OceanBase：M4 起有独立 adapter，所以除了「MySQL 兼容层语义成立」的通用规则，
+    # 还装上了 OB 真正会出事的那几项（MemStore 冻结、无主日志流、合并卡住、
+    # observer 掉线）。这四项的共同点是**不会体现在连接数/慢查询上**，
+    # 没有专属指标时只能靠人盯着，装成规则才有意义。
     "oceanbase": [
         _t("实例不可用", "up", "lt", 0.5, level="critical"),
         _t("主机 CPU 偏高", "host_cpu", "gt", 85, for_seconds=300),
@@ -151,13 +150,27 @@ SEEDS: Dict[str, List[Dict[str, Any]]] = {
         _t("磁盘使用率预警", "host_disk_used", "gt", 70, for_seconds=600),
         _t("磁盘使用率危险", "host_disk_used", "gt", 90, for_seconds=300, level="critical"),
         _t("连接使用率偏高", "connection_usage_pct", "gt", 85, for_seconds=300,
-           description="按租户统计需 M4 的 GV$OB_PROCESSLIST，当前为实例级连接数"),
+           description="实例级连接数 / max_connections；租户维度需 GV$OB_PROCESSLIST（未采）"),
         _t("活跃线程数偏高", "threads_running", "gt", 100, for_seconds=120),
         _t("慢查询速率偏高", "slow_queries_rate", "gt", 0.1, for_seconds=300,
-           description="M4 可换成 GV$OB_SQL_AUDIT 口径，含 queue_time"),
+           description="Slow_queries 计数器差分；租户维度的 queue_time 见「SQL 排队时间」"),
         _t("行锁等待", "lock_waits", "gt", 5, for_seconds=60,
-           description="M4 可换成 GV$OB_LOCKS 的租户维度"),
+           description="V$OB_LOCKS 中 block=1 的会话数"),
         _t("事务回滚率偏高", "rollback_ratio", "gt", 20, for_seconds=600),
+        _t("MemStore 使用率偏高", "ob_memstore_pct", "gt", 70, for_seconds=300,
+           description="超过 70% 开始频繁转储，写入延迟会被放大"),
+        _t("MemStore 接近冻结", "ob_memstore_pct", "gt", 85, for_seconds=0, level="critical",
+           description="85% 以上会冻结写入：SQL 全超时但 CPU/连接数正常，需立刻扩容或限流"),
+        _t("日志流无 LEADER", "ob_ls_no_leader", "gt", 0.5, for_seconds=0, level="critical",
+           description="无主 LS 上的分区直接不可写（部分业务报错、部分正常），不会变慢而是直接失败"),
+        _t("合并未完成", "ob_compaction_pending", "gt", 0, for_seconds=1800,
+           description="合并是回收多版本的唯一途径，长时间未完成会让磁盘只增不减"),
+        _t("observer 非 ACTIVE", "ob_server_down", "gt", 0.5, for_seconds=0, level="critical",
+           description="多副本下服务可能仍可用，但已失去冗余，再挂一个节点就会丢数据"),
+        _t("SQL 排队时间偏高", "ob_queue_time", "gt", 100, for_seconds=300,
+           description="排队涨而执行不涨说明租户 CPU/线程配额被打满，加索引无用"),
+        _t("SQL 错误率偏高", "ob_sql_error_ratio", "gt", 5, for_seconds=300,
+           description="ret_code<>0 占比 ≥ 5%；含超时（-4012/-4013）与队列满（-4040）"),
     ],
     # Oracle 当前完全未接入（无 executor、无 adapter、前端类型列表也无）。
     # 主机层 5 条对任何同机实例都成立；库内指标全部会 apply 时跳过，

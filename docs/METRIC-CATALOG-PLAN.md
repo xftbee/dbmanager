@@ -18,9 +18,9 @@
 |---|---|---|
 | M0 指标框架 | ✅ 2026-11-23 | 23 项指标声明 / 4 个目录 API / 77 项回归 / `/metrics` 输出零变更 |
 | M1 MySQL 对齐 | ✅ 2026-11-24 | 59 项指标（24 标准新增 + 12 原生）/ **云厂商对齐 40/43 = 93.0%** / 47 项真实出数 / 128 项回归 |
-| M2 前端与消费侧 | ✅ 2026-11-24 | 指标目录页 + 健康分覆盖度改造 + 规则模板落库（MySQL 18 / PG 14 / OB 10 / Oracle 13）/ 74 项新回归 |
+| M2 前端与消费侧 | ✅ 2026-11-24 | 指标目录页 + 健康分覆盖度改造 + 规则模板落库（MySQL 18 / PG 14 / OB 17 / Oracle 13）/ 74 项新回归 |
 | M3 PostgreSQL | ✅ 2026-11-24 真机验证 | 35 项语义适用 / 24 项已采集（7 项 PG 原生）/ 真机 19 项出数 / 91 项回归 |
-| M4 OceanBase | 待开工 | — |
+| M4 OceanBase | ✅ 2026-11-25 代码完成（⚠️ 未真机验证） | 37 项语义适用 / 30 项已采集（13 项 OB 原生）/ 覆盖率 81.1% / 139 项回归 |
 | M5 Oracle | 待开工 | — |
 
 ---
@@ -242,6 +242,10 @@ HELP 文本、TYPE、指标名顺序 —— 66 行（22 指标）完全一致，
 
 ## 六、OceanBase（M4）
 
+> **实施情况见「八之三、OceanBase 接入（M4）」**。下面这张表是设计初稿，
+> 实际落地时按「能否确认列语义」做了裁剪：租户状态、`GV$OB_UNITS` 的实际使用量、
+> RPC 延迟这几项本轮没有实现（见缺口清单），不为凑数去猜视图。
+
 OceanBase 不能复用 MySQL 采集，必须独立 adapter，且**所有查询要带租户维度**。
 
 | 类别 | 指标（来源视图） |
@@ -301,7 +305,7 @@ Oracle 指标全部是 `dbm_ora_*` 原生指标 + 少量映射到标准层（连
 | 实时值 | 新增 `GET /metrics/live?instance_id=`，一次 VM 查询取该实例全部 `dbm_*` 即时值；VM 不可用返回 `degraded=true` 而不是 500 |
 | 健康分 | 分母只算已覆盖维度，权重按覆盖维度归一化（`coverage_ratio` 一并返回）；磁盘改 `dbm_disk_used_pct`（70% 预警 / 90% 危险）；页面显示「已覆盖 4/5 维（85%）」+ 未覆盖维度原因条 + 雷达图只画已覆盖维度 |
 | 规则模板 | 新表 `alert_rule_templates`（seed 幂等，改阈值重启即生效）；`/alerts/templates`、`/templates/status`、`/templates/seed`、`/templates/apply` 四条路由；apply 默认跳过「已有同名规则」与「当前采集不到」的指标并逐条给出原因，`overwrite=true` 才覆盖阈值 |
-| 模板数量 | MySQL 18（全可用）/ PostgreSQL 14（7 可用，其余待 M3）/ OceanBase 10（复用 MySQL 链路，全可用）/ Oracle 13（7 可用，其余待 M5） |
+| 模板数量 | MySQL 18（全可用）/ PostgreSQL 14（7 可用，其余待 M3）/ OceanBase 17（M4 起 17 条全可用，含 MemStore 冻结、无主 LS、合并卡住、observer 掉线）/ Oracle 13（7 可用，其余待 M5） |
 | 回归 | 新增 `tests/m2_regression.py` 74 项；`run_all` 13 套件全绿 31.9s |
 
 ### M2 挖出的两个真实缺陷
@@ -378,6 +382,100 @@ HTTP 三接口、真机可选（未配 `DBM_PG_HOST` 时显式 SKIP，不算通�
 
 ---
 
+## 八之三、OceanBase 接入（M4）✅ 代码完成 / ⚠️ 未真机验证
+
+### 为什么必须独立 adapter
+
+OB 是 MySQL 协议，但**不是 MySQL**：没有 InnoDB、没有 `SHOW SLAVE STATUS`、没有 binlog。
+M0~M3 期间 OB 一直复用 `MySQLAdapter`，结果是 OB 实例的页面「几乎全空」而没有任何提示 ——
+`SHOW GLOBAL STATUS` 里那几个兼容变量能取到，其余全部静默为空，
+界面上分不清「没采到」和「值就是 0」。
+
+所以 M4 的做法是：**不复用 MySQL 的采集函数**，只复用 `_flt/_ratio/_pct` 纯工具，
+标准层每一项都显式写出「在 OB 上取哪个源」。复用会顺带把
+`dbm_full_scan_total`（`Select_scan`）、`dbm_log_waits_total`（`Innodb_log_waits`）
+这类 MySQL 专属指标输出到 OB 上，指标名里的语义从此不再成立
+（M1 在 StarRocks 上踩过同一个坑）。
+
+### 采集能力（30 项）
+
+| 层 | 指标 | 来源 |
+|---|---|---|
+| 标准层（17） | uptime / 连接数 / 活跃连接 / 最大连接（当前·峰值）/ QPS / 慢查询数 / 慢SQL占比 / 提交 / 回滚 / 回滚率 / 读·写QPS / 打开表数 / 行锁等待 / 数据量 / 磁盘使用率 | `SHOW GLOBAL STATUS`（失败退 `information_schema.GLOBAL_STATUS`）、`V$OB_LOCKS`、`information_schema.TABLES` |
+| OB 原生层（13） | MemStore 已用·使用率·冻结次数 / 租户内存水位 / UNIT CPU·内存配额 / 无主日志流数 / observer 数据盘 / 非 ACTIVE 节点 / 合并未完成数 / 慢SQL数·错误率·排队耗时 | `V$OB_MEMSTORE`、`V$OB_TENANT_MEMORY`、`V$OB_UNITS`、`V$OB_LS_LOCATIONS`、`DBA_OB_SERVERS`、`__all_virtual_disk_stat`、`DBA_OB_MAJOR_COMPACTION`、`V$OB_SQL_AUDIT` |
+
+**OB 独有的三个失效模式（MySQL 一条都没有）**
+
+1. **MemStore 冻结**：写入先进内存 memstore，超过上限触发转储并**冻结写入**。
+   表现为「SQL 突然全部超时」而连接数、QPS、CPU 全部正常 —— 最容易被误判成网络问题。
+2. **合并（major compaction）卡住**：合并是 OB 回收多版本的唯一途径，长期不完成会让
+   磁盘只增不减，最终写不进去。日常应接近 0，只在合并窗口内短暂 > 0。
+3. **日志流（LS）无 LEADER**：4.x 用日志流承载分区，某个 LS 没有 LEADER 时其上的分区
+   **直接不可写**（不是变慢），且不会体现在连接数与慢查询里。
+
+### 三个实现决定
+
+| 决定 | 理由 |
+|---|---|
+| **候选视图链**：`V$OB_*` → `GV$OB_*` → `CDB_OB_*` → `DBA_OB_*`，逐条 try | 系统视图的可用性随版本与租户类型差异极大（业务租户通常读不到集群级视图）。全部失败只跳过该组指标，不影响其他组 |
+| **列名别名匹配**（`_pick`，大小写无关） | 4.x 各版本改过 `memstore_used`/`memstore_size`、`used_size`/`data_used_size` 这类列名。少一列只丢一个指标，不会整条 SQL 报错后静默丢一片（M3 在 PG 上正是被 `idx_blks_hit` 坑掉 5 个指标） |
+| **窗口型数据声明为 gauge** | `V$OB_SQL_AUDIT` 是环形缓冲，条数会**下降**。慢 SQL 数 / 错误率 / 排队时间必须是「近 5 分钟窗口」，名字不能带 `_total`，否则 `rate()` 会在审计表被清理时算出负值 |
+
+`GV$` 变体一律带 `tenant_id = effective_tenant_id()`：直接 SUM 会把其他租户的量算进来，
+而「口径错了但看起来正常」的数字比没有数据更糟。连不上该函数的版本直接跳过该变体。
+
+### 明确未实现的 7 项（`OceanBaseAdapter.KNOWN_GAPS`）
+
+| 指标 | 原因 |
+|---|---|
+| `dbm_deadlocks_total` | OB 没有 `Innodb_deadlocks`；死锁需读内部表 `__all_virtual_deadlock`，语义待核对 |
+| `dbm_tmp_disk_pct` / `dbm_sort_disk_pct` | 没有 `Created_tmp_disk_tables` / `Sort_merge_passes` 计数器 |
+| `dbm_lock_wait_seconds_total` / `dbm_lock_wait_avg_seconds` | 没有 `Innodb_row_lock_time` 累计量（`V$OB_LOCKS` 只有当前等待） |
+| `dbm_replication_delay_seconds` | 需 `GV$OB_LOG_STAT` 的 scn 差换算成秒，换算口径未定，不猜 |
+| `dbm_repl_thread_up` | OB 无 io/sql 线程；用 `dbm_ob_ls_leader_missing` 表达同一件事 |
+
+覆盖度口径：adapter 范围 37 项（24 标准 + 13 原生）、已采 30 项 → **81.1%**；
+云对齐率 `null`（未建 OB 基准）。`coverage()` 新增 `missing` 字段返回缺口名单，
+回归断言它与 `KNOWN_GAPS` **逐项相等** —— 补上了或又漏一项都会变红。
+
+### ⚠️ 尚未在真实集群上验证
+
+本机没有 OB（无 Docker、无可连集群），所以这 13 项原生指标**只做了离线验证**。
+已知风险按严重度排序（真机第一步就该核对）：
+
+1. `__all_virtual_disk_stat` 的列名（`used_size`/`total_size`）与可读性（通常仅 sys 租户）；
+2. `V$OB_COMPACTION_PROGRESS` / `DBA_OB_MAJOR_COMPACTION` 的 `status` 取值集合；
+3. `V$OB_LS_LOCATIONS` 在 4.2 的列名（`ls_id`/`role`）；
+4. `V$OB_SQL_AUDIT.is_inner_sql` 列是否存在（没有会降级到不过滤的变体，口径略宽）；
+5. `V$OB_MEMSTORE` 的 `memstore_used`/`memstore_limit`。
+
+验证命令（连不上就显式 SKIP，不算通过）：
+
+```bash
+cd backend && source venv/bin/activate
+DBM_OB_HOST=... DBM_OB_PORT=2881 DBM_OB_USER=root@sys DBM_OB_PASSWORD=... \
+  DBM_OB_DB=oceanbase python tests/ob_regression.py
+```
+
+**用哪个租户连很关键**：业务租户只能拿到本租户的 MemStore / UNIT / 审计数据
+（这是大多数场景想要的）；集群级指标（observer 状态、数据盘、合并）需要 sys 租户。
+
+### 回归
+
+`tests/ob_regression.py` 139 项：
+
+- **A 声明层**：EMITS ↔ 注册表 ↔ 目录一致、13 项原生指标只支持 oceanbase、
+  「EMITS 每项在源码出现 ≥2 次」（抓「声明了但没写采集」）、缺口清单与 `coverage.missing` 相等、
+  无 `dbm_mysql_*` 赋值；
+- **B 折算**：12 组边界 —— 分母为 0 不输出百分比但保留 0 值、视图缺失只丢该组、
+  `GV$` 必须带租户过滤、小写/改名别名都能取到、未知合并状态算异常、
+  审计零样本不输出、`is_inner_sql` 列缺失时降级、`SHOW STATUS` 不可用退到 information_schema、
+  数据量缓存命中不回表；
+- **C HTTP**：catalog / coverage / trends / 模板四接口（OB 模板 17 条全部可出数）；
+- **D 真机**：可选，未配 `DBM_OB_HOST` 时 SKIP。
+
+---
+
 ## 九、里程碑与验收
 
 | 阶段 | 内容 | 改动面 | 验收 |
@@ -386,7 +484,7 @@ HTTP 三接口、真机可选（未配 `DBM_PG_HOST` 时显式 SKIP，不算通�
 | **M1** | MySQL 对齐云厂商：24 标准 + 12 原生；趋势指标 15 → 36 项且按库类型下发 | 后端 adapter + TREND_METRICS + `/metrics/trends` + 前端动态下拉 | 真实实例 47 项出数；新增回归 51 项；云对齐 93.0% |
 | **M2** | 指标目录页 + 动态趋势图 + 健康分改造 + 规则模板落库 | 前端 3 页 + 后端 catalog/live/模板 6 条路由 | ✅ 非 MySQL 实例不再出现空图；健康分显式「已覆盖 4/5 维」；MySQL 实例一键写入 18 条规则 |
 | **M3** | PostgreSQL adapter + 7 项 PG 原生指标 | 后端 adapter + specs + 趋势 7 项 | ✅ 云上 PG 18.6 真机出数 19 项、`/metrics` 抓取 200；91 项回归（真机段 8 项已跑通，不再 SKIP） |
-| **M4** | OceanBase adapter（租户维度） | 后端 adapter（视图最多） | 合并/租户/副本指标出数 |
+| **M4** | OceanBase adapter（租户维度） | 后端 adapter + specs + 趋势 13 项 + OB 告警模板 7 条 | ✅ 30 项已采集（13 原生：MemStore/合并/无主 LS/审计）；7 项缺口显式列出；139 项回归。**真机未验证**（无 OB 环境），列出 5 项须核对项 |
 | **M5** | Oracle：executor + 前端类型 + adapter | 新增驱动依赖 + 3 处 | 连上真实 Oracle 出数；回归套件 |
 
 顺序说明：**PG 先于 Oracle**，因为已有 `PostgreSQLExecutor`、无新依赖、指标视图成熟，

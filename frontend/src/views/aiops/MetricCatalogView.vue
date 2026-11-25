@@ -65,6 +65,24 @@
       </p>
     </div>
 
+    <!-- 本版未实现（adapter 缺口） -->
+    <div v-if="coverage?.missing?.length" class="rounded-xl p-3"
+      style="background:rgba(210,153,34,0.05); border:1px dashed rgba(210,153,34,0.3)">
+      <div class="text-[11px] font-medium" style="color:#d29922">
+        本版尚未实现 {{ coverage.missing.length }} 项（语义适用，但 adapter 无采集代码）
+      </div>
+      <div class="mt-1.5 flex flex-wrap gap-1.5">
+        <span v-for="m in coverage.missing" :key="m" class="text-[10px] px-1.5 py-0.5 rounded font-mono"
+          style="background:rgba(255,255,255,0.05); color:#8b949e" :title="helpOf(m)">
+          {{ m }}
+        </span>
+      </div>
+      <p class="text-[10px] text-gray-600 mt-1.5">
+        与上面的「云厂商缺口」不同：这些是<b>我们该做还没做</b>的项，不是云产品自身组件指标。
+        表格里它们的状态是「未采集」，可按状态筛选查看。
+      </p>
+    </div>
+
     <!-- 筛选 -->
     <div class="flex items-center gap-2 flex-wrap">
       <input v-model="keyword" placeholder="搜索指标名 / 说明 / 云监控项"
@@ -194,6 +212,9 @@ const dbTypes = ref<SummaryRow[]>([])
 const dbType = ref('mysql')
 const groups = ref<CatalogGroup[]>([])
 const coverage = ref<Coverage | null>(null)
+//: 缺口指标的 HELP 悬浮提示：直接从已加载的分组里查，避免为一句说明再打一次接口
+const helpOf = (name: string) =>
+  groups.value.flatMap(g => g.metrics).find(m => m.name === name)?.help || name
 const live = ref<LiveResponse | null>(null)
 const instances = ref<Instance[]>([])
 const instanceId = ref(0)

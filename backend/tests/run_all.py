@@ -8,7 +8,8 @@
 分层：
     L1 静态      compileall（不依赖任何服务）
     L2 离线      security_regression / topology_regression / host_metrics_regression
-                 / metrics_catalog_regression / m2_regression / slo / case / triage / verification
+                 / metrics_catalog_regression / pg_regression / ob_regression
+                 / m2_regression / slo / case / triage / verification
                  （进程内 ASGI 或纯本地采样，只需要 MySQL 在跑）
     L3 链路      alert_storm_e2e（评估器→合并，需要后端 + VM 在跑）
                  p1_p4_e2e_acceptance（P0-P4 跨模块端到端，需要后端 + VM）
@@ -191,6 +192,14 @@ def build_suites(full: bool) -> List[Dict]:
             "title": "PostgreSQL 采集（声明/折算/边界/目录过滤）",
             "layer": "L2",
             "cmd": [py, str(tests / "pg_regression.py")],
+            "needs": ["mysql"],
+            "timeout": 300,
+        },
+        {
+            "name": "ob",
+            "title": "OceanBase 采集（候选降级/别名取列/缺口清单）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "ob_regression.py")],
             "needs": ["mysql"],
             "timeout": 300,
         },

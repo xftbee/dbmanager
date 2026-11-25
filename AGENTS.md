@@ -13,7 +13,7 @@
 | Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
 | Node | 22.x |
 | 后端 API 路由 | 224 条 /api/v1（31 个 endpoint 模块）+ /metrics + /api/health |
-| Service 服务 | 59 个文件（含 metrics/ 指标框架 12 个） |
+| Service 服务 | 58 个顶层文件 + metrics/ 指标框架 14 个（共 72 个 .py） |
 | ORM 模型 | 37 张表（21 个模型文件） |
 | Pydantic Schema | 15 个文件 |
 | 前端页面 | 44 个页面（49 个 .vue：views 44 + components 4 + App.vue） |
@@ -113,7 +113,7 @@ npm run build        # 构建到 dist/
 
 ```bash
 cd dbmanager/backend && source venv/bin/activate
-python tests/run_all.py            # 十四个套件，约 31s（详见「踩坑记录」第 17 条）
+python tests/run_all.py            # 十五个套件，约 32s（详见「踩坑记录」第 17 条）
 
 # 一次性启用 pre-push 钩子（新克隆必做，钩子文件本身随仓库分发）
 git config core.hooksPath .githooks
@@ -155,7 +155,7 @@ curl http://localhost:8000/api/health
 │      │                                                    │
 │  api/v1/endpoints/ (31 模块, 224 路由)                    │
 │      │                                                    │
-│  services/ (59 服务 + metrics/ 指标框架)                        │
+│  services/ (58 服务 + metrics/ 指标框架)                        │
 │      │                                                    │
 │  models/ (16 文件, 32 张 ORM 表)                          │
 │      │                                                    │
@@ -1365,7 +1365,7 @@ python tests/run_all.py --only security,topology
 | 层 | 套件 | 依赖 |
 |---|---|---|
 | L1 | `compileall` | 无 |
-| L2 | security / topology / host / metrics / slo 回归 | MySQL（进程内 ASGI，不占 8000 端口） |
+| L2 | security / topology / host / metrics / pg / ob / m2 / slo / case / triage / verification | MySQL（进程内 ASGI，不占 8000 端口） |
 | L3 | alert_storm、P0-P4 端到端 | MySQL + 后端 + VictoriaMetrics |
 | L4 | `golden_eval`（Golden Set 20 条诊断 + 30 条 NL2SQL） | 诊断：无；NL2SQL：LLM（仅 `--full`） |
 
@@ -1640,6 +1640,46 @@ Oracle 有 `v$lock`、有慢 SQL、有会话，这些概念一个都不缺。
 **根本没有采集代码**。离线测试只校验「EMITS ⊂ 注册表」，不校验「EMITS 里每一项都真的有
 采集路径」，所以永远是绿的。现在补上 `pg_postmaster_start_time()`，并让真机段断言它出数。
 
+### 32. 没有真机时，「视图名/列名不确定」要设计成降级而不是猜
+
+OceanBase 适配器是本项目第一个**没有真机环境**就交付的 adapter（本机无 Docker、无可连集群）。
+OB 的系统视图有三个叠加的不确定性：同一版本内 `V$`（本租户）/ `GV$`（集群）/ `CDB_` /
+`__all_virtual_`（内部表）权限不同；4.x 之间改过列名；业务租户通常读不到集群级视图。
+
+如果按「选定一个视图、写死列名」来写，真机上大概率是**整组指标静默消失**（就是第 30 条）。
+所以改成两个机制：
+
+| 机制 | 具体做法 | 失败时的表现 |
+|---|---|---|
+| 候选视图链 | `V$OB_MEMSTORE` → `GV$OB_MEMSTORE`（带 `tenant_id = effective_tenant_id()`）→ 放弃 | 只丢这一组指标 |
+| 列名别名 | `_pick(row, "memstore_used", "memstore_size")`，大小写无关 | 只丢这一列对应的指标 |
+
+两条都被假游标精确构造测过（视图抛错 / 列名改小写 / 只有 `GV$` 变体 / 内部表无权限）。
+**但这只能保证「不崩、不串味」，保证不了「列语义对不对」** —— 所以文档里显式列了 5 项
+必须真机核对的视图/列，并把真机验证写成 `DBM_OB_HOST=... python tests/ob_regression.py`
+（未设置时 SKIP，不算通过）。
+
+约定：**没有真机验证的 adapter，交付时必须同时交付「缺口清单」与「须核对项清单」**，
+两者都要能被测试断言（`KNOWN_GAPS` ↔ `coverage().missing` 逐项相等）。
+
+### 33. 窗口型数据不能声明成 counter —— 审计表是环形缓冲
+
+`V$OB_SQL_AUDIT` 看着像日志（一条一条追加），很容易顺手写成
+`dbm_ob_slow_sql_total` + `rate(...)`。但它是**环形缓冲**：记录会被覆盖、能被
+`TRUNCATE`、能被 `alter system set enable_sql_audit=false` 清空 —— 条数会**下降**。
+
+counter 的语义是单调递增，一旦下降：
+- `rate()` 算出负值，图表出现向下跳变；
+- `increase()` 在 Prometheus 里会当作「counter reset」把整段丢弃，慢 SQL 数直接归 0；
+- 告警规则 `> 阈值` 在跳变窗口内随机触发或不触发。
+
+所以这三项（慢 SQL 数 / 错误率 / 排队时间）都是 **gauge + 显式窗口**（近 5 分钟），
+名字不带 `_total`。`MetricSpec` 的构造期校验会在 `kind="counter"` 但名字不带 `_total` 时
+直接抛错，反过来 gauge 带 `_total` 也抛错 —— 这条约束当初就是为了拦住这类错误。
+
+同理：**窗口内 0 条样本时不输出比例**。审计关闭的实例上，`0%` 错误率会被读成
+「一切正常」，而真相是「没有数据」。
+
 ---
 
-*最后更新：2026-11-24（M3 真机验证通过）*
+*最后更新：2026-11-25（M4 OceanBase 代码完成，真机待验证）*

@@ -41,6 +41,8 @@ export interface Coverage {
   collected: number
   collected_platform: number
   pct: number
+  /** 语义适用但本版 adapter 尚无采集代码的指标名（roadmap，不是「不存在」） */
+  missing: string[]
   cloud_total: number
   cloud_covered: number
   cloud_pct: number | null

@@ -111,12 +111,16 @@ def adapter_for(db_type: Optional[str]):
             logger.warning("PostgreSQL adapter 导入失败（检查 asyncpg 是否安装）")
             return None
         return PostgreSQLAdapter
-    # OceanBase 目前复用 MySQL 协议采集（M4 换成独立 adapter：
-    # 合并状态 / memstore / 副本分布这些指标在 information_schema 里根本没有）
+    # OceanBase：M4 起独立 adapter。协议仍是 MySQL（aiomysql 直连 2881/2883），
+    # 但指标源完全不同（合并 / memstore / 日志流在 information_schema 里根本没有），
+    # 复用 MySQLAdapter 会让 OB 页面上大量指标「静默为空」而没有任何提示。
     if key == "oceanbase":
-        from services.metrics.adapters.mysql import MySQLAdapter
-
-        return MySQLAdapter
+        try:
+            from services.metrics.adapters.oceanbase import OceanBaseAdapter
+        except ImportError:
+            logger.warning("OceanBase adapter 导入失败（检查 aiomysql 是否安装）")
+            return None
+        return OceanBaseAdapter
     return None
 
 
@@ -277,6 +281,10 @@ def coverage(db_type: Optional[str] = None) -> Dict[str, Any]:
         "collected": len(collected),
         "collected_platform": len([n for n in platform if supports(n, key)]),
         "pct": pct(len(collected), len(adapter_scope)),
+        # 「语义上适用但本版没实现」的指标名。给出名单而不是只给百分比，
+        # 是为了让 roadmap 可核对：adapter 的 KNOWN_GAPS 必须与这个列表逐项相等
+        # （tests/ob_regression.py 会断言），新增缺口不会静默消失在百分比后面。
+        "missing": [s.name for s in adapter_scope if s.name not in emitted],
         "cloud_total": cloud_total,
         "cloud_covered": cloud_covered,
         "cloud_pct": pct(cloud_covered, cloud_total) if cloud_total else None,
