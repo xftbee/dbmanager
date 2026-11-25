@@ -24,6 +24,49 @@ SQL_LIKE = (
     "oceanbase",
 )
 
+# ── M7：把「MySQL 协议」与「MySQL 引擎」区分开 ──────────────────────────
+#
+# M0~M6 一直在用 SQL_LIKE 这一个哨兵，等于假设「说得上 MySQL 话的库，MySQL 的指标
+# 都成立」。M7 实测发现这个假设有三处塌陷，而且塌陷方式是**静默的**：
+# 目录页按 db_types 判断「适用」，adapter 按 EMITS 声称「已采集」，两者一致就显示
+# 100% 覆盖；但真实采集时那条 SQL 取不到值，series 根本不出现 —— 页面上是一条平线，
+# 谁也看不出「没采到」和「值就是 0」的区别。这正是 M4 给 OceanBase 拆 adapter 的理由，
+# 只是 tidb / starrocks / doris 一直被漏掉。
+
+#: 有 InnoDB 存储引擎的库。**tidb / starrocks / doris 都说 MySQL 协议，但没有 InnoDB**：
+#: `Innodb_buffer_pool_read_requests`、`Innodb_row_lock_time`、`Innodb_log_waits`、
+#: `Created_tmp_disk_tables` 这些计数器在它们身上一律不存在。
+INNODB_LIKE = ("mysql", "oceanbase")
+
+#: 有 MySQL 兼容 `SHOW GLOBAL STATUS` 全局累计计数器的库。
+#: StarRocks / Doris **不支持**这条语句（information_schema 里也没有 GLOBAL_STATUS 表），
+#: 所以「累计事务数 / 累计查询数 / 线程数」在它们身上没有数据源 ——
+#: 它们的真实指标在 SHOW PROC 与 information_schema 的其它表里（见 specs/_olap.py）。
+STATUS_COUNTER_LIKE = ("mysql", "tidb", "oceanbase")
+
+#: 有传统「主从复制 + IO/SQL 线程」语义的库。
+#: TiDB 的复制是 Raft（用 region/peer 状态表达，见 specs/tidb.py）；
+#: StarRocks / Doris 存算分离，多副本由 BE 之间的 tablet 保证。
+#: 三者都没有 `Seconds_Behind_Master`，也没有 relay 线程，硬映射只会得到空 series。
+MASTER_SLAVE_LIKE = (
+    "mysql",
+    "oceanbase",
+    "postgresql",
+    "greenplum",
+    "opengauss",
+    "oracle",
+    "dm8",
+    "mongodb",
+    "redis",
+    "clickhouse",
+)
+
+#: 有 **IO/SQL 线程状态** 的库。比 MASTER_SLAVE_LIKE 更窄：
+#: Oracle DataGuard、MongoDB oplog、ClickHouse 副本、DM8 主备都能表达「延迟」，
+#: 但没有「复制线程 up/down」这个概念 —— 把它们算进来只会得到一条永远缺失的 series
+#: （M5/M6 就是因为这个才把 repl_thread_up 从这几个库上摘掉的，别再放回去）。
+REPL_THREAD_LIKE = ("mysql", "oceanbase", "postgresql", "redis")
+
 CANONICAL_METRICS = (
     MetricSpec(
         name="dbm_uptime_seconds",
@@ -75,7 +118,7 @@ CANONICAL_METRICS = (
         unit="count",
         kind="gauge",
         help="最大允许连接数",
-        db_types=SQL_LIKE + ("postgresql", "oracle", "greenplum", "opengauss", "dm8", "redis"),
+        db_types=STATUS_COUNTER_LIKE + ("postgresql", "oracle", "greenplum", "opengauss", "dm8", "redis"),
         cloud_name="最大连接数",
         note="Redis 取 maxclients（默认 10000）。MongoDB **没有**这一项：它的连接上限由 "
              "ulimit / maxIncomingConnections 动态决定，硬塞一个常量会让「连接使用率」永远算错，"
@@ -88,7 +131,7 @@ CANONICAL_METRICS = (
         unit="count",
         kind="counter",
         help="累计查询请求数",
-        db_types=SQL_LIKE + ("postgresql", "greenplum", "opengauss", "oracle", "mongodb", "redis", "clickhouse", "dm8"),
+        db_types=STATUS_COUNTER_LIKE + ("postgresql", "greenplum", "opengauss", "oracle", "mongodb", "redis", "clickhouse", "dm8"),
         cloud_name="QPS",
         note="MySQL 的 Questions（不含 COM_PING 等内部命令）；PostgreSQL 取 "
              "pg_stat_statements.calls —— 未装该扩展时不输出，而不是拿别的计数冒充 QPS。"
@@ -118,7 +161,9 @@ CANONICAL_METRICS = (
         cloud_name="InnoDB行锁等待次数",
         note="Innodb_row_lock_current_waits 是瞬时值；累计次数与等待时长见 M1 的 "
              "lock_waits_total / lock_wait_seconds。ClickHouse 取 system.metrics.ContextLockWait"
-             "（等锁的查询数），DM8 取 V$LOCK 中处于阻塞的会话数",
+             "（等锁的查询数），DM8 取 V$LOCK 中处于阻塞的会话数，"
+             "TiDB 取 information_schema.TIDB_TRX 里 state='LockWaiting' 的事务数"
+             "（它没有 Innodb_row_lock_current_waits）",
     ),
     MetricSpec(
         name="dbm_innodb_buffer_pool_hit_ratio",
@@ -127,7 +172,7 @@ CANONICAL_METRICS = (
         unit="ratio",
         kind="gauge",
         help="InnoDB 缓冲池命中率（0-1）",
-        db_types=("mysql", "tidb"),
+        db_types=("mysql",),
         derived=True,
         cloud_name="InnoDB缓冲池命中率",
         note="1 - Innodb_buffer_pool_reads / read_requests；冷启动后前几分钟偏低属正常",
@@ -166,8 +211,7 @@ CANONICAL_METRICS = (
         unit="s",
         kind="gauge",
         help="主从复制延迟（秒）",
-        db_types=SQL_LIKE + ("postgresql", "oracle", "greenplum", "opengauss", "dm8",
-                            "mongodb", "redis", "clickhouse"),
+        db_types=MASTER_SLAVE_LIKE,
         cloud_name="主备延迟",
         note="非从库不输出该 series（而不是输出 0）；下游必须按「无数据不参与判定」处理。"
              "MongoDB 取副本集成员 optimeDate 与主节点之差；Redis 取 "
@@ -219,7 +263,7 @@ CANONICAL_METRICS = (
         unit="count",
         kind="counter",
         help="累计提交事务数",
-        db_types=SQL_LIKE + ("postgresql", "greenplum", "opengauss", "oracle", "dm8"),
+        db_types=STATUS_COUNTER_LIKE + ("postgresql", "greenplum", "opengauss", "oracle", "dm8"),
         cloud_name="TPS",
         note="`rate(commit_total) + rate(rollback_total)` 才是 TPS。"
              "只看 commit 会把「大量回滚」误判成业务量低",
@@ -231,7 +275,7 @@ CANONICAL_METRICS = (
         unit="count",
         kind="counter",
         help="累计回滚事务数",
-        db_types=SQL_LIKE + ("postgresql", "greenplum", "opengauss", "oracle", "dm8"),
+        db_types=STATUS_COUNTER_LIKE + ("postgresql", "greenplum", "opengauss", "oracle", "dm8"),
         cloud_name="TPS",
         note="与 commit_total 共享同一云监控项，对齐率统计按监控项去重不会重复计数",
     ),
@@ -242,7 +286,7 @@ CANONICAL_METRICS = (
         unit="count",
         kind="counter",
         help="累计读类语句数（Com_select）",
-        db_types=SQL_LIKE + ("mongodb", "clickhouse"),
+        db_types=STATUS_COUNTER_LIKE + ("mongodb", "clickhouse"),
         cloud_name="读QPS",
         note="MySQL 的 Com_select；不含 SELECT 走存储过程内部执行的次数。"
              "MongoDB 取 opcounters 的 query+getmore，ClickHouse 取 SelectQuery",
@@ -254,7 +298,7 @@ CANONICAL_METRICS = (
         unit="count",
         kind="counter",
         help="累计写类语句数（insert/update/delete/replace）",
-        db_types=SQL_LIKE + ("mongodb", "clickhouse"),
+        db_types=STATUS_COUNTER_LIKE + ("mongodb", "clickhouse"),
         cloud_name="写QPS",
         note="四项相加，不包含 DDL —— 建表删表跟写入压力不是一回事。"
              "MongoDB 取 opcounters 的 insert+update+delete，ClickHouse 取 InsertQuery",
@@ -292,7 +336,7 @@ CANONICAL_METRICS = (
         unit="ratio",
         kind="gauge",
         help="慢查询占比（0-1）",
-        db_types=SQL_LIKE + ("postgresql", "greenplum", "opengauss"),
+        db_types=STATUS_COUNTER_LIKE + ("postgresql", "greenplum", "opengauss"),
         derived=True,
         cloud_name="慢SQL占比",
         note="Slow_queries / Questions。slow_query_log 关闭时分子恒为 0，"
@@ -347,7 +391,7 @@ CANONICAL_METRICS = (
         unit="%",
         kind="gauge",
         help="磁盘临时表占比（%）",
-        db_types=SQL_LIKE,
+        db_types=INNODB_LIKE,
         derived=True,
         cloud_name="磁盘临时表占比",
         note="磁盘临时表 / 全部临时表。占比升高多半是 GROUP BY / ORDER BY 的字段没索引，"
@@ -360,7 +404,7 @@ CANONICAL_METRICS = (
         unit="%",
         kind="gauge",
         help="磁盘排序占比（%）",
-        db_types=SQL_LIKE + ("oracle", "mongodb", "dm8"),
+        db_types=INNODB_LIKE + ("oracle", "mongodb", "dm8"),
         derived=True,
         cloud_name="磁盘排序占比",
         note="Sort_merge_passes / (Sort_scan + Sort_range)。MySQL 没有「磁盘排序次数」计数器，"
@@ -387,7 +431,7 @@ CANONICAL_METRICS = (
         unit="s",
         kind="counter",
         help="累计行锁等待时长（秒）",
-        db_types=("mysql", "tidb", "oceanbase", "oracle"),
+        db_types=("mysql", "oceanbase", "oracle"),
         cloud_name="InnoDB行锁等待时间",
         note="Innodb_row_lock_time 单位是毫秒，这里已折算成秒。"
              "与「当前等待数」不同：等待数看当下，时长看历史总代价",
@@ -399,7 +443,7 @@ CANONICAL_METRICS = (
         unit="s",
         kind="gauge",
         help="平均行锁等待时长（秒）",
-        db_types=("mysql", "tidb", "oceanbase", "oracle"),
+        db_types=("mysql", "oceanbase", "oracle"),
         derived=True,
         cloud_name="行锁平均等待时间",
         note="总等待时长 / 总等待次数。比总量更能反映「锁是不是变重了」",
@@ -423,7 +467,7 @@ CANONICAL_METRICS = (
         unit="count",
         kind="counter",
         help="累计 InnoDB 日志等待次数",
-        db_types=("mysql", "tidb"),
+        db_types=("mysql",),
         cloud_name="InnoDB日志等待次数",
         note="redo log 写满被迫等待刷盘；与 innodb_log_file_size、"
              "innodb_io_capacity 直接相关",
@@ -435,7 +479,7 @@ CANONICAL_METRICS = (
         unit="ratio",
         kind="gauge",
         help="事务回滚率（0-1）",
-        db_types=SQL_LIKE + ("postgresql", "greenplum", "opengauss", "oracle", "dm8"),
+        db_types=STATUS_COUNTER_LIKE + ("postgresql", "greenplum", "opengauss", "oracle", "dm8"),
         derived=True,
         cloud_name="事务回滚率",
         note="rollback / (commit + rollback)。死锁与唯一键冲突都会推高它",
@@ -448,7 +492,7 @@ CANONICAL_METRICS = (
         unit="bool",
         kind="gauge",
         help="复制线程是否运行（1=运行）",
-        db_types=SQL_LIKE + ("postgresql", "redis"),
+        db_types=REPL_THREAD_LIKE,
         labels=("thread",),
         cloud_name="复制线程状态",
         note="thread=io/sql。主库不输出该 series；"

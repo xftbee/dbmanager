@@ -23,6 +23,7 @@
 | M4 OceanBase | ✅ 2026-11-25 代码完成（⚠️ 未真机验证） | 37 项语义适用 / 30 项已采集（13 项 OB 原生）/ 覆盖率 81.1% / 139 项回归 |
 | M5 Oracle | ✅ 2026-11-25 代码完成（⚠️ 未真机验证） | 49 项语义适用 / 38 项已采集（21 标准 + 17 原生）/ 覆盖率 100% / 185 项回归 / 新增 `OracleExecutor` 与前端类型 |
 | M6 MongoDB / Redis / ClickHouse / DM8 | ✅ 2026-11-25 代码完成（⚠️ 未真机验证） | 注册表 144 项 / 四类库 93 项已采集（48 原生）/ MongoDB·Redis·ClickHouse 覆盖率 100%、DM8 95% / 238 项回归 / greenplum·opengauss 复用 PG adapter |
+| M7 TiDB / StarRocks / Doris | ✅ 2026-11-25 代码完成（⚠️ 未真机验证） | 注册表 176 项 / 三类库 60 项已采集（32 原生）/ TiDB 97.0%、StarRocks 88.2%、Doris 86.7% / 252 项回归 / **拆掉 SQL_LIKE 哨兵，修掉 3 类库的假覆盖** |
 
 ---
 
@@ -581,6 +582,125 @@ M6 之前这四类库在指标目录里的「语义适用」分别是 12 / 12 / 
 
 ---
 
+## 八之五、TiDB / StarRocks / Doris 接入（M7）✅ 代码完成 / ⚠️ 未真机验证
+
+### M7 修的是一类「假覆盖」，不是「缺功能」
+
+M6 结束时 12 种库类型都有 adapter 了，但其中三种是**借来**的：
+
+| 库 | M7 前实际输出 | 原生指标 | 借的 adapter |
+|---|---|---|---|
+| MySQL | 48 | 12 | MySQLAdapter |
+| TiDB | 29 | **0** | MySQLAdapter |
+| StarRocks | 18 | **0** | MySQLAdapter |
+| Doris | 18 | **0** | MySQLAdapter |
+
+更糟的是 StarRocks / Doris：MySQLAdapter 的第一条 SQL 是 `SHOW GLOBAL STATUS`，
+而这两个库**不支持这条语句**，`information_schema` 里也没有 `GLOBAL_STATUS` 表。
+也就是说它们从接入至今，除了 `dbm_up` 之外几乎采不到任何东西，
+而目录页按 `EMITS` 判断「已采集」，一直显示覆盖正常 —— 页面上是一条平线，
+没人能看出「没采到」和「值就是 0」的区别。
+
+这正是 M4 给 OceanBase 拆 adapter 的同一个理由，只是 M6 收尾时没往这三家看。
+
+### 顺带修掉的语义错配
+
+`canonical.py` 原本只用一个哨兵 `SQL_LIKE`（mysql/tidb/starrocks/doris/oceanbase），
+等于假设「说得上 MySQL 话的库，MySQL 的指标都成立」。M7 把它拆成三组：
+
+| 常量 | 含义 | 成员 |
+|---|---|---|
+| `INNODB_LIKE` | 有 InnoDB 存储引擎 | mysql、oceanbase |
+| `STATUS_COUNTER_LIKE` | 有 `SHOW GLOBAL STATUS` 全局累计计数器 | mysql、tidb、oceanbase |
+| `MASTER_SLAVE_LIKE` | 有主从复制语义（延迟可表达） | mysql、oceanbase、PG 家族、oracle、dm8、mongodb、redis、clickhouse |
+| `REPL_THREAD_LIKE` | 有 IO/SQL **线程状态**（比上一行更窄） | mysql、oceanbase、postgresql、redis |
+
+被摘掉的项（现在不会出现在这三类库的目录里）：
+TiDB 的 `innodb_buffer_pool_hit_ratio` / `tmp_disk_pct` / `sort_disk_pct` /
+`log_waits_total` / `lock_wait_seconds_total` / `lock_wait_avg_seconds` /
+`repl_thread_up` / `replication_delay_seconds`；
+StarRocks / Doris 再额外摘掉 `questions_total` / `commit_total` / `rollback_total` /
+`queries_read_total` / `queries_write_total` / `slow_query_ratio` / `connections_limit`。
+
+> 教训：`dbm_repl_thread_up` 第一版误用了 `MASTER_SLAVE_LIKE`，把 oracle / mongodb /
+> clickhouse / dm8 又卷了回来，三套旧回归立刻变红（oracle 覆盖率 100% → 97.4%、
+> m6 缺口多出 1 项）。所以拆出了更窄的 `REPL_THREAD_LIKE`。
+> **「能表达延迟」不等于「有线程状态」**。
+
+### 采集能力（64 项 = 31 标准 + 33 原生）
+
+| 库 | adapter 范围 | 已采集 | 原生 | 覆盖率 | 缺口 |
+|---|---|---|---|---|---|
+| TiDB | 33 | 32 | 12 | 97.0% | 1：死锁 |
+| StarRocks | 17 | 15 | 11 | 88.2% | 2：uptime、慢查询 |
+| Doris | 15 | 13 | 9 | 86.7% | 2：同上 |
+
+**TiDB 原生（12 项）** —— 关键不是「像不像 MySQL」，而是 TiDB 真正会出事的形态：
+
+| 指标 | 为什么必须有 |
+|---|---|
+| `store_down` / `store_used_pct` / `store_region_count` | store 是副本落点，掉线时多副本仍可服务但**已失去冗余** |
+| `region_no_leader` / `region_peer_down` | 无主 region 的读写**直接失败或长时间重试**，QPS/连接数全正常 |
+| `gc_safe_point_age_seconds` | GC 停住 → MVCC 历史版本只增不减 → TiKV 磁盘只涨不降 |
+| `ddl_jobs_pending` / `ddl_job_max_age_seconds` | DDL 是串行的，一个 job 卡住会阻塞后面**所有** DDL，业务侧表现为「发布卡住」 |
+| `trx_lock_waiting` / `trx_max_mem_bytes` | 前者映射成 `dbm_lock_waits_current`（TiDB 没有 Innodb 行锁计数）；后者抓「一个跑批把集群拖慢」 |
+| `slow_query_recent` / `coprocessor_wait_avg_seconds` | Cop 等待高说明慢在等 TiKV，**加索引没用** |
+
+**StarRocks 原生（11 项）**：`fe_down`、`backend_down`、`backend_count`、
+`backend_used_pct`、`disk_skew_pct`、`tablet_count`、`tablet_skew_ratio`、
+`partition_count`、`unhealthy_tablet`、`load_pending`、`load_failed_recent`。
+**Doris 原生（9 项）**：同上减去两条导入指标。
+
+### 四个「补 0 就误导」的地方
+
+| 场景 | 处理 | 为什么 |
+|---|---|---|
+| StarRocks / Doris 只有一个 BE | 不输出 `tablet_skew_ratio` / `disk_skew_pct` | 单节点没有分布可言，输出 1.0 或 0% 会让人以为「分布很均匀」 |
+| `information_schema.loads` 窗口内 0 条 | 不输出 `load_failed_recent` | 0 是「这段时间没有导入」，不是「导入都成功了」 |
+| TiDB `SLOW_QUERY` 窗口内 0 条 | 慢查询数与 Cop 等待都不输出 | 慢日志关闭时表是空的，报 0 会变成「今天一条慢查询都没有」 |
+| TiKV `capacity` 合计为 0 | 不输出 `store_used_pct` | 没有分母，不补 0% |
+
+另外两个纯取值陷阱，各写了一次、各有一条断言：
+
+- `Alive` 返回字符串 `"true"` / `"false"`，`bool("false")` 是 `True` ——
+  直接 `if alive` 会把「BE 全挂」显示成 0 个 down。
+- `UsedPct` / `MaxDiskUsedPct` 返回 `"8.23 %"`（带空格和百分号的字符串），
+  `float()` 抛异常 → 被兜底吞掉 → 静默没有这个指标。
+
+### 为什么 StarRocks 与 Doris 共用声明、不共用采集
+
+两者同源，SHOW PROC 协议与列名一致，所以声明由 `specs/_olap.py` 的
+`build_olap_metrics(prefix, db_type, engine, load=)` 生成；
+**采集仍分别写在 `adapters/starrocks.py` 与 `adapters/doris.py`**。
+两个产品的版本已经分叉（Doris 没有 `information_schema.loads`），
+共用采集函数会让「改一个库、静默影响另一个库」。
+
+`/cluster_balance` 的解析也做成三形态兼容：列名含 `pending`（`<pending>` / `pending_tablet`）、
+或「键名在值里、数字在第二列」（`{"Item": "PendingTabletNum", "Count": 5}`）。
+写死行号或列名会在版本升级后静默取到别的数字。
+
+### 回归（`tests/m7_regression.py`，252 项）
+
+- **A 声明层**：原生数量、EMITS 双向一致、EMITS 每项有采集代码、缺口清单 == `coverage().missing`、
+  目录**不含**语义不成立的项（8 项 × tidb / 9 项 × sr,doris）、mysql 目录未被误削；
+- **B 折算**：解析器（百分号 / 容量单位 / Alive 真假 20 组）、
+  SR 10 组（双 BE、单 BE、无 Alive 列、视图无权限、分区无列、两形态 balance、FE、PROCESSLIST 三种、导入三种）、
+  Doris 6 组、TiDB 12 组（safepoint 三种格式 + 非法、DDL 零积压、TIDB_TRX 缺失、
+  慢日志为空、region 无主、store 两套列名、容量为 0）；
+- **C 注册路由**：三类库各自路由、mysql 仍是 MySQLAdapter、未知类型 None、EMITS 不串名前缀；
+- **D HTTP**：catalog / coverage / trends / templates × 三类库 + 趋势不串库 + `/unsupported` == KNOWN_GAPS；
+- **E 真机**：`DBM_TIDB_HOST` / `DBM_SR_HOST` / `DBM_DORIS_HOST`，未配显式 SKIP。
+
+### ⚠️ 尚未在真实实例上验证
+
+| 库 | 待核对 |
+|---|---|
+| TiDB | `TIKV_STORE_STATUS` / `TIKV_REGION_PEERS` 是否都需要 `PROCESS` 权限；`mysql.tidb` 的 `tikv_gc_safe_point` 格式在 5.x/6.x/7.x 是否一致（当前兼容 `%Y%m%d-…%z` 与 `%Y-%m-%d …%z` 两种）；`TIDB_TRX` 需 4.0.7+；`DDL_JOBS.start_time` 在极老 job 上是否为 NULL |
+| StarRocks | `SHOW PROC '/backends'` 的 `MaxDiskUsedPct` 在 2.x / 3.x 是否都带 `%`；`/cluster_balance` 的实际形态（三形态兼容已覆盖，但没见过 3.x 真实输出）；`information_schema.loads` 需 2.4+ |
+| Doris | `SHOW PROC '/backends'` 在 1.2 / 2.0 的列名差异；`SHOW PROCESSLIST` 是否有 `Command` 列（无此列时只出连接总数）；`/cluster_balance` 的实际形态 |
+
+---
+
 ## 九、里程碑与验收
 
 | 阶段 | 内容 | 改动面 | 验收 |
@@ -592,6 +712,7 @@ M6 之前这四类库在指标目录里的「语义适用」分别是 12 / 12 / 
 | **M4** | OceanBase adapter（租户维度） | 后端 adapter + specs + 趋势 13 项 + OB 告警模板 7 条 | ✅ 30 项已采集（13 原生：MemStore/合并/无主 LS/审计）；7 项缺口显式列出；139 项回归。**真机未验证**（无 OB 环境），列出 5 项须核对项 |
 | **M5** | Oracle：executor + 前端类型 + adapter | 新增 `oracledb` 依赖 + `OracleExecutor` + 3 处映射 + specs/adapter/趋势 17 项 + 模板 29 条 | ✅ 38 项已采集（17 原生：AAS / SGA·PGA / 游标 / 进程 / 阻塞链 / 表空间 / DG 传输延迟）；185 项回归。**真机未验证**，5 项须在真实库核对 |
 | **M6** | MongoDB / Redis / ClickHouse / DM8 adapter + greenplum·opengauss 复用 PG | 后端 4 个 specs + 4 个 adapter + 趋势 39 项 + 模板 59 条 + 3 处断言修正 | ✅ 93 项已采集（48 原生：WT 缓存/oplog、内存与阻塞、parts 与副本只读、表空间与归档）；238 项回归。**真机未验证**（本机无这四类实例，DM8 还缺 dmPython） |
+| **M7** | TiDB / StarRocks / Doris 独立 adapter + 拆掉 `SQL_LIKE` 哨兵 | 后端 3 个 specs（+1 个共用构造器）+ 3 个 adapter + 趋势 30 项 + 模板 50 条 + canonical 12 处语义归属修正 | ✅ 60 项已采集（32 原生：region/peer、GC safepoint、DDL 卡住、大事务、BE/tablet/导入）；252 项回归。三类库的「假覆盖」清零，缺口全部进 `KNOWN_GAPS`。**真机未验证** |
 
 顺序说明：**PG 先于 Oracle**，因为已有 `PostgreSQLExecutor`、无新依赖、指标视图成熟，
 可以先把「多库 adapter 框架」在低风险环境跑通；Oracle 需要新驱动 + 新连接层，放在框架稳定后。

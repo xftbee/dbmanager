@@ -221,6 +221,14 @@ def build_suites(full: bool) -> List[Dict]:
             "timeout": 300,
         },
         {
+            "name": "m7",
+            "title": "TiDB / StarRocks / Doris 采集（region/PROC/导入/语义归属）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "m7_regression.py")],
+            "needs": ["mysql"],
+            "timeout": 300,
+        },
+        {
             "name": "m2",
             "title": "健康分分母 + 规则模板（覆盖度/磁盘口径/幂等）",
             "layer": "L2",

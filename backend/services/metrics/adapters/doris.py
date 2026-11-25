@@ -1,0 +1,316 @@
+"""Doris 采集适配器（M7）
+
+为什么不能继续复用 MySQLAdapter
+--------------------------------
+与 StarRocks 完全同一个原因：MySQLAdapter 依赖 `SHOW GLOBAL STATUS`，
+**Doris 不支持它**，所以 M0~M6 期间 doris 实例的监控一直是「目录显示覆盖、
+实际一条也采不到」。Doris 的真实指标在 `SHOW PROC` 里。
+
+与 StarRocks 的差异（仅三处）
+-----------------------------
+1. **没有 `information_schema.loads`**。导入任务只能逐库 `SHOW LOAD`，
+   库多时开销不可控，本版不实现，因此也**不声明** `dbm_doris_load_*`
+   （声明了永远不出数，就是 M7 要修的那类假覆盖）。
+2. `SHOW PROC '/backends'` 在 1.x 把小版本号放在 `Version` 列尾部，不影响取数。
+3. `/cluster_balance` 的键名历史上用过 `<total>/<pending>/<running>` 与
+   `PendingTabletNum` 两种，解析按「键名含 pending」模糊匹配。
+
+采集代码**与 StarRocks 分开**：两个产品已经分叉，共用一份函数会让
+「改一个库、静默影响另一个库」。共用的只有 `specs/_olap.py` 的声明构造器。
+
+两个取值陷阱（与 StarRocks 相同，各写一次是因为回归要各自断言）
+---------------------------------------------------------------
+`Alive` 是字符串 `"true"/"false"`（`bool("false")` 为真），
+`UsedPct` 是 `"8.23 %"` 带百分号的字符串（`float()` 会抛异常）。
+"""
+import logging
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import aiomysql
+
+from services.metrics.adapters.base import BaseAdapter, SeriesKey
+
+logger = logging.getLogger(__name__)
+
+_UNITS = {
+    "B": 1.0,
+    "BYTES": 1.0,
+    "KB": 1024.0,
+    "MB": 1024.0 ** 2,
+    "GB": 1024.0 ** 3,
+    "TB": 1024.0 ** 4,
+    "PB": 1024.0 ** 5,
+}
+
+
+# ── 小工具 ──────────────────────────────────────────────────────────────
+def _flt(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _raw(row: Dict[str, Any], *names: str) -> Any:
+    lowered = {str(k).lower(): v for k, v in (row or {}).items()}
+    for name in names:
+        if name.lower() in lowered:
+            return lowered[name.lower()]
+    return None
+
+
+def _pick(row: Dict[str, Any], *names: str) -> Optional[float]:
+    return _flt(_raw(row, *names))
+
+
+def parse_percent(value: Any) -> Optional[float]:
+    """`"8.23 %"` → 8.23。"""
+    if value is None:
+        return None
+    text = str(value).strip().replace("%", "").strip()
+    if not text:
+        return None
+    return _flt(text)
+
+
+def parse_size(value: Any) -> Optional[float]:
+    """`"1.945 TB"` / `"0.000"` → 字节数。"""
+    if value is None:
+        return None
+    parts = str(value).strip().split()
+    if not parts:
+        return None
+    num = _flt(parts[0])
+    if num is None:
+        return None
+    if len(parts) == 1:
+        return num
+    return num * _UNITS.get(parts[1].upper(), 1.0)
+
+
+def _truthy(value: Any) -> Optional[bool]:
+    """`"false"` 必须判成 False —— `bool("false")` 是 True。"""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on", "up", "alive"):
+        return True
+    if text in ("0", "false", "no", "off", "down"):
+        return False
+    return None
+
+
+async def _rows(cursor: Any, sql: str, args: Any = None) -> List[Dict[str, Any]]:
+    await cursor.execute(sql, args)
+    fetched = await cursor.fetchall()
+    return [dict(r) for r in (fetched or ())]
+
+
+async def _try_rows(cursor: Any, candidates: Sequence[Tuple[str, Any]]) -> Optional[List[Dict[str, Any]]]:
+    last: Optional[Exception] = None
+    for sql, args in candidates:
+        try:
+            return await _rows(cursor, sql, args)
+        except Exception as e:  # noqa: BLE001
+            last = e
+    if last is not None:
+        logger.debug("Doris 候选查询全部失败（%s）：%s",
+                     candidates[0][0].split("\n")[0][:60], last)
+    return None
+
+
+class DorisAdapter(BaseAdapter):
+    db_type = "doris"
+
+    EMITS: Tuple[str, ...] = (
+        # ── 标准层 ──
+        "dbm_connections_current",
+        "dbm_connections_running",
+        "dbm_disk_used_bytes",
+        "dbm_disk_used_pct",
+        # ── Doris 原生层 ──
+        "dbm_doris_fe_down",
+        "dbm_doris_backend_down",
+        "dbm_doris_backend_count",
+        "dbm_doris_backend_used_pct",
+        "dbm_doris_disk_skew_pct",
+        "dbm_doris_tablet_count",
+        "dbm_doris_tablet_skew_ratio",
+        "dbm_doris_partition_count",
+        "dbm_doris_unhealthy_tablet",
+    )
+
+    #: 语义适用但本版未实现：FE 启动时间（SHOW PROC 无此列）与慢查询（需 audit log）、
+    #: 导入任务（无 information_schema.loads，需逐库 SHOW LOAD）。
+    KNOWN_GAPS: Tuple[str, ...] = (
+        "dbm_uptime_seconds",
+        "dbm_slow_queries_total",
+    )
+
+    @classmethod
+    async def collect(
+        cls,
+        instance: Any,
+        password: str,
+        instance_id: int = 0,
+        disk_ttl: int = 300,
+    ) -> Dict[SeriesKey, float]:
+        connection = await aiomysql.connect(
+            host=getattr(instance, "host", None) or "127.0.0.1",
+            port=int(getattr(instance, "port", None) or 9030),
+            user=getattr(instance, "username", None) or "root",
+            password=password or "",
+            db=getattr(instance, "database", None) or None,
+            connect_timeout=5,
+            charset="utf8mb4",
+            autocommit=True,
+        )
+        try:
+            values: Dict[SeriesKey, float] = {}
+            async with connection.cursor(aiomysql.DictCursor) as cursor:
+                await _collect_backends(cursor, values)
+                await _collect_statistic(cursor, values)
+                await _collect_balance(cursor, values)
+                await _collect_frontends(cursor, values)
+                await _collect_processlist(cursor, values)
+            return values
+        finally:
+            try:
+                connection.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+# ── BE：存活、容量、tablet 分布 ─────────────────────────────────────────
+async def _collect_backends(cursor: Any, values: Dict[SeriesKey, float]) -> None:
+    rows = await _try_rows(cursor, (("SHOW PROC '/backends'", None),))
+    if not rows:
+        return
+
+    down = 0
+    counted = False
+    tablets: List[float] = []
+    used: List[float] = []
+    data_bytes: Optional[float] = None
+
+    for row in rows:
+        alive = _truthy(_raw(row, "alive"))
+        if alive is not None:
+            counted = True
+            if not alive:
+                down += 1
+
+        num = _pick(row, "tabletnum", "tablet_num")
+        if num is not None:
+            tablets.append(num)
+
+        pct = parse_percent(_raw(row, "maxdiskusedpct", "max_disk_used_pct", "usedpct", "used_pct"))
+        if pct is not None:
+            used.append(pct)
+
+        size = parse_size(_raw(row, "datausedcapacity", "data_used_capacity"))
+        if size is not None:
+            data_bytes = (data_bytes or 0.0) + size
+
+    values["dbm_doris_backend_count"] = float(len(rows))
+    if counted:
+        values["dbm_doris_backend_down"] = float(down)
+
+    if tablets:
+        values["dbm_doris_tablet_count"] = float(sum(tablets))
+        avg = sum(tablets) / len(tablets)
+        if len(tablets) > 1 and avg > 0:
+            values["dbm_doris_tablet_skew_ratio"] = round(max(tablets) / avg, 3)
+
+    if used:
+        worst = max(used)
+        values["dbm_doris_backend_used_pct"] = round(worst, 2)
+        values.setdefault("dbm_disk_used_pct", round(worst, 2))
+        if len(used) > 1 and worst > 0:
+            values["dbm_doris_disk_skew_pct"] = round((worst - min(used)) / worst * 100, 2)
+
+    if data_bytes is not None:
+        values["dbm_disk_used_bytes"] = data_bytes
+
+
+# ── 分区数 ─────────────────────────────────────────────────────────────
+async def _collect_statistic(cursor: Any, values: Dict[SeriesKey, float]) -> None:
+    rows = await _try_rows(cursor, (("SHOW PROC '/statistic'", None),))
+    if not rows:
+        return
+    total: Optional[float] = None
+    for row in rows:
+        num = _pick(row, "partitionnum", "partition_num")
+        if num is not None:
+            total = (total or 0.0) + num
+    if total is not None:
+        values["dbm_doris_partition_count"] = total
+
+
+# ── 副本修复队列 ───────────────────────────────────────────────────────
+async def _collect_balance(cursor: Any, values: Dict[SeriesKey, float]) -> None:
+    """三种形态都真实存在过：列名是 `<pending>`、两列表 `{Item, Count}`、
+    下划线键 `pending_tablet`。先看列名含 pending，再看第一列的值含 pending。"""
+    rows = await _try_rows(cursor, (("SHOW PROC '/cluster_balance'", None),))
+    if not rows:
+        return
+    for row in rows:
+        items = list(row.items())
+        if not items:
+            continue
+        key = str(items[0][0]).strip().lower().replace("<", "").replace(">", "")
+        if "pending" in key:
+            value = _flt(items[0][1])
+        else:
+            if "pending" not in str(items[0][1] or "").strip().lower():
+                continue
+            value = _flt(items[1][1]) if len(items) > 1 else None
+        if value is not None:
+            values["dbm_doris_unhealthy_tablet"] = value
+            return
+
+
+# ── FE 存活 ────────────────────────────────────────────────────────────
+async def _collect_frontends(cursor: Any, values: Dict[SeriesKey, float]) -> None:
+    rows = await _try_rows(cursor, (("SHOW PROC '/frontends'", None),))
+    if not rows:
+        return
+    down = 0
+    counted = False
+    for row in rows:
+        alive = _truthy(_raw(row, "alive"))
+        if alive is not None:
+            counted = True
+            if not alive:
+                down += 1
+    if counted:
+        values["dbm_doris_fe_down"] = float(down)
+
+
+# ── 连接数 ─────────────────────────────────────────────────────────────
+async def _collect_processlist(cursor: Any, values: Dict[SeriesKey, float]) -> None:
+    rows = await _try_rows(cursor, (
+        ("SHOW PROCESSLIST", None),
+        ("SELECT * FROM information_schema.PROCESSLIST", None),
+    ))
+    if rows is None:
+        return
+    values["dbm_connections_current"] = float(len(rows))
+    if not rows:
+        values["dbm_connections_running"] = 0.0
+        return
+    if _raw(rows[0], "command") is None:
+        return
+    running = 0
+    for row in rows:
+        cmd = str(_raw(row, "command") or "").strip().lower()
+        if cmd and cmd != "sleep":
+            running += 1
+    values["dbm_connections_running"] = float(running)
+
+
+__all__ = ["DorisAdapter", "parse_percent", "parse_size"]

@@ -13,7 +13,7 @@
 | Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
 | Node | 22.x |
 | 后端 API 路由 | 224 条 /api/v1（31 个 endpoint 模块）+ /metrics + /api/health |
-| Service 服务 | 58 个顶层文件 + metrics/ 指标框架 24 个（共 82 个 .py） |
+| Service 服务 | 58 个顶层文件 + metrics/ 指标框架 31 个（共 89 个 .py） |
 | ORM 模型 | 37 张表（21 个模型文件） |
 | Pydantic Schema | 15 个文件 |
 | 前端页面 | 44 个页面（49 个 .vue：views 44 + components 4 + App.vue） |
@@ -113,7 +113,7 @@ npm run build        # 构建到 dist/
 
 ```bash
 cd dbmanager/backend && source venv/bin/activate
-python tests/run_all.py            # 十七个套件，约 27s（详见「踩坑记录」第 17 条）
+python tests/run_all.py            # 十八个套件，约 27s（详见「踩坑记录」第 17 条）
 
 # 一次性启用 pre-push 钩子（新克隆必做，钩子文件本身随仓库分发）
 git config core.hooksPath .githooks
@@ -1745,6 +1745,45 @@ Redis 的 `maxmemory=0` 表示不限制。给它们套一个「连接使用率 =
 由 adapter 各自给一个诚实的替代（`mongo_connections_used_pct` 用
 current+available 做分母）。**分母不存在就不给百分比**，是 M1 立下的规矩。
 
+### 39. 「协议兼容」不等于「引擎相同」—— 哨兵常量会静默制造假覆盖
+
+`canonical.py` 原来只有 `SQL_LIKE`（mysql/tidb/starrocks/doris/oceanbase）一个哨兵，
+等于假设「说 MySQL 协议的库，MySQL 的指标都成立」。M7 实测三处塌陷：
+
+- TiDB **没有 InnoDB** → `Innodb_*` 计数器不存在；
+- StarRocks / Doris **不支持 `SHOW GLOBAL STATUS`** → MySQLAdapter 第一条 SQL 就失败，
+  这两个库从接入至今几乎什么都没采到；
+- 三者都没有主从线程 → `repl_thread_up` 是永远的空白 series。
+
+而这一切**都是静默的**：目录页按 `EMITS` 判「已采集」、`coverage` 按 `db_types` 判「适用」，
+两者一致就显示 100% 覆盖，图上只是没有线。
+
+修法不是删指标，而是把哨兵拆细：`INNODB_LIKE` / `STATUS_COUNTER_LIKE` /
+`MASTER_SLAVE_LIKE` / `REPL_THREAD_LIKE`。**「能表达延迟」不等于「有线程状态」** ——
+把 `repl_thread_up` 挂到 `MASTER_SLAVE_LIKE` 会把 oracle/mongodb/clickhouse/dm8
+又卷回来，三套旧回归立刻变红（oracle 100% → 97.4%）。
+
+**判断标准**：新增库类型时，不要问「它像不像 MySQL」，要问「这条指标的分母/计数器
+在这个库上叫什么」。答不上来就别声明，放进 `KNOWN_GAPS`。
+
+### 40. `bool("false")` 是 `True` —— 字符串布尔值必须显式解析
+
+StarRocks / Doris 的 `SHOW PROC '/backends'` 里 `Alive` 是字符串 `"true"` / `"false"`。
+`if row["Alive"]:` 会把 `"false"` 判成真，于是「BE 全挂了」显示成 0 个 down ——
+故障被解析成健康。M6 的 Redis `aof_enabled` 是同一类坑。
+
+`"8.23 %"` 这种带百分号的字符串同理：`float()` 抛异常 → 被 `_flt` 的兜底吞掉 →
+静默没有这个指标。**凡是「人类可读视图」的返回值，都要先过专门的解析器**
+（`parse_percent` / `parse_size` / `_truthy`），并且各写一条断言。
+
+### 41. 同一张视图的多种形态，只能按语义模糊匹配
+
+`SHOW PROC '/cluster_balance'` 见过三种真实形态：
+列名就是键（`{"<pending>": 3}`）、两列表（`{"Item": "PendingTabletNum", "Count": 5}`）、
+下划线键（`pending_tablet`）。写死行号或列名，会在版本升级后**静默取到别的数字**
+（不是报错，是取错）。所以先看列名含不含 `pending`，再看第一列的**值**含不含 `pending`，
+两条都不中就不输出 —— 宁可缺一个指标，不可给一个错的值。
+
 ---
 
-*最后更新：2026-11-25（M6 MongoDB/Redis/ClickHouse/DM8 代码完成，真机待验证）*
+*最后更新：2026-11-25（M7 TiDB/StarRocks/Doris 代码完成，真机待验证）*

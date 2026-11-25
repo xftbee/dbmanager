@@ -114,10 +114,35 @@ def adapter_for(db_type: Optional[str]):
     在模块加载期导入会让「没装某个驱动」变成整个服务起不来。
     """
     key = (db_type or "").lower()
-    if key in ("mysql", "tidb", "starrocks", "doris"):
+    if key == "mysql":
         from services.metrics.adapters.mysql import MySQLAdapter
 
         return MySQLAdapter
+    # TiDB：M7 起独立 adapter。协议仍是 MySQL，但**没有 InnoDB** ——
+    # 复用 MySQLAdapter 会让 Innodb_* 那批指标永远静默为空，
+    # 而目录页按 EMITS 判断「已采集」，于是显示覆盖正常、图上一条平线。
+    if key == "tidb":
+        try:
+            from services.metrics.adapters.tidb import TiDBAdapter
+        except ImportError:
+            _warn_once("tidb", "TiDB adapter 导入失败（检查 aiomysql 是否安装）")
+            return None
+        return TiDBAdapter
+    # StarRocks / Doris：M7 起各自独立 adapter。MySQLAdapter 依赖
+    # `SHOW GLOBAL STATUS`，而这两个库**不支持该语句**，M0~M6 期间它们的采集
+    # 实际上一直是空转。真实指标在 SHOW PROC 里（BE / tablet / 导入）。
+    if key in ("starrocks", "doris"):
+        try:
+            if key == "starrocks":
+                from services.metrics.adapters.starrocks import StarRocksAdapter
+
+                return StarRocksAdapter
+            from services.metrics.adapters.doris import DorisAdapter
+
+            return DorisAdapter
+        except ImportError:
+            _warn_once(key, "%s adapter 导入失败（检查 aiomysql 是否安装）", key)
+            return None
     if key == "postgresql":
         # M3 起已实现。保留 ImportError 捕获：漏装 asyncpg 时目录页要能降级为
         # 「待接入」，而不是让 /metrics 与目录页整批 500。
