@@ -105,6 +105,25 @@ def _truthy(value: Any) -> Optional[bool]:
     return None
 
 
+def _has_disk(row: Dict[str, Any]) -> bool:
+    """这个 BE 是否真的报了可用容量。
+
+    什么时候为 False：BE 已注册、心跳正常（`Alive=true`），但 `TotalCapacity=0.000`。
+    真机上它是「FE 拿不到磁盘上报」的形态 —— BE 连不上 master 的 rpc_port
+    （`Unable to connect to <fe>:9020`），心跳能过所以 `Alive` 是 true，
+    磁盘与 tablet 数却一直报不上来。
+
+    这种节点 `MaxDiskUsedPct` 恒为 `0.00 %`。如果把它当成「最空的 BE」参与
+    倾斜度计算：(26.8 - 0) / 26.8 = 100 % —— 报警说「磁盘严重倾斜」，
+    实际原因是这台机器没有可用存储。查倾斜查不到根因，真正的问题被带偏。
+
+    判断取「列缺失 ⇒ 视为有盘」：老版本没有 TotalCapacity 列时不能据此排除，
+    宁可保留旧口径，也不要在看不到容量的情况下擅自把节点踢出统计。
+    """
+    total = parse_size(_raw(row, "totalcapacity", "total_capacity"))
+    return total is None or total > 0
+
+
 async def _rows(cursor: Any, sql: str, args: Any = None) -> List[Dict[str, Any]]:
     await cursor.execute(sql, args)
     fetched = await cursor.fetchall()
@@ -215,7 +234,7 @@ async def _collect_backends(cursor: Any, values: Dict[SeriesKey, float]) -> None
             tablets.append(num)
 
         pct = parse_percent(_raw(row, "maxdiskusedpct", "max_disk_used_pct", "usedpct", "used_pct"))
-        if pct is not None:
+        if pct is not None and _has_disk(row):
             used.append(pct)
 
         size = parse_size(_raw(row, "datausedcapacity", "data_used_capacity"))
@@ -244,10 +263,31 @@ async def _collect_backends(cursor: Any, values: Dict[SeriesKey, float]) -> None
 
 
 # ── 分区数 ─────────────────────────────────────────────────────────────
+def _is_total_row(row: Dict[str, Any]) -> bool:
+    """识别 `SHOW PROC '/statistic'` 末尾的汇总行。
+
+    这个视图按库一行，最后一行的 `DbId` 是字符串 `Total`、`DbName` 存的是
+    **库的个数**（数字）而不是库名。它不是「又一个库」，而是 FE 已经算好的总和。
+
+    早先无条件逐行求和，于是汇总行被再加一遍 —— 分区数恰好翻倍（真机
+    labdb 8 个分区时报出 16，StarRocks 16 报 32）。这个错很隐蔽：
+    数字本身看着正常，量级也没离谱，只有和 Total 行对一下才会发现是两倍。
+    """
+    raw = _raw(row, "dbid", "db_id")
+    return raw is not None and str(raw).strip().lower() == "total"
+
+
 async def _collect_statistic(cursor: Any, values: Dict[SeriesKey, float]) -> None:
     rows = await _try_rows(cursor, (("SHOW PROC '/statistic'", None),))
     if not rows:
         return
+    # 有汇总行就直接用它（FE 算的，口径与我们一致）；没有才逐库累加。
+    for row in rows:
+        if _is_total_row(row):
+            num = _pick(row, "partitionnum", "partition_num")
+            if num is not None:
+                values["dbm_doris_partition_count"] = num
+                return
     total: Optional[float] = None
     for row in rows:
         num = _pick(row, "partitionnum", "partition_num")

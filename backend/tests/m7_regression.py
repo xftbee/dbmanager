@@ -243,9 +243,17 @@ def test_parsers() -> None:
 # ─────────────────────────────────────────────────────────────
 # B2 StarRocks：BE / 分区 / 副本队列 / FE / 连接 / 导入
 # ─────────────────────────────────────────────────────────────
-def _be(alive="true", tablets=10, used="70.00 %", data="1.000 GB"):
-    return {"BackendId": 10001, "Alive": alive, "TabletNum": tablets,
-            "UsedPct": used, "MaxDiskUsedPct": used, "DataUsedCapacity": data}
+def _be(alive="true", tablets=10, used="70.00 %", data="1.000 GB", total=None):
+    """造一行 `SHOW PROC '/backends'` 的行。
+
+    `total` 对应 `TotalCapacity`：真机上给 `"0.000"` 的是「注册了但一块表也放不上去」
+    的 BE（磁盘上报失败）。默认不传这个键 —— 老版本视图没有该列，行为要保持不变。
+    """
+    row = {"BackendId": 10001, "Alive": alive, "TabletNum": tablets,
+           "UsedPct": used, "MaxDiskUsedPct": used, "DataUsedCapacity": data}
+    if total is not None:
+        row["TotalCapacity"] = total
+    return row
 
 
 async def test_starrocks() -> None:
@@ -294,11 +302,57 @@ async def test_starrocks() -> None:
     await smod._collect_backends(cur, v)
     eq("SR: BE 视图无权限时不输出任何 BE 指标", v, {})
 
+    # ⑤-2 无盘 BE（TotalCapacity=0）不能当「最空的 BE」参与磁盘倾斜。
+    # 真机形态：BE 注册成功、Alive=true，但磁盘/tablet 一直上报失败
+    # （BE 连不上 FE 的 rpc_port），MaxDiskUsedPct 恒为 0.00 %。
+    # 把它算进去 → (26.8-0)/26.8 = 100 %「磁盘严重倾斜」，而真因是这台没盘。
+    cur = FakeCursor([("SHOW PROC '/backends'", [
+        _be(tablets=64, used="26.80 %", total="299.891 GB"),
+        _be(tablets=0, used="0.00 %", total="0.000"),
+    ])])
+    v = {}
+    await smod._collect_backends(cur, v)
+    eq("SR: 无盘 BE 仍计入总数", v.get("dbm_sr_backend_count"), 2.0)
+    eq("SR: 无盘 BE 不算 down（心跳是好的）", v.get("dbm_sr_backend_down"), 0.0)
+    eq("SR: 无盘 BE 不参与磁盘倾斜（只有 1 块真盘，分母不存在）",
+       "dbm_sr_disk_skew_pct" in v, False)
+    near("SR: 最满盘仍是 26.8", v.get("dbm_sr_backend_used_pct"), 26.8)
+    # tablet 倾斜保持原语义：2 台上只有 1 台有数据，就是 2 倍倾斜，这条要留下
+    near("SR: 无盘 BE 仍参与 tablet 倾斜（数据确实只在 1 台）",
+         v.get("dbm_sr_tablet_skew_ratio"), 2.0)
+
+    # 老版本没有 TotalCapacity 列 → 不得据此排除节点（保留旧口径）
+    cur = FakeCursor([("SHOW PROC '/backends'", [_be(tablets=64, used="26.80 %"),
+                                                 _be(tablets=65, used="0.00 %")])])
+    v = {}
+    await smod._collect_backends(cur, v)
+    near("SR: 缺 TotalCapacity 列时仍按两盘算倾斜", v.get("dbm_sr_disk_skew_pct"), 100.0, tol=0.05)
+
     # ⑥ 分区数：有列 / 无列两态
     cur = FakeCursor([("SHOW PROC '/statistic'", [{"PartitionNum": 8}, {"PartitionNum": 12}])])
     v = {}
     await smod._collect_statistic(cur, v)
     eq("SR: 分区数求和 20", v.get("dbm_sr_partition_count"), 20.0)
+
+    # ⑥-2 汇总行不能重复计入。
+    # 真机 `SHOW PROC '/statistic'` 末尾有一行 DbId='Total'（DbName 是库的个数），
+    # 它本身就是上面各行之和。逐行求和会把它再加一遍 → 分区数恰好翻倍
+    # （2026-11-28 真机：实际 16 个分区被报成 32）。这条断言就是钉这个翻倍。
+    cur = FakeCursor([("SHOW PROC '/statistic'", [
+        {"DbId": "10001", "PartitionNum": 15},
+        {"DbId": "10381", "PartitionNum": 1},
+        {"DbId": "Total", "DbName": "4", "PartitionNum": 16},
+    ])])
+    v = {}
+    await smod._collect_statistic(cur, v)
+    eq("SR: 有 Total 行时取汇总值 16（不翻倍）", v.get("dbm_sr_partition_count"), 16.0)
+
+    # 没有 Total 行的老版本仍然逐库求和
+    cur = FakeCursor([("SHOW PROC '/statistic'", [
+        {"DbId": "10001", "PartitionNum": 15}, {"DbId": "10381", "PartitionNum": 1}])])
+    v = {}
+    await smod._collect_statistic(cur, v)
+    eq("SR: 无 Total 行时逐库求和 16", v.get("dbm_sr_partition_count"), 16.0)
 
     cur = FakeCursor([("SHOW PROC '/statistic'", [{"TabletNum": 99}])])
     v = {}
@@ -397,6 +451,33 @@ async def test_doris() -> None:
     # 指标名不能串到 starrocks 前缀上
     eq("Doris: 不产生 dbm_sr_* 指标",
        [k for k in v if isinstance(k, str) and k.startswith("dbm_sr_")], [])
+
+    # 无盘 BE：2026-11-28 真机 1FE+2BE 里第二个 BE 就是这种（TotalCapacity=0）。
+    # 磁盘倾斜必须不输出，否则报 100% 倾斜、把人引到「数据没打散」的错方向；
+    # tablet 倾斜要保留 —— 42 : 0 确实是全部数据压在一台上。
+    cur = FakeCursor([("SHOW PROC '/backends'", [
+        _be(tablets=42, used="26.80 %", total="299.891 GB"),
+        _be(tablets=0, used="0.00 %", total="0.000"),
+    ])])
+    v = {}
+    await dmod._collect_backends(cur, v)
+    eq("Doris: 无盘 BE 不算 down", v.get("dbm_doris_backend_down"), 0.0)
+    eq("Doris: 无盘 BE 不产生 100% 假倾斜",
+       "dbm_doris_disk_skew_pct" in v, False)
+    near("Doris: tablet 倾斜仍是 42/((42+0)/2)=2", v.get("dbm_doris_tablet_skew_ratio"), 2.0)
+    near("Doris: 最满盘 26.8", v.get("dbm_doris_backend_used_pct"), 26.8)
+
+    # 分区数：真机 `/statistic` 末尾有 DbId='Total' 汇总行，逐行求和会翻倍（8 → 16）
+    cur = FakeCursor([("SHOW PROC '/statistic'", [
+        {"DbId": "1795847318169", "PartitionNum": 6},
+        {"DbId": "1795847318303", "PartitionNum": 1},
+        {"DbId": "1795860688162", "PartitionNum": 1},
+        {"DbId": "Total", "DbName": "4", "PartitionNum": 8},
+    ])])
+    v = {}
+    await dmod._collect_statistic(cur, v)
+    eq("Doris: 有 Total 行时取汇总值 8（不翻倍）",
+       v.get("dbm_doris_partition_count"), 8.0)
 
     cur = FakeCursor([("SHOW PROC '/cluster_balance'", [{"<pending>": 7}])])
     v = {}

@@ -117,6 +117,21 @@ def _truthy(value: Any) -> Optional[bool]:
     return None
 
 
+def _has_disk(row: Dict[str, Any]) -> bool:
+    """这个 BE 是否真的报了可用容量（`TotalCapacity > 0`）。
+
+    为 False 的形态：BE 注册成功、`Alive=true`，但一块盘都没报上来，
+    `MaxDiskUsedPct` 恒为 `0.00 %`。把它当成「最空的 BE」算倾斜度会得到 100 %，
+    报警指向「数据严重倾斜」，而真正的原因是这个节点没有可用存储 ——
+    按倾斜去查永远查不到根因。
+
+    列缺失（老版本没有 TotalCapacity）时返回 True：看不到容量就不要擅自
+    把节点踢出统计，保留旧口径。
+    """
+    total = parse_size(_raw(row, "totalcapacity", "total_capacity"))
+    return total is None or total > 0
+
+
 async def _rows(cursor: Any, sql: str, args: Any = None) -> List[Dict[str, Any]]:
     await cursor.execute(sql, args)
     fetched = await cursor.fetchall()
@@ -231,7 +246,7 @@ async def _collect_backends(cursor: Any, values: Dict[SeriesKey, float]) -> None
             tablets.append(num)
 
         pct = parse_percent(_raw(row, "maxdiskusedpct", "max_disk_used_pct", "usedpct", "used_pct"))
-        if pct is not None:
+        if pct is not None and _has_disk(row):
             used.append(pct)
 
         size = parse_size(_raw(row, "datausedcapacity", "data_used_capacity"))
@@ -261,12 +276,29 @@ async def _collect_backends(cursor: Any, values: Dict[SeriesKey, float]) -> None
 
 
 # ── 分区数（/statistic） ────────────────────────────────────────────────
+def _is_total_row(row: Dict[str, Any]) -> bool:
+    """识别 `SHOW PROC '/statistic'` 末尾的汇总行（`DbId='Total'`）。
+
+    这一行不是「又一个库」，是 FE 已经算好的总和；逐行求和会把它再加一遍，
+    分区数于是恰好翻倍。数值本身看着不离谱，所以只能靠对账发现 ——
+    真机上 StarRocks 16 个分区报成了 32。
+    """
+    raw = _raw(row, "dbid", "db_id")
+    return raw is not None and str(raw).strip().lower() == "total"
+
+
 async def _collect_statistic(cursor: Any, values: Dict[SeriesKey, float]) -> None:
     """`SHOW PROC '/statistic'` 按库一行。部分版本没有 PartitionNum 列，
     取不到就不输出（不拿 tablet 数顶替 —— 两者数量级差很多）。"""
     rows = await _try_rows(cursor, (("SHOW PROC '/statistic'", None),))
     if not rows:
         return
+    for row in rows:
+        if _is_total_row(row):
+            num = _pick(row, "partitionnum", "partition_num")
+            if num is not None:
+                values["dbm_sr_partition_count"] = num
+                return
     total: Optional[float] = None
     for row in rows:
         num = _pick(row, "partitionnum", "partition_num")
