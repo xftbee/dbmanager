@@ -45,6 +45,21 @@ async def lifespan(app: FastAPI):
             logger.info("✅ 告警规则模板已同步: %s", stats)
     except Exception as e:
         logger.warning(f"⚠️ 告警规则模板初始化失败（不影响主服务）: {e}")
+    # SQL 审核规则：内置规则幂等 seed + 载入内存快照。
+    # 单独 try：规则是「策略」不是「结构」。seed 失败时判定链会回落到内置规则集
+    # （sql_rule_service._current_rules），拦截面不降级，所以不该阻断启动。
+    try:
+        from services.sql_rule_service import seed_builtin_rules, reload_rules
+        async with AsyncSessionLocal() as db:
+            stats = await seed_builtin_rules(db)
+            await db.commit()
+            snap = await reload_rules(db, force=True)
+        logger.info("✅ SQL 审核规则就绪：新增 %s 条 / 已存在 %s 条，生效 %s 条%s",
+                    stats["inserted"], stats["kept"], len(snap.rules),
+                    "（内置兜底）" if snap.fallback_used else "")
+    except Exception as e:
+        logger.warning(f"⚠️ SQL 审核规则初始化失败（判定将使用内置规则集）: {e}")
+
     os.makedirs("logs", exist_ok=True)
 
     # 启动 APScheduler（定时任务）

@@ -5,9 +5,47 @@ from typing import Any, Dict, List, Optional
 from api.v1.endpoints.instances import get_db, get_current_user
 from models.user import User
 from services.scheduler_service import SchedulerService
+from services.workflow_service import WorkflowService, approval_detail
+from services.sql_rule_service import bump_hits
 
 
 router = APIRouter(prefix="/scheduler", tags=["Scheduler"])
+
+
+async def _guard_scheduled_sql(db: AsyncSession, sql: str, instance_id: Optional[int]) -> None:
+    """定时任务的 SQL 审核：block / require_approval / warn 三种动作一律拒绝。
+
+    为什么 warn 在这里也拦：查询链路上 warn 的语义是「这次执行我知道，继续」，
+    人看得见结果；定时任务没有「这次」——它会在半夜无人值守时自己跑起来。
+    把警告带到无人值守的场景，等于把警告变成静默执行。
+    """
+    db_type = None
+    try:
+        from models.instance import DbInstance
+        from sqlalchemy import select
+        if instance_id:
+            inst = (await db.execute(
+                select(DbInstance).where(DbInstance.id == instance_id)
+            )).scalar_one_or_none()
+            db_type = getattr(inst, "db_type", None)
+    except Exception:  # pragma: no cover
+        db_type = None
+
+    analysis = await WorkflowService.evaluate_rules(db, sql, db_type=db_type,
+                                                    instance_id=instance_id)
+    action = analysis.get("action", "pass")
+    if action == "pass":
+        if analysis.get("hits"):
+            await bump_hits(db, analysis["hits"])
+        return
+    await bump_hits(db, analysis.get("hits", []))
+    detail = approval_detail(analysis, action)
+    detail["message"] = (
+        f"定时任务中的 SQL 命中规则「{(analysis.get('hits') or [{}])[0].get('name', '')}」，"
+        "禁止在定时任务中使用。定时任务会按 cron 反复执行，请改为一次性工单审批执行。"
+        if analysis.get("hits") else detail["message"]
+    )
+    raise HTTPException(status_code=400, detail=detail)
 
 
 @router.get("/tasks")
@@ -36,17 +74,10 @@ async def create_task(
         if not body.get(field):
             raise HTTPException(status_code=400, detail=f"缺少字段: {field}")
 
-    # P0 修复：定时任务 SQL 必须通过高危检测
-    from services.workflow_service import analyze_sql, needs_approval
-    sql_analysis = analyze_sql(body["sql_content"])
-    if needs_approval(sql_analysis["risk_level"]):
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"定时任务中包含高危 SQL（{sql_analysis['sql_type']}，风险等级 {sql_analysis['risk_level']}），"
-                "禁止创建此类定时任务，请通过工单审批流程执行高危操作。"
-            )
-        )
+    # 定时任务 SQL 必须通过审核规则。定时任务的危险程度高于一次性执行：
+    # 它会按 cron 反复跑，一次误配等于持续误操作。所以这里连 warn 也拦 ——
+    # 与查询链路「warn 只提示」的策略不同，是有意的。
+    await _guard_scheduled_sql(db, body["sql_content"], body.get("instance_id"))
 
     task = await SchedulerService.create_task(db, body, current_user.id)
     return _task_to_dict(task)
@@ -65,16 +96,7 @@ async def update_task(
 
     # 如果更新了 sql_content，重新检测
     if body.get("sql_content"):
-        from services.workflow_service import analyze_sql, needs_approval
-        sql_analysis = analyze_sql(body["sql_content"])
-        if needs_approval(sql_analysis["risk_level"]):
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"定时任务中包含高危 SQL（{sql_analysis['sql_type']}，风险等级 {sql_analysis['risk_level']}），"
-                    "禁止在定时任务中使用高危 SQL。"
-                )
-            )
+        await _guard_scheduled_sql(db, body["sql_content"], body.get("instance_id"))
 
     task = await SchedulerService.update_task(db, task_id, body)
     if not task:

@@ -1,77 +1,83 @@
-import re
-from typing import List, Optional, Dict, Any
+"""SQL 工单与风险判定
+
+## 风险判定已经搬到规则引擎
+
+早先这里有一份写着 `DANGEROUS_PATTERNS` 的 8 条正则，口径写死在代码里 ——
+想调整「哪种 SQL 必须走工单」就得改代码发版。现在判定逻辑归
+`services/sql_rule_service.py`，规则存库、可配、可试跑，本模块只保留调用入口。
+
+`analyze_sql()` 的签名和返回字段保持向后兼容（仍能取到 `sql_type` 与
+`risk_level`），额外多返回 `action` / `hits` / `fallback_used`。旧调用方
+（`WorkflowService.needs_approval` 传 risk_level 的那种写法）行为不变。
+
+**注意 `analyze_sql` 是同步的**：它读进程内规则快照，不查库。热路径（每次执行
+SQL 前）不能为了判定规则加一次 DB 往返。代价是规则变更最多滞后
+`sql_rule_service.TTL_SECONDS`；需要立即生效的调用方用 `evaluate_rules()`。
+"""
+
+from typing import Optional, Dict, Any
+
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
+
 from models.workflow import SqlWorkflow
 from schemas.workflow import WorkflowCreate
+from services import sql_rule_service as rule_engine
 
 
-# ── SQL 规范化（P0 修复：防注释/多语句/大小写绕过）────────────────────────
-def _normalize_sql(sql: str) -> str:
-    """
-    对 SQL 进行规范化处理，防止以下绕过手段：
-    1. 内联注释绕过：/* ... */ 和 -- 注释
-    2. 大小写混淆：统一转小写
-    3. 多余空白：合并为单空格
-    返回第一条语句（分号之前），防止多语句绕过
-    """
-    # 1. 删除块注释 /* ... */（包括多行）
-    sql = re.sub(r'/\*.*?\*/', ' ', sql, flags=re.DOTALL)
-    # 2. 删除行注释 -- ...
-    sql = re.sub(r'--[^\n]*', ' ', sql)
-    # 3. 删除 # 行注释（MySQL 特有）
-    sql = re.sub(r'#[^\n]*', ' ', sql)
-    # 4. 合并多余空白
-    sql = re.sub(r'\s+', ' ', sql).strip()
-    # 5. 取第一条语句（分号前），防止 "SELECT 1; DROP TABLE users" 绕过
-    first_stmt = sql.split(';')[0].strip()
-    return first_stmt.upper()  # 统一大写后匹配
-
-
-# 高危 SQL 正则规则（匹配规范化后的 SQL）
-DANGEROUS_PATTERNS = [
-    (re.compile(r'^\s*DROP\s+', re.IGNORECASE), "DROP", "CRITICAL"),
-    (re.compile(r'^\s*TRUNCATE\s+', re.IGNORECASE), "TRUNCATE", "CRITICAL"),
-    (re.compile(r'^\s*DELETE\s+FROM\s+\w+\s*$', re.IGNORECASE | re.DOTALL), "DELETE", "HIGH"),  # 无WHERE
-    (re.compile(r'^\s*DELETE\s+FROM\s+\w+\s+WHERE\s+', re.IGNORECASE), "DELETE", "MEDIUM"),
-    (re.compile(r'^\s*ALTER\s+TABLE\s+.*\b(DROP|MODIFY|CHANGE|RENAME)\b', re.IGNORECASE), "ALTER", "HIGH"),
-    (re.compile(r'^\s*UPDATE\s+', re.IGNORECASE), "UPDATE", "MEDIUM"),
-    (re.compile(r'^\s*INSERT\s+', re.IGNORECASE), "INSERT", "LOW"),
-    (re.compile(r'^\s*SELECT\s+', re.IGNORECASE), "SELECT", "LOW"),
-]
-
-# 需要强制走审批的风险级别
+#: 需要强制走审批的风险级别（保留给旧调用方；新代码请判 `action == "require_approval"`）
 REQUIRE_APPROVAL_LEVELS = {"HIGH", "CRITICAL"}
 
 
-def analyze_sql(sql: str) -> Dict[str, str]:
-    """分析 SQL 类型和风险等级（P0 修复：先规范化再匹配，防绕过）"""
-    # 同时检查原始 SQL 和规范化后的 SQL，取更高风险等级
-    results = []
-    for check_sql in [sql.strip(), _normalize_sql(sql)]:
-        for pattern, sql_type, risk_level in DANGEROUS_PATTERNS:
-            if pattern.match(check_sql):
-                if sql_type == "DELETE":
-                    has_where = re.search(r'\bWHERE\b', check_sql, re.IGNORECASE)
-                    if not has_where:
-                        results.append({"sql_type": "DELETE", "risk_level": "CRITICAL"})
-                        continue
-                results.append({"sql_type": sql_type, "risk_level": risk_level})
-                break
-        else:
-            results.append({"sql_type": "OTHER", "risk_level": "LOW"})
+def analyze_sql(sql: str, db_type: Optional[str] = None,
+                instance_id: Optional[int] = None) -> Dict[str, Any]:
+    """分析 SQL 类型、风险等级与处置动作。
 
-    if not results:
-        return {"sql_type": "OTHER", "risk_level": "LOW"}
+    返回字段：
+        sql_type / risk_level / action / needs_approval / blocked / hits /
+        fallback_used / normalized / statement_count
+    """
+    return rule_engine.evaluate_sync(sql, db_type=db_type, instance_id=instance_id)
 
-    # 取最高风险
-    level_order = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
-    return max(results, key=lambda x: level_order.get(x["risk_level"], 0))
+
+async def evaluate_rules(db: AsyncSession, sql: str, db_type: Optional[str] = None,
+                         instance_id: Optional[int] = None) -> Dict[str, Any]:
+    """异步版：会按 TTL 重载规则快照，规则改完最迟 TTL 秒内对所有请求生效。"""
+    return await rule_engine.evaluate(db, sql, db_type=db_type, instance_id=instance_id)
 
 
 def needs_approval(risk_level: str) -> bool:
-    """判断是否需要审批"""
+    """判断风险级别是否需要审批。
+
+    ⚠️ 新代码请用 `analyze_sql(...)["needs_approval"]`。按 risk_level 推断只在
+    「默认规则」下与 action 一致；如果有人把某条规则的 action 改成 pass 而 severity
+    仍是 CRITICAL（例如「记录等级但不拦」），这里就会与真实动作相反。
+    """
     return risk_level in REQUIRE_APPROVAL_LEVELS
+
+
+def approval_detail(analysis: Dict[str, Any], action: str = "require_approval") -> Dict[str, Any]:
+    """把判定结果整理成前端可直接展示的结构（拦截原因 + 整改建议）。"""
+    hits = [h for h in analysis.get("hits", []) if h.get("action") == action] or analysis.get("hits", [])
+    return {
+        "code": "BLOCKED_BY_RULE" if action == "block" else "REQUIRES_APPROVAL",
+        "message": (f"该 SQL 命中规则「{hits[0]['name']}」" if hits
+                    else f"该SQL为高风险操作（{analysis.get('sql_type')}）")
+                   + ("，已被禁止执行" if action == "block" else "，需提交工单审批后执行"),
+        "sql_type": analysis.get("sql_type"),
+        "risk_level": analysis.get("risk_level"),
+        "action": action,
+        "rules": [
+            {
+                "name": h.get("name"),
+                "code": h.get("code"),
+                "severity": h.get("severity"),
+                "description": h.get("description"),
+                "suggestion": h.get("suggestion"),
+            }
+            for h in hits
+        ],
+    }
 
 
 class WorkflowService:
@@ -83,8 +89,24 @@ class WorkflowService:
         applicant_id: int,
         estimated_rows: int = 0,
     ) -> SqlWorkflow:
-        """创建工单"""
-        analysis = analyze_sql(body.sql_content)
+        """创建工单
+
+        判定走库类型/实例作用域的规则：只按 statement 判断的话，管理员为某个
+        MySQL 实例配的「禁止 DELETE」在他提工单时不会被评估到。这里补一次实例
+        查询拿 db_type —— 提工单不是热路径，多一次查询换判定准确是值得的。
+        """
+        db_type = None
+        try:
+            from models.instance import DbInstance
+            inst = (await db.execute(
+                select(DbInstance).where(DbInstance.id == body.instance_id)
+            )).scalar_one_or_none()
+            db_type = getattr(inst, "db_type", None)
+        except Exception:  # pragma: no cover - 取不到就退化为不限库类型
+            db_type = None
+
+        analysis = await evaluate_rules(db, body.sql_content,
+                                        db_type=db_type, instance_id=body.instance_id)
         wf = SqlWorkflow(
             title=body.title,
             sql_content=body.sql_content,
@@ -221,9 +243,16 @@ class WorkflowService:
         return wf
 
     @staticmethod
-    def analyze_sql(sql: str) -> Dict[str, str]:
-        """暴露给外部使用的SQL分析方法"""
-        return analyze_sql(sql)
+    def analyze_sql(sql: str, db_type: Optional[str] = None,
+                    instance_id: Optional[int] = None) -> Dict[str, Any]:
+        """暴露给外部使用的 SQL 分析方法（同步，读规则快照）"""
+        return analyze_sql(sql, db_type=db_type, instance_id=instance_id)
+
+    @staticmethod
+    async def evaluate_rules(db: AsyncSession, sql: str, db_type: Optional[str] = None,
+                             instance_id: Optional[int] = None) -> Dict[str, Any]:
+        """异步版：先按 TTL 重载规则快照再判定（主链路推荐用这个）"""
+        return await evaluate_rules(db, sql, db_type=db_type, instance_id=instance_id)
 
     @staticmethod
     def needs_approval(risk_level: str) -> bool:

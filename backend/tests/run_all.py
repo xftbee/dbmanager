@@ -237,6 +237,14 @@ def build_suites(full: bool) -> List[Dict]:
             "timeout": 300,
         },
         {
+            "name": "sqlrule",
+            "title": "SQL 审核规则（新旧口径对照/绕过/兜底/作用域/ReDoS）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "sql_rule_regression.py")],
+            "needs": [],
+            "timeout": 300,
+        },
+        {
             "name": "m2",
             "title": "健康分分母 + 规则模板（覆盖度/磁盘口径/幂等）",
             "layer": "L2",

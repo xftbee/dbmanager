@@ -55,6 +55,8 @@ const router = createRouter({
         // 表结构对比 / 数据字典
         { path: 'schema-diff', name: 'SchemaDiff', component: () => import('../views/schema/SchemaDiffView.vue') },
         { path: 'data-dictionary', name: 'DataDictionary', component: () => import('../views/schema/DataDictionaryView.vue') },
+        // SQL 审核规则（可配的拦截口径）
+        { path: 'sql-rules', name: 'SqlRules', component: () => import('../views/rules/SqlRuleView.vue') },
       ]
     },
     { path: '/:pathMatch(.*)*', redirect: '/' }

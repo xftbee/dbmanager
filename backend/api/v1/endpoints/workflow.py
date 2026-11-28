@@ -15,16 +15,32 @@ router = APIRouter(prefix="/workflow", tags=["SQL工单审批"])
 async def analyze_sql(
     body: dict,
     current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
-    """分析SQL风险等级（执行前预检）"""
+    """分析SQL风险等级（执行前预检）
+
+    返回的 `hits` 是命中的规则明细，前端可以直接告诉用户「为什么拦你、怎么改」——
+    只说「风险等级 HIGH」的拦截提示，用户下一条还是同样的 SQL。
+    """
     sql = body.get("sql", "")
     if not sql:
         raise HTTPException(status_code=400, detail="SQL不能为空")
-    analysis = WorkflowService.analyze_sql(sql)
+    instance_id = body.get("instance_id")
+    db_type = None
+    if instance_id:
+        from models.instance import DbInstance
+        inst = (await db.execute(select(DbInstance).where(DbInstance.id == instance_id))).scalar_one_or_none()
+        db_type = getattr(inst, "db_type", None)
+    analysis = await WorkflowService.evaluate_rules(
+        db, sql, db_type=db_type, instance_id=instance_id)
     return {
         "sql_type": analysis["sql_type"],
         "risk_level": analysis["risk_level"],
-        "needs_approval": WorkflowService.needs_approval(analysis["risk_level"]),
+        "action": analysis["action"],
+        "needs_approval": analysis["needs_approval"],
+        "blocked": analysis["blocked"],
+        "hits": analysis["hits"],
+        "fallback_used": analysis["fallback_used"],
         "message": _get_risk_message(analysis["risk_level"]),
     }
 

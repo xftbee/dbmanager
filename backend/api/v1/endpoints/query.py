@@ -20,7 +20,8 @@ from services.db_executor import (
 )
 from services.audit_service import AuditService
 from services.favorite_service import FavoriteService
-from services.workflow_service import WorkflowService
+from services.workflow_service import WorkflowService, approval_detail
+from services.sql_rule_service import bump_hits
 from services.masking_service import MaskingService
 from core.security import get_current_user
 from core.sql_safety import (
@@ -161,18 +162,28 @@ async def execute_query(
 
     client_ip = request.client.host if request.client else None
 
-    # ── 高危SQL检测 ──────────────────────────────────────────
-    sql_analysis = WorkflowService.analyze_sql(body.sql)
-    if WorkflowService.needs_approval(sql_analysis["risk_level"]):
+    # ── 高危SQL检测（规则可配，见 services/sql_rule_service.py）──────────
+    # 走异步版而不是同步版：异步版会按 TTL 重载规则快照，管理员改完规则不用重启
+    # 就能在查询链路上生效。判定要带上库类型与实例 id，否则按实例/按库类型收敛的
+    # 规则永远命中不了。
+    sql_analysis = await WorkflowService.evaluate_rules(
+        db, body.sql, db_type=getattr(conn, "db_type", None),
+        instance_id=getattr(instance, "id", None),
+    )
+    if sql_analysis["blocked"]:
+        raise HTTPException(
+            status_code=403,
+            detail=approval_detail(sql_analysis, "block"),
+        )
+    if sql_analysis["needs_approval"]:
+        await bump_hits(db, sql_analysis.get("hits", []))
         raise HTTPException(
             status_code=400,
-            detail={
-                "code": "REQUIRES_APPROVAL",
-                "message": f"该SQL为高风险操作（{sql_analysis['sql_type']}），需提交工单审批后执行",
-                "sql_type": sql_analysis["sql_type"],
-                "risk_level": sql_analysis["risk_level"],
-            }
+            detail=approval_detail(sql_analysis, "require_approval"),
         )
+    # 命中但仍放行（warn / pass）的规则也计数：没有命中统计的规则库没人敢清理
+    if sql_analysis.get("hits"):
+        await bump_hits(db, sql_analysis["hits"])
 
     try:
         start_time = time.time()

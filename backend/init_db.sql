@@ -899,4 +899,35 @@ CREATE TABLE `ai_action_verifications` (
   CONSTRAINT `fk_verify_case` FOREIGN KEY (`case_id`) REFERENCES `incident_cases` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='处置后验证（执行后回采同一指标判定效果）';
 
+-- ----------------------------
+-- Table: sql_audit_rules (SQL 审核规则)
+-- ----------------------------
+DROP TABLE IF EXISTS `sql_audit_rules`;
+CREATE TABLE `sql_audit_rules` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `name` VARCHAR(100) NOT NULL COMMENT '规则名称',
+  `code` VARCHAR(64) DEFAULT NULL COMMENT '内置规则标识(builtin.xxx)，自定义规则为空',
+  `enabled` INT NOT NULL DEFAULT 1 COMMENT '是否启用: 0=禁用, 1=启用',
+  `match_type` VARCHAR(20) NOT NULL DEFAULT 'regex' COMMENT '匹配方式: regex/keyword/no_where/any',
+  `pattern` TEXT COMMENT '正则表达式或关键词（no_where/any 可为空）',
+  `applies_to_type` VARCHAR(100) DEFAULT NULL COMMENT '限定语句类型(逗号分隔，空=不限)',
+  `action` VARCHAR(20) NOT NULL DEFAULT 'pass' COMMENT '处置动作: block/require_approval/warn/pass',
+  `severity` VARCHAR(10) NOT NULL DEFAULT 'LOW' COMMENT '严重度: CRITICAL/HIGH/MEDIUM/LOW',
+  `statement_type` VARCHAR(20) DEFAULT NULL COMMENT '命中时归给的语句类型，空则沿用代码分类',
+  `scope_type` VARCHAR(20) NOT NULL DEFAULT 'global' COMMENT '作用域: global/db_type/instance',
+  `scope_value` VARCHAR(100) DEFAULT NULL COMMENT '作用域取值：库类型(逗号分隔)或实例ID',
+  `description` TEXT COMMENT '违反了什么',
+  `suggestion` TEXT COMMENT '整改建议',
+  `priority` INT NOT NULL DEFAULT 100 COMMENT '评估优先级(越小越先)',
+  `is_builtin` INT NOT NULL DEFAULT 0 COMMENT '是否内置规则: 1=内置(禁删)',
+  `hit_count` INT NOT NULL DEFAULT 0 COMMENT '累计命中次数',
+  `last_hit_at` DATETIME DEFAULT NULL COMMENT '最近命中时间',
+  `created_by` INT COMMENT '创建人ID',
+  `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  `updated_at` DATETIME DEFAULT NULL ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  UNIQUE KEY `uq_sql_audit_rule_code` (`code`),
+  INDEX `ix_sql_audit_rules_enabled_priority` (`enabled`, `priority`),
+  CONSTRAINT `fk_sql_audit_rules_user` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='SQL 审核规则（执行前拦截/工单/警告）';
+
 SET FOREIGN_KEY_CHECKS = 1;
