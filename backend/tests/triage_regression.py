@@ -195,6 +195,15 @@ async def main_test() -> int:
         ev_lock = await make_event(db, "lock_waits", "C-lock")
         await db.commit()
 
+    # 后台自动初诊 worker 会在事件入库后立刻抢跑，把报告写成 trigger=auto / done；
+    # 而「手动触发」要求该事件还没有成功初诊，于是 C 组第一条就 400。
+    # 这使测试结果取决于后台线程的调度时机 —— 同一份代码连跑两次会一绿一红。
+    # 这里先清掉可能已经生成的自动报告，保证验的是「手动触发链路」本身。
+    async with AsyncSessionLocal() as db:
+        await db.execute(delete(AlertTriageReport)
+                         .where(AlertTriageReport.event_id == ev_lock))
+        await db.commit()
+
     report_id = None
     async with httpx.AsyncClient(
         transport=ASGITransport(app=main.app), base_url="http://t", timeout=180
