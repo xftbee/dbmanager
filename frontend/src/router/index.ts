@@ -52,6 +52,9 @@ const router = createRouter({
         { path: 'aiops/triage', name: 'AIOpsTriage', component: () => import('../views/aiops/TriageView.vue') },
         { path: 'aiops/verifications', name: 'AIOpsVerifications', component: () => import('../views/aiops/VerificationView.vue') },
         { path: 'aiops/metric-catalog', name: 'MetricCatalog', component: () => import('../views/aiops/MetricCatalogView.vue') },
+        // 表结构对比 / 数据字典
+        { path: 'schema-diff', name: 'SchemaDiff', component: () => import('../views/schema/SchemaDiffView.vue') },
+        { path: 'data-dictionary', name: 'DataDictionary', component: () => import('../views/schema/DataDictionaryView.vue') },
       ]
     },
     { path: '/:pathMatch(.*)*', redirect: '/' }

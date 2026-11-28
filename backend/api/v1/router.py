@@ -1,5 +1,5 @@
 from fastapi import APIRouter
-from .endpoints import auth, users, connections, instances, query, audit, permissions, monitor, knowledge, ops, workflow, masking, dashboard, tablespace, lock, scheduler, ai, sensitive_data, backup, alert, aiops, chatops, changes, topology, slo, cases, triage, verifications, metric_catalog, alert_templates
+from .endpoints import auth, users, connections, instances, query, audit, permissions, monitor, knowledge, ops, workflow, masking, dashboard, tablespace, lock, scheduler, ai, sensitive_data, backup, alert, aiops, chatops, changes, topology, slo, cases, triage, verifications, metric_catalog, alert_templates, schema_diff
 
 api_router = APIRouter(prefix="/api/v1")
 
@@ -33,5 +33,6 @@ api_router.include_router(triage.router)      # 告警自动初诊（firing 后�
 api_router.include_router(verifications.router)  # 处置后验证（执行后回采同一指标）
 api_router.include_router(metric_catalog.router)  # 指标目录（分类/覆盖度/云厂商对齐）
 api_router.include_router(alert_templates.router)  # 告警规则模板（按库类型默认规则集）
+api_router.include_router(schema_diff.router)    # 表结构对比 / 数据字典
 
 

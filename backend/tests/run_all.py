@@ -229,6 +229,14 @@ def build_suites(full: bool) -> List[Dict]:
             "timeout": 300,
         },
         {
+            "name": "schema",
+            "title": "表结构对比 / 数据字典（归一化/差异分级/DDL/导出）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "schema_diff_regression.py")],
+            "needs": [],
+            "timeout": 300,
+        },
+        {
             "name": "m2",
             "title": "健康分分母 + 规则模板（覆盖度/磁盘口径/幂等）",
             "layer": "L2",
