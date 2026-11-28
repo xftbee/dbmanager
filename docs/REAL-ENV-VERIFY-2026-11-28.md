@@ -11,14 +11,19 @@
 
 | 库 | 版本 | 端口 | 结果 |
 |---|---|---:|---|
-| MySQL | 8.0.42 | 3306 | ✅ 验证 |
+| MySQL（主） | 8.0.42 | 3306 | ✅ 验证 |
+| MySQL（从，复制） | 8.0.42 | 3307 | ✅ 第二轮验证（`repl_thread_up` / 延迟） |
 | PostgreSQL | 18.7 | 5432 | ✅ 验证 |
 | Redis | 7.4.1 | 6379 | ✅ 验证 |
 | MongoDB | 8.0.9 | 27017 | ✅ 验证（修驱动后） |
 | TiDB | 8.5.8 | 4000 | ✅ 验证（原实现大面积失效） |
 | OceanBase CE | 4.4.2.1 | 2881 | ✅ 验证（原实现大面积失效） |
-| DM8 | 社区镜像 | 5236 | ⚠️ **端口未开放，未验证** |
-| ClickHouse / StarRocks / Doris / Oracle | — | — | 该环境未部署，未验证 |
+| Oracle | 19.3.0.0 | 1521 | ✅ 第二轮验证（原实现 11 项采不到） |
+| DM8 | 社区镜像 V8 | 5236 | ✅ 第二轮验证（就地编译 `dmPython`，原实现 19 项全丢） |
+| ClickHouse / StarRocks / Doris | — | — | 该环境未部署，未验证 |
+
+第一轮（上午，6 个库）用 `tests/real_env_verify.py`；第二轮（下午，Oracle /
+MySQL 从库 / DM8）见第六节，其中 DM8 走 `tests/real_env_verify_dm8.py`。
 
 复跑方式（凭据只走环境变量，不落仓库）：
 
@@ -26,6 +31,20 @@
 export DBM_REAL_ENVS='{"mysql":{"host":"...","port":3306,"username":"root","password":"***","database":"labdb"}, ...}'
 ./venv/bin/python tests/real_env_verify.py            # 全部
 ./venv/bin/python tests/real_env_verify.py tidb redis # 指定库
+```
+
+同一个 `db_type` 要验多台（主库 / 从库）时，在配置里加 `"db_type"` 覆盖路由：
+
+```bash
+export DBM_REAL_ENVS='{"mysql-slave":{"db_type":"mysql","host":"...","port":3307,...}}'
+./venv/bin/python tests/real_env_verify.py mysql-slave
+```
+
+DM8 单独跑（`dmPython` 需就地编译，见第五节）：
+
+```bash
+export DBM_DM_HOST=... DBM_DM_PORT=5236 DBM_DM_USER=labuser DBM_DM_PASSWORD='***'
+./venv/bin/python tests/real_env_verify_dm8.py
 ```
 
 退出码 1 的条件是「声明了却采不到，且既不在 `_CONDITIONAL` 也不在 `KNOWN_GAPS`」——
@@ -41,6 +60,9 @@ export DBM_REAL_ENVS='{"mysql":{"host":"...","port":3306,"username":"root","pass
 | MongoDB | 24 | 24 / 24（100%） | 22 | 单节点无 oplog（2） |
 | TiDB | 19 | 19 / 33（57.6%） | 16 | 条件性 3 项；14 项进 `KNOWN_GAPS` |
 | OceanBase | 19 | 19 / 37（51.4%） | 11 | 需 sys 租户 / sql_audit（7）；18 项进 `KNOWN_GAPS` |
+| Oracle 19c | 38 | 38 / 38（100%） | 32 | 无 DG（2）+ PDB 无 SYSMETRIC/RESOURCE_LIMIT/UNDO 行（3）+ 无阻塞（1） |
+| MySQL 主从（从库） | 48 | 48 / 48（100%） | 47 | 非同机磁盘（1） |
+| DM8 | 19 | 19 / 20（95%） | 18 | 无排序样本（1）；复制延迟进 `KNOWN_GAPS` |
 
 > **「能力覆盖」不等于「本次实采」**。`coverage()` 是静态能力口径（按 `EMITS` 算），
 > 条件性缺失（无从库、无慢查询样本、需 sys 租户）会让两者差一截。M7 当时报
@@ -150,14 +172,177 @@ MariaDB 不受影响。
    `SHOW GLOBAL STATUS` 不支持，TiDB/OB 是支持但只剩个壳 —— 后者更难发现，
    因为语句不报错。
 
-## 五、仍未验证 / 未解决
+## 五、第二轮：Oracle 19c / MySQL 主从 / DM8
+
+第一轮之后环境里补了 Oracle 19c（CDB+PDB）与 MySQL 一主一从，DM8 的 5236 也通了。
+这一轮新增 3 个库、抓到 7 处字段名/口径错误，全部是离线回归测不出来的。
+
+### 1. Oracle：11 项「声明了却采不到」，覆盖率却报 100%
+
+初跑 `real_env_verify.py oracle`：
+
+```
+实采 26 条 / 26 个指标名（声明 38）
+✗ 声明了却采不到（且未解释）: ['dbm_cache_used_bytes', 'dbm_connections_max_used',
+  'dbm_lock_wait_avg_seconds', 'dbm_lock_wait_seconds_total', 'dbm_ora_aas',
+  'dbm_ora_dg_transport_lag_seconds', 'dbm_ora_instance_open', 'dbm_ora_max_block_seconds',
+  'dbm_ora_process_usage_pct', 'dbm_ora_undo_used_pct', 'dbm_uptime_seconds']
+能力覆盖: 38/38 = 100.0%
+```
+
+逐条查下去是四个独立原因：
+
+**(1) `V$INSTANCE` 在 19c 的 PDB 里没有 `OPEN_MODE` 列**
+
+```sql
+select open_mode from v$instance;
+-- ORA-00904: "OPEN_MODE": invalid identifier
+```
+
+原代码把 `status, open_mode, uptime` 写在一条 SQL 里，一个列名错 → **整条失败**，
+连本来能拿到的 `STATUS` 和 uptime 一起没了。修：`v$instance` 只取 `status` 与
+`SYSDATE - startup_time`，`open_mode` 单独从 `v$database` 取（那里一定是 `READ WRITE`）。
+
+**(2) `V$SGASTAT` 的列是 `BYTES`，不是 `VALUE`**
+
+```sql
+select value from v$sgastat where pool is null and name = 'buffer_cache';
+-- ORA-00904: "VALUE": invalid identifier
+select bytes from v$sgastat where pool is null and name = 'buffer_cache';
+-- buffer_cache  717225984
+```
+
+**(3) 19c 没有 `enqueue time` 这个统计项**
+
+真机 `V$SYSSTAT` 里只有 `enqueue requests/waits/deadlocks/conversions/releases/timeouts`，
+**没有累计等待时间**；`V$SYSTEM_EVENT` 里也没有独立的 `enqueue` 事件行。Oracle 自己把
+enqueue 等待归在 `wait_class='Concurrency'` 下：
+
+```sql
+select sum(total_waits), sum(time_waited_micro) from v$system_event where wait_class='Concurrency';
+-- 459  828214   → 0.828s，平均 1.8ms
+```
+
+修：锁等待改从 `V$SYSTEM_EVENT` 的 `Concurrency` 类取，`time_waited_micro / 1e6`。
+
+**(4) DB CPU 占比的降级公式算的是另一个量**
+
+原降级用 `CPU used by this session / DB time`。前者是**本采集会话**的 CPU
+（单位 1/100 秒），后者是**实例级** DB time（微秒）—— 既不是同一时间窗，
+量纲也差 10000 倍，再被 `_pct()` 的 `min(..., 100)` 一截，稳定输出 **100%**：
+
+```
+dbm_ora_db_cpu_pct   100.0000  %
+```
+
+这比缺失更糟：曲线恒定在 100%，告警天天响、值班的人很快学会忽略它。
+修：用 `V$SYS_TIME_MODEL` 的 `DB CPU / DB time`（两者同为微秒，AWR 就是这个口径），
+真机实测 68.36%。
+
+**(5) 磁盘使用率的分母是 autoextend 上限，不是已分配空间**
+
+`DBA_TABLESPACE_USAGE_METRICS.TABLESPACE_SIZE` 是表空间**能涨到的上限**：
+真机上 4 个表空间各 32GB、合计 128GB，而 `DBA_DATA_FILES` 实际只分配了 715MB。
+拿前者当分母算出 `0.45%` —— 图上永远是绿的。修：分母改用 `SUM(dba_data_files.bytes)`，
+同一份数据算出 **81.7%**。`dbm_ora_tablespace_max_used_pct` 保留 Oracle 自己的
+`used_percent`（按上限算，用于「某个表空间会不会撑爆 autoextend」），两个口径分开写在 note 里。
+
+**(6) PDB 里 `V$RESOURCE_LIMIT` 返回 0 行**（不报错，所以更难发现）→
+`dbm_ora_process_usage_pct` 缺。修：进程数降级取 `V$PROCESS` 现数 + `V$PARAMETER.processes`，
+实测 78/300 = 25.67%。
+
+修复后：26 → **32 项**，其余 6 项都有条件性解释（无 DG、无阻塞、PDB 无
+`V$SYSMETRIC`/`V$RESOURCE_LIMIT`/UNDO 行）。
+
+### 2. MySQL 主从：一套 48 项指标全部命中，零缺陷
+
+从库（3307，`read_only=ON`，`server-id=2`）跑同一份 `MySQLAdapter`，47/48 项采到，
+唯一缺的是 `dbm_disk_used_pct`（只在与 exporter 同机时输出）。
+
+复制相关的三项都对：
+
+```
+dbm_repl_thread_up{thread=io}      1.0000  bool
+dbm_repl_thread_up{thread=sql}     1.0000  bool
+dbm_replication_delay_seconds      0.0000  s
+```
+
+这一项验证了第一轮修的那个问题确实有效：8.0.42 上 `SHOW SLAVE STATUS` 已被弃用，
+现在优先走 `SHOW REPLICA STATUS`（列名 `Replica_IO_Running`），从库上回来的
+线程状态是 1/1 而不是「查不到就不输出」。
+
+主库（3306）同跑：44/48，缺的 4 项是「无从库」+「无样本」，属条件性。
+
+### 3. DM8：19 项里 18 项原本会全丢，因为三个字段名都写错了
+
+`dmPython` 不在 PyPI，PyPI 上搜不到、`pip install` 直接失败。做法是拿 DM 安装包
+自带的 C 源码在**能连到库的机器上**就地编译：
+
+```bash
+docker cp dblab-dameng:/dm8/include                 /tmp/dm8c/include
+docker cp dblab-dameng:/dm8/bin                     /tmp/dm8c/bin
+docker cp dblab-dameng:/dm8/drivers/python/dmPython /tmp/dmPython
+cd /tmp/dmPython && DM_HOME=/tmp/dm8c python3 setup.py build_ext --inplace
+```
+
+编译只差 `Python.h`（`python36-devel`，宿主已装）；跑的时候要 `LD_LIBRARY_PATH=$DM_HOME/bin`，
+否则 `libdmdpi.so` 找不到。验证脚本 `tests/real_env_verify_dm8.py` **不允许跳过**：
+驱动不可用直接红，避免「跳过 = 通过」。
+
+抓到的问题：
+
+| # | 原写法 | 真机 | 后果 |
+|---|---|---|---|
+| 1 | `select STATUS from V$INSTANCE` | `[-2111] Invalid column name [STATUS]`，实际列名是 **`STATUS$`** | `dbm_dm_instance_ok` + `dbm_uptime_seconds` 全丢 |
+| 2 | `from V$SESSION` | `[-2106] Invalid table or view name`，实际是 **`V$SESSIONS`**（复数），且无 `STATUS` 列、活跃判定用 `STATE='ACTIVE'`、运行态在 `RUN_STATUS` | 连接数 / 活跃 / 等待全丢 |
+| 3 | `select STAT_NAME, STAT_VAL from V$SYSSTAT` | 列是 **`NAME` + `STAT_VAL`**；回落分支的 `NAME/VALUE` 也不存在 | questions / commit / rollback / 命中率 / 全表扫描 / 排序占比全丢 |
+| 4 | 统计项名 `enqueue time` / `execute count` / `logical reads` | DM 自己一套：`sql executed count`、`logic read count`、`transaction commit count`、`transaction deadlock count`、`multi-way sort count` | 别名全不匹配，静默 None |
+| 5 | `V$DATABASE.LOG_MODE` | 只有 `ARCH_MODE`（`'Y'`/`'N'`） | 回落分支必然失败（无害，但说明名称是照 Oracle 抄的） |
+
+第 4 条值得单独说：DM 的排序没有「磁盘排序次数」这一项，只有
+`optimized sort count` / `one-way sort count` / `multi-way sort count`。
+分母必须是三者之和 —— 只拿 `multi-way` 当分母会恒等于 100%。
+
+修复后真机实采 18/19：
+
+```
+dbm_uptime_seconds         6,284.0 s       (12:13 启动，13:57 采集)
+dbm_questions_total        3,000.0 count   (sql executed count)
+dbm_commit_total              56.0 count
+dbm_rollback_ratio          0.0968 ratio   (6/(56+6))
+dbm_cache_hit_ratio         0.9974 ratio   (1 - 10460/3954660)
+dbm_disk_used_bytes   36,675,584.0 bytes   (621MB 分配 - 587MB 空闲)
+dbm_disk_used_pct            5.83 %
+dbm_dm_tablespace_max_used_pct 32.98 %
+dbm_dm_instance_ok           1.0000 bool   (STATUS$='OPEN')
+dbm_dm_arch_mode_on          1.0000 bool   (ARCH_MODE='Y')
+```
+
+唯一没采到的 `dbm_sort_disk_pct`：实例还没发生过排序，分子分母都是 0，
+比例无定义 —— 不补 0。
+
+### 4. 对回归的连带修改
+
+真机结论变了，离线断言必须跟着改，而且是**改成真机算出来的值**，不是改回让它变绿：
+
+- `oracle_regression.py`：假游标按真机形态重建（`v$instance` 去掉 `open_mode`、
+  新增 `v$database`/`v$system_event`/`v$sys_time_model`/`dba_data_files`、
+  `v$sgastat` 用 `bytes`）；锁等待断言从 `12345cs` 改为
+  `Concurrency 123.45e6µs`；新增「`V$RESOURCE_LIMIT` 空 → 用 `V$PROCESS` 降级」。
+- `m6_regression.py`：DM8 假游标改成真机形态（`STATUS$` / `V$SESSIONS` /
+  `NAME+STAT_VAL` / DM 的统计项名），老形态留作降级用例。
+
+## 六、仍未验证 / 未解决
 
 | 项 | 状态 | 需要的条件 |
 |---|---|---|
-| DM8 全量指标 | 未验证 | 5236 未开放；且 `dmPython` 不在 PyPI，需从达梦安装包取 |
-| ClickHouse / StarRocks / Doris / Oracle | 未验证 | 该环境未部署 |
-| MySQL 主从复制 | 未验证 | 需一主一从；当前是单机，`repl_thread_up` 走不到 |
+| ClickHouse / StarRocks / Doris | 未验证 | 该环境未部署 |
+| MySQL 主从**延迟 > 0** | 代码就绪，未出数 | 当前延迟恒 0，`dbm_replication_delay_seconds` 只验到「输出 0」这一条路径 |
+| Oracle DataGuard | 代码就绪，未出数 | 需一主一备；当前单实例，`dbm_ora_dg_transport_lag_seconds` 走不到 |
+| Oracle RAC / CDB 级指标 | 代码就绪，未出数 | 需 CDB 级或 DBA 账号；PDB + 普通账号下 `V$SYSMETRIC`、`V$RESOURCE_LIMIT`、UNDO 行都拿不到 |
 | TiDB 慢查询 / Cop 等待 | 代码就绪，未出数 | 需制造 >1s 的慢 SQL 才能在窗口内取到样本 |
 | OB `sql_audit` 相关 3 项 | 代码就绪，未出数 | 需 `ob_enable_sql_audit=1` 且产生流量 |
 | OB 服务器级指标（server_down / 磁盘水位） | 代码就绪，未出数 | 需 sys 租户凭据（`root@sys`） |
 | TiDB `dbm_questions_total` 等 14 项 | 已判为缺口 | 无 SQL 层累计计数源；只能用 Prometheus 侧的 `tidb_server_*`，属另一条数据通路 |
+| DM8 复制延迟 | 已判为缺口 | DM 主备走 DMHS/数据守护，SQL 层没有等价视图 |
+| DM8 的 `dbm_sort_disk_pct` | 条件性 | 需实例上发生过排序（含落盘）才有分母 |

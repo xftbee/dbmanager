@@ -69,6 +69,15 @@ _CONDITIONAL = {
     "dbm_ob_queue_time_avg_seconds",  # 同上
     "dbm_tidb_ddl_job_max_age_seconds",        # 无积压时为 NULL
     "dbm_tidb_coprocessor_wait_avg_seconds",   # 无慢查询样本
+    # Oracle：只有 DataGuard 部署才有 V$DATAGUARD_STATS 行；
+    # 没有阻塞会话时 max_block 本来就该是 0，adapter 不输出（与「查不到」区分）
+    "dbm_ora_dg_transport_lag_seconds",
+    "dbm_ora_max_block_seconds",
+    # Oracle PDB + 非 DBA 账号：V$SYSMETRIC / V$RESOURCE_LIMIT 返回 0 行（不报错），
+    # 三项都有实现，只是这个部署形态给不出数据
+    "dbm_ora_aas",
+    "dbm_connections_max_used",
+    "dbm_ora_undo_used_pct",
     # OB 4.x 的 information_schema.TABLES 不填 data_length/index_length，
     # 有表时算出 0 不可信，adapter 会跳过（见 _collect_capacity）
     "dbm_disk_used_bytes",
@@ -81,13 +90,13 @@ _RATIO_OVER_1 = {"dbm_redis_mem_fragmentation_ratio"}
 class _Inst:
     """最小实例对象：adapter 只读这几个字段。"""
 
-    def __init__(self, db_type: str, cfg: Dict[str, Any]) -> None:
+    def __init__(self, label: str, db_type: str, cfg: Dict[str, Any]) -> None:
         self.db_type = db_type
         self.host = cfg.get("host")
         self.port = cfg.get("port")
         self.username = cfg.get("username")
         self.database = cfg.get("database")
-        self.name = f"real-{db_type}"
+        self.name = f"real-{label}"
 
 
 def _anomaly(name: str, value: float) -> str:
@@ -104,21 +113,24 @@ def _anomaly(name: str, value: float) -> str:
     return ""
 
 
-async def check_one(db_type: str, cfg: Dict[str, Any]) -> Tuple[int, List[str]]:
+async def check_one(label: str, cfg: Dict[str, Any]) -> Tuple[int, List[str]]:
+    #: label 是环境变量里的键，db_type 决定路由。同一个 db_type 可以有多个实例
+    #: （主库 / 从库），此时用 `"db_type": "mysql"` 显式指定，而不是复制一份 adapter。
+    db_type = cfg.get("db_type") or label
     cls = adapter_for(db_type)
-    print(f"\n{'=' * 76}\n{db_type}  adapter={cls.__name__ if cls else None}")
+    print(f"\n{'=' * 76}\n{label}  db_type={db_type}  adapter={cls.__name__ if cls else None}")
     if cls is None:
         print("  ⊘ 未路由到 adapter（驱动缺失或未接入），跳过")
         return 0, []
 
-    inst = _Inst(db_type, cfg)
+    inst = _Inst(label, db_type, cfg)
     try:
         values = await cls.collect(inst, cfg.get("password") or "",
-                                   instance_id=hash(db_type) & 0xFFFF, disk_ttl=0)
+                                   instance_id=abs(hash(label)) & 0xFFFF, disk_ttl=0)
     except Exception as e:  # noqa: BLE001
         print(f"  ✗ collect 抛出 {type(e).__name__}: {e}")
         traceback.print_exc()
-        return 1, [f"{db_type}: collect 异常 {type(e).__name__}"]
+        return 1, [f"{label}: collect 异常 {type(e).__name__}"]
 
     emitted = {k if isinstance(k, str) else k[0] for k in values}
     declared = set(cls.EMITS)
@@ -129,12 +141,12 @@ async def check_one(db_type: str, cfg: Dict[str, Any]) -> Tuple[int, List[str]]:
     print(f"  实采 {len(values)} 条 / {len(emitted)} 个指标名（声明 {len(declared)}）")
     if undeclared:
         print(f"  ✗ 输出未在 EMITS 里声明: {sorted(undeclared)}")
-        problems.append(f"{db_type}: 未声明输出 {sorted(undeclared)}")
+        problems.append(f"{label}: 未声明输出 {sorted(undeclared)}")
 
     unexplained = sorted(missing - _CONDITIONAL - set(getattr(cls, "KNOWN_GAPS", ())))
     if unexplained:
         print(f"  ✗ 声明了却采不到（且未解释）: {unexplained}")
-        problems.append(f"{db_type}: 无解释缺失 {unexplained}")
+        problems.append(f"{label}: 无解释缺失 {unexplained}")
     explained = sorted(missing - set(unexplained))
     if explained:
         print(f"  · 本次未采到（条件性 / 已知缺口）: {explained}")
@@ -145,7 +157,7 @@ async def check_one(db_type: str, cfg: Dict[str, Any]) -> Tuple[int, List[str]]:
         tag = ",".join(f"{a}={b}" for a, b in labels.items())
         flag = _anomaly(name, values[key])
         if flag:
-            problems.append(f"{db_type}: {name} {flag}")
+            problems.append(f"{label}: {name} {flag}")
         print(f"    {name}{('{' + tag + '}') if tag else '':38s} "
               f"{values[key]:>18,.4f}  {spec.unit if spec else '?':6s}{'  ← ' + flag if flag else ''}")
 
@@ -170,8 +182,8 @@ async def main() -> int:
 
     failed = 0
     problems: List[str] = []
-    for db_type in targets:
-        rc, items = await check_one(db_type, envs[db_type])
+    for label in targets:
+        rc, items = await check_one(label, envs[label])
         failed += rc
         problems.extend(items)
 

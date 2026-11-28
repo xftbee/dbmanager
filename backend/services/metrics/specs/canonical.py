@@ -523,6 +523,9 @@ CANONICAL_METRICS = (
         derived=True,
         cloud_name="磁盘使用率",
         note="与 dbm_disk_used_bytes（数据量绝对值）是两个口径，健康分必须用这个。"
-             "远程实例采不到 data_dir 的磁盘总量，不输出 —— 不猜",
+             "远程实例采不到 data_dir 的磁盘总量，不输出 —— 不猜。"
+             "Oracle 的分母是 SUM(dba_data_files.bytes)（实际已分配），"
+             "不是 dba_tablespace_usage_metrics.tablespace_size（autoextend 上限）："
+             "真机上后者是前者的 180 倍，用它算会得到 0.45% 的假绿",
     ),
 )

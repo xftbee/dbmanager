@@ -172,8 +172,19 @@ class OracleAdapter(BaseAdapter):
         "dbm_ora_outstanding_alerts",
     )
 
-    #: 标准层里语义上适用 Oracle 的 21 项**全部已实现**，所以缺口为空。
-    #: 保留这个字段是为了让 `coverage().missing` 的断言在所有库上写法一致。
+    #: 缺口为空 —— 但**不等于每项都能在每台实例上采到**。
+    #:
+    #: 这里只记「代码没实现」的项。2026-11-28 在 19.3 的 PDB 上真机跑，
+    #: 有三项代码是好的、当前实例给不出数据，它们属于「条件性缺失」而不是缺口：
+    #:   - `dbm_ora_aas`：`V$SYSMETRIC` 在 PDB + 非 DBA 账号下返回 0 行（不报错），
+    #:     AAS 需要两次采样折算，单次采集拿不到，宁可不输出也不给错口径；
+    #:   - `dbm_connections_max_used`：来源 `V$RESOURCE_LIMIT.max_utilization`，
+    #:     该视图在 PDB 里 0 行，CDB 或具 DBA 权限时正常；
+    #:   - `dbm_ora_undo_used_pct`：UNDO 表空间归 CDB 管理，PDB 的
+    #:     `DBA_TABLESPACE_USAGE_METRICS` 里没有 UNDO 行。
+    #: 把它们写进 KNOWN_GAPS 会让「能力覆盖率」从 100% 掉到 92%，但那是在
+    #: 谎报能力 —— 实现是有的，只是这台实例不给。两种情况分开记，
+    #: 详见 docs/REAL-ENV-VERIFY-2026-11-28.md 的「能力口径 vs 实采口径」。
     KNOWN_GAPS: Tuple[str, ...] = ()
 
     @classmethod
@@ -213,6 +224,7 @@ def _collect_with_cursor(cur: Any, instance_id: int = 0,
     _collect_limits(cur, values, params)
     stats = _fetch_sysstat(cur)
     _collect_stats(values, stats, params)
+    _collect_lock_wait(cur, values)
     _collect_sysmetric(cur, values, stats)
     _collect_memory(cur, values)
     _collect_tablespace(cur, values, instance_id, disk_ttl)
@@ -263,10 +275,16 @@ def _collect_instance(cur: Any, values: Dict[SeriesKey, float]) -> None:
     `startup_time` 是**服务器时区**的时间，用本机当前时间去减，
     在跨时区（或容器里 UTC、库在东八区）的部署上会得到负数或少 8 小时。
     `SYSDATE - startup_time` 在库内相减，永远是同一时钟。
+
+    **`V$INSTANCE` 不一定有 `OPEN_MODE` 列**。19c 的 PDB 里
+    `select open_mode from v$instance` 直接报 `ORA-00904: "OPEN_MODE":
+    invalid identifier`（2026-11-28 真机），整条 SQL 失败会连带把 uptime 一起
+    拖没。open_mode 改从 `V$DATABASE` 取（那里一定有，值是 `READ WRITE`），
+    并且单独查询、单独失败；`V$INSTANCE.STATUS` 才是判定实例是否 OPEN 的依据。
     """
     rows = _try_q(
         cur,
-        "SELECT status, open_mode, (SYSDATE - startup_time) * 86400 AS uptime_seconds "
+        "SELECT status, (SYSDATE - startup_time) * 86400 AS uptime_seconds "
         "FROM v$instance",
     )
     if not rows:
@@ -278,6 +296,14 @@ def _collect_instance(cur: Any, values: Dict[SeriesKey, float]) -> None:
     status = str(row.get("status") or "").upper()
     if status:
         values["dbm_ora_instance_open"] = 1.0 if status == "OPEN" else 0.0
+
+    # 只读备库也会 STATUS='OPEN'，但 OPEN_MODE='READ ONLY' 才对得上「不可写」。
+    # 这个指标名表达的是「实例开着」，所以以 STATUS 为准；OPEN_MODE 用于补充：
+    # 读不到不改变结论，只记 debug。
+    db = _try_q(cur, "SELECT open_mode FROM v$database")
+    mode = str(db[0].get("open_mode") or "").upper() if db else ""
+    if mode.startswith("MOUNTED"):
+        values["dbm_ora_instance_open"] = 0.0
 
 
 # ── V$SESSION：连接数 / 活跃数 / 阻塞链 ─────────────────────────────────
@@ -358,8 +384,15 @@ def _collect_limits(cur: Any, values: Dict[SeriesKey, float], params: Dict[str, 
 
     proc = limits.get("processes", {})
     p_limit = proc.get("limit") or params.get("processes")
-    if proc.get("current") is not None and p_limit:
-        pct = _pct(proc["current"], p_limit)
+    current = proc.get("current")
+    if current is None:
+        # 19c 的 PDB 里 `V$RESOURCE_LIMIT` 可能一行都不返回（真机实测 0 行，
+        # 不报错），此时进程数改用 V$PROCESS 现数，上限仍取 V$PARAMETER.processes。
+        # 少了这一层降级，`process_usage_pct` 在 PDB 上永远不出现。
+        prows = _try_q(cur, "SELECT COUNT(*) AS cnt FROM v$process")
+        current = _flt(prows[0].get("cnt")) if prows else None
+    if current is not None and p_limit:
+        pct = _pct(current, p_limit)
         if pct is not None:
             values["dbm_ora_process_usage_pct"] = pct
 
@@ -441,12 +474,6 @@ def _collect_stats(values: Dict[SeriesKey, float], stats: Dict[str, float],
     deadlocks = s("enqueue deadlocks")
     if deadlocks is not None:
         values["dbm_deadlocks_total"] = deadlocks
-    enq_time_cs = s("enqueue time")
-    enq_waits = s("enqueue waits")
-    if enq_time_cs is not None:
-        values["dbm_lock_wait_seconds_total"] = round(enq_time_cs / 100.0, 3)
-        if enq_waits:
-            values["dbm_lock_wait_avg_seconds"] = round(enq_time_cs / 100.0 / enq_waits, 4)
 
     # 解析
     hard = s("parse count (hard)")
@@ -475,6 +502,34 @@ def _collect_stats(values: Dict[SeriesKey, float], stats: Dict[str, float],
         pct = _pct(open_cur, limit)
         if pct is not None:
             values["dbm_ora_open_cursors_used_pct"] = pct
+
+
+# ── 锁等待：V$SYSTEM_EVENT 的 Concurrency 等待类 ────────────────────────
+def _collect_lock_wait(cur: Any, values: Dict[SeriesKey, float]) -> None:
+    """锁等待时间来自 `V$SYSTEM_EVENT` 的 `Concurrency` 等待类。
+
+    原先读 `V$SYSSTAT` 的 `enqueue time` —— **19c 没有这个统计项**
+    （真机：只有 `enqueue requests/waits/deadlocks/conversions/releases/timeouts`，
+    没有累计时间；`V$SYSTEM_EVENT` 里也没有独立的 `enqueue` 事件行）。
+    Oracle 自己把 enqueue 等待归在 `wait_class='Concurrency'` 之下，
+    `time_waited_micro` 是微秒，除以 1e6 才是秒。
+    """
+    rows = _try_q(
+        cur,
+        "SELECT SUM(total_waits) AS waits, SUM(time_waited_micro) AS micro "
+        "FROM v$system_event WHERE wait_class = 'Concurrency'",
+    )
+    if not rows:
+        return
+    row = rows[0]
+    micro = _flt(row.get("micro"))
+    waits = _flt(row.get("waits"))
+    if micro is None:
+        return
+    seconds = round(micro / 1e6, 3)
+    values["dbm_lock_wait_seconds_total"] = seconds
+    if waits:
+        values["dbm_lock_wait_avg_seconds"] = round(seconds / waits, 6)
 
 
 # ── V$SYSMETRIC：AAS / CPU 占比 / 命中率（读不到时降级） ────────────────
@@ -510,15 +565,27 @@ def _collect_sysmetric(cur: Any, values: Dict[SeriesKey, float],
         if ratio is not None:
             values["dbm_cache_hit_ratio"] = round(max(0.0, 1.0 - ratio), 4)
 
-    # 降级：DB CPU 占比 = CPU used by this session / DB time
-    # 单位不同 —— CPU used 是 1/100 秒，DB time 是微秒，相差 10000 倍
+    # 降级：DB CPU 占比 = DB CPU / DB time，两者都从 V$SYS_TIME_MODEL 取。
+    #
+    # 不能用 `CPU used by this session`：那是**本采集会话**的 CPU（单位 1/100 秒），
+    # 除以实例级 DB time 得到的既不是比例也不是同一时间窗。真机上这么算会稳定
+    # 得到「100%」（被 _pct 的 min 截断），告警天天响、曲线恒定 —— 比缺失更糟。
+    # V$SYS_TIME_MODEL 的 'DB time' / 'DB CPU' 同为微秒，是 AWR 里的标准口径。
     if "dbm_ora_db_cpu_pct" not in values:
-        cpu_cs = stats.get("cpu used by this session")
-        db_time_us = stats.get("db time")
-        if cpu_cs is not None and db_time_us:
-            pct = _pct(cpu_cs * 10000.0, db_time_us)
-            if pct is not None:
-                values["dbm_ora_db_cpu_pct"] = pct
+        rows = _try_q(
+            cur,
+            "SELECT stat_name, value FROM v$sys_time_model "
+            "WHERE stat_name IN ('DB time','DB CPU')",
+        )
+        tm: Dict[str, float] = {}
+        for row in rows or ():
+            name = str(row.get("stat_name") or "").strip().lower()
+            val = _flt(row.get("value"))
+            if name and val is not None:
+                tm[name] = val
+        pct = _pct(tm.get("db cpu"), tm.get("db time"))
+        if pct is not None:
+            values["dbm_ora_db_cpu_pct"] = pct
 
     if not seen:
         logger.debug("Oracle V$SYSMETRIC 不可读，AAS 本周期不输出（需两次采样才能折算）")
@@ -536,8 +603,12 @@ def _collect_memory(cur: Any, values: Dict[SeriesKey, float]) -> None:
         values["dbm_ora_sga_bytes"] = total
 
     # buffer cache 只算数据缓冲那一段（pool IS NULL 排除 shared pool 的子分配）
-    bc = _try_q(cur, "SELECT value FROM v$sgastat WHERE pool IS NULL AND name = 'buffer_cache'")
-    bc_val = _flt(bc[0].get("value")) if bc else None
+    # 列名是 **BYTES**，不是 VALUE（真机：`select value from v$sgastat` →
+    # ORA-00904: "VALUE": invalid identifier，整条失败 = 缓存大小永久缺失）
+    bc = _try_q(cur, "SELECT bytes FROM v$sgastat WHERE pool IS NULL AND name = 'buffer_cache'")
+    if not bc:
+        bc = _try_q(cur, "SELECT value FROM v$sgastat WHERE pool IS NULL AND name = 'buffer_cache'")
+    bc_val = _flt(bc[0].get("bytes") or bc[0].get("value")) if bc else None
     if bc_val:
         values["dbm_cache_used_bytes"] = bc_val
 
@@ -589,7 +660,18 @@ def _collect_tablespace(cur: Any, values: Dict[SeriesKey, float],
             undo_pct = p if undo_pct is None else max(undo_pct, p)
 
     used_bytes = used_blocks * block
-    total_bytes = total_blocks * block
+    # 分母用 **DBA_DATA_FILES 实际已分配的字节**，不用 tablespace_size。
+    #
+    # `DBA_TABLESPACE_USAGE_METRICS.TABLESPACE_SIZE` 是「autoextend 能涨到的
+    # 上限」—— 真机上 SYSTEM/SYSAUX/USERS 各 32GB、合计 128GB，实际只分配了 715MB，
+    # 于是 `used/tablespace_size` 算出 0.45%，图上永远是绿的，盘真满那天也没人知道。
+    # 已分配口径才是 DBA 判断「要不要扩数据文件」的依据。
+    total_bytes = 0.0
+    files = _try_q(cur, "SELECT SUM(bytes) AS total_bytes FROM dba_data_files")
+    if files:
+        total_bytes = _flt(files[0].get("total_bytes")) or 0.0
+    if total_bytes <= 0:
+        total_bytes = total_blocks * block
     if used_bytes > 0 and total_bytes > 0:
         _tablespace_cache[instance_id] = (
             time.time(), used_bytes, total_bytes, round(max_pct, 2), undo_pct,

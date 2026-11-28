@@ -179,8 +179,10 @@ def test_specs() -> None:
 def _base_tables(**over):
     """一套「健康 Oracle」的视图集合，可逐项覆盖。"""
     tables = {
-        "v$instance": _rows({"status": "OPEN", "open_mode": "READ WRITE",
-                             "uptime_seconds": 3600}),
+        # 19c 的 PDB 里 V$INSTANCE **没有 OPEN_MODE 列**（真机 ORA-00904），
+        # open_mode 只能从 V$DATABASE 取 —— 假游标也照这个形态给
+        "v$instance": _rows({"status": "OPEN", "uptime_seconds": 3600}),
+        "v$database": _rows({"open_mode": "READ WRITE"}),
         "v$session": _rows({"total_cnt": 120, "active_cnt": 8,
                             "blocked_cnt": 2, "max_block": 45}),
         "v$resource_limit": _rows(
@@ -203,7 +205,9 @@ def _base_tables(**over):
             {"name": "user commits", "value": 50_000},
             {"name": "user rollbacks", "value": 5_000},
             {"name": "enqueue deadlocks", "value": 3},
-            {"name": "enqueue time", "value": 12_345},      # 1/100 秒
+            # 19c 没有 `enqueue time` 这个统计项（真机只有 requests/waits/
+            # deadlocks/conversions/releases/timeouts），等待时长改从
+            # V$SYSTEM_EVENT 的 Concurrency 类取
             {"name": "enqueue waits", "value": 100},
             {"name": "table scans (long tables)", "value": 800},
             {"name": "sorts (disk)", "value": 20},
@@ -218,12 +222,20 @@ def _base_tables(**over):
             {"name": "CPU used by this session", "value": 4_000},  # 1/100 秒
             {"name": "opened cursors current", "value": 150},
         ),
+        # 锁等待：Concurrency 等待类，time_waited_micro 是微秒
+        "v$system_event": _rows({"waits": 100, "micro": 123_450_000}),
+        # DB CPU 占比的正确口径：DB CPU / DB time，两者都是微秒
+        "v$sys_time_model": _rows(
+            {"stat_name": "DB time", "value": 500_000_000},
+            {"stat_name": "DB CPU", "value": 40_000_000},
+        ),
         "v$sysmetric": _rows(
             {"metric_name": "Average Active Sessions", "value": 3.5},
             {"metric_name": "Database CPU Time Ratio", "value": 92.5},
             {"metric_name": "Buffer Cache Hit Ratio", "value": 99.5},
         ),
-        "v$sgastat": _rows({"value": 5_000_000}),
+        # 列名是 BYTES 不是 VALUE（真机 ORA-00904: "VALUE"）
+        "v$sgastat": _rows({"bytes": 5_000_000}),
         "v$sga": _rows({"name": "Fixed Size", "value": 1_000_000},
                        {"name": "Variable Size", "value": 2_000_000}),
         "v$pgastat": _rows({"value": 12_345_678}),
@@ -236,6 +248,9 @@ def _base_tables(**over):
              "used_space": 95, "tablespace_size": 100},
         ),
         "v$librarycache": _rows({"hits": 9_900, "gets": 10_000}),
+        # 磁盘使用率的分母：实际已分配的数据文件字节（不是 autoextend 上限）
+        "dba_data_files": _rows({"total_bytes": 300 * 8192}),
+        "v$process": _rows({"cnt": 200}),
         "v$dataguard_stats": _rows({"name": "apply lag", "value": "+00 00:00:12"},
                                    {"name": "transport lag", "value": "+00 00:00:05"}),
         "dba_objects": _rows({"cnt": 7}),
@@ -281,8 +296,9 @@ def test_derivation() -> None:
     # 0~1，不乘 100：promql 里已经 `dbm_rollback_ratio * 100`
     near("回滚率 = 5000/55000（0~1）", values.get("dbm_rollback_ratio"), 0.0909, 0.001)
     eq("死锁", values.get("dbm_deadlocks_total"), 3)
-    # enqueue time 单位是 1/100 秒，少除 100 会得到 12345 秒（差 100 倍）
-    near("锁等待时长 = 12345cs → 123.45s", values.get("dbm_lock_wait_seconds_total"), 123.45)
+    # 锁等待来自 V$SYSTEM_EVENT 的 Concurrency 等待类，time_waited_micro 是微秒
+    near("锁等待时长 = Concurrency 123.45e6µs → 123.45s",
+         values.get("dbm_lock_wait_seconds_total"), 123.45)
     near("锁平均等待 = 123.45/100", values.get("dbm_lock_wait_avg_seconds"), 1.2345, 0.001)
     eq("全表扫描", values.get("dbm_full_scan_total"), 800)
     near("磁盘排序占比 = 20/(20+80)", values.get("dbm_sort_disk_pct"), 20.0)
@@ -339,7 +355,7 @@ def test_derivation() -> None:
     v2, _ = _run(tb)
     near("无 SYSMETRIC：命中率从 logical/physical 折算 = 0.99",
          v2.get("dbm_cache_hit_ratio"), 0.99, 0.001)
-    near("无 SYSMETRIC：DB CPU 用 CPU used/DB time 折算 = 8%",
+    near("无 SYSMETRIC：DB CPU 用 V$SYS_TIME_MODEL 折算 = 40e6/500e6 = 8%",
          v2.get("dbm_ora_db_cpu_pct"), 8.0, 0.05)
     check("无 SYSMETRIC：AAS 不输出（单次采样拿不到速率）", "dbm_ora_aas" not in v2)
     eq("无 SYSMETRIC：其余指标照常", len(v2), 37)
@@ -350,7 +366,9 @@ def test_derivation() -> None:
     tb["v$sysstat"] = []
     v3, _ = _run(tb)
     check("无 SYSSTAT：不输出 questions", "dbm_questions_total" not in v3)
-    check("无 SYSSTAT：不输出锁等待时长", "dbm_lock_wait_seconds_total" not in v3)
+    # 锁等待已改从 V$SYSTEM_EVENT 取，不再依赖 V$SYSSTAT
+    eq("无 SYSSTAT：锁等待时长照常（来自 V$SYSTEM_EVENT）",
+       v3.get("dbm_lock_wait_seconds_total"), 123.45)
     check("无 SYSSTAT：会话数照常", v3.get("dbm_connections_current") == 120)
     check("无 SYSSTAT：AAS 照常（来自 SYSMETRIC）", v3.get("dbm_ora_aas") == 3.5)
 
@@ -402,7 +420,10 @@ def test_derivation() -> None:
     v8, _ = _run(tb)
     eq("limit_value=UNLIMITED → 用 sessions 参数 300",
        v8.get("dbm_connections_limit"), 300)
-    check("processes 行缺失 → 不输出进程使用率", "dbm_ora_process_usage_pct" not in v8)
+    # V$RESOURCE_LIMIT 在 PDB 里可能一行都不返回（真机 19c 实测 0 行，不报错），
+    # 此时当前进程数改用 V$PROCESS 现数，上限取 V$PARAMETER.processes
+    near("processes 行缺失 → 用 V$PROCESS 200 / 参数 400 降级",
+         v8.get("dbm_ora_process_usage_pct"), 50.0)
 
     # ── 分母为 0 / 状态异常 ──
     _reset_cache()

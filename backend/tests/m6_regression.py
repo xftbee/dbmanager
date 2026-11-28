@@ -702,20 +702,25 @@ def test_dm8_derivation() -> None:
     now = dt.datetime(2026, 11, 25, 10, 0, 0)   # 2 小时 = 7200s
 
     full = {
-        "V$INSTANCE": [{"STATUS": "OPEN", "START_TIME": start, "NOW_TS": now}],
+        # 2026-11-28 真机形态：状态列是带 $ 的 STATUS$；会话视图是复数
+        # V$SESSIONS；V$SYSSTAT 的列是 NAME / STAT_VAL
+        "V$INSTANCE": [{"STATUS$": "OPEN", "START_TIME": start, "NOW_TS": now}],
         "V$DATABASE": [{"ARCH_MODE": "Y"}],
-        "V$SESSION": [{"TOTAL_SESSIONS": 40, "ACTIVE_SESSIONS": 6, "WAITING_SESSIONS": 2}],
+        "V$SESSIONS": [{"TOTAL_SESSIONS": 40, "ACTIVE_SESSIONS": 6,
+                        "WAITING_SESSIONS": 2}],
         "V$DM_INI": [{"PARA_VALUE": "500"}],
         "V$SYSSTAT": [
-            {"STAT_NAME": "execute count", "STAT_VAL": 1000000},
-            {"STAT_NAME": "user commits", "STAT_VAL": 800},
-            {"STAT_NAME": "user rollbacks", "STAT_VAL": 200},
-            {"STAT_NAME": "deadlocks", "STAT_VAL": 3},
-            {"STAT_NAME": "logical reads", "STAT_VAL": 10000},
-            {"STAT_NAME": "physical reads", "STAT_VAL": 500},
-            {"STAT_NAME": "table scans", "STAT_VAL": 77},
-            {"STAT_NAME": "disk sorts", "STAT_VAL": 30},
-            {"STAT_NAME": "sorts", "STAT_VAL": 300},
+            {"NAME": "sql executed count", "STAT_VAL": 1000000},
+            {"NAME": "transaction commit count", "STAT_VAL": 800},
+            {"NAME": "transaction rollback count", "STAT_VAL": 200},
+            {"NAME": "transaction deadlock count", "STAT_VAL": 3},
+            {"NAME": "logic read count", "STAT_VAL": 10000},
+            {"NAME": "physical read count", "STAT_VAL": 500},
+            {"NAME": "table scan count", "STAT_VAL": 77},
+            # DM 没有「磁盘排序次数」，排序按落盘与否分三类
+            {"NAME": "multi-way sort count", "STAT_VAL": 30},
+            {"NAME": "optimized sort count", "STAT_VAL": 270},
+            {"NAME": "one-way sort count", "STAT_VAL": 0},
         ],
         "V$LOCK": [{"BLOCKED": 4}],
         "DBA_DATA_FILES": [
@@ -753,10 +758,10 @@ def test_dm8_derivation() -> None:
     cur2 = FakeDMCursor({"ALL_TABLES": [{"CNT": 1}]})
     eq("视图全无权限时返回空集（不抛异常）", dm._collect_with_cursor(cur2), {})
 
-    # ② 两种列名：V$SYSSTAT 用 NAME/VALUE、V$SESSION 用 STATUS
+    # ② 老版本形态：V$SYSSTAT 用 STAT_NAME/VALUE、V$SESSION 用 STATUS
     alt = {
         "V$INSTANCE": [{"STATUS": "MOUNT", "START_TIME": start, "NOW_TS": now}],
-        "V$DATABASE": [{"LOG_MODE": "NOARCHIVELOG"}],
+        "V$DATABASE": [{"ARCH_MODE": "N"}],
         "V$SESSION": lambda sql: ([{"TOTAL_SESSIONS": 10, "ACTIVE_SESSIONS": 1}]
                                   if "STATUS = 'ACTIVE'" in sql
                                   else (_ for _ in ()).throw(RuntimeError("no STATE"))),
@@ -775,7 +780,7 @@ def test_dm8_derivation() -> None:
     }
     v2 = dm._collect_with_cursor(FakeDMCursor(alt))
     near("MOUNT 状态 → 0", v2.get("dbm_dm_instance_ok"), 0.0)
-    near("NOARCHIVELOG → 0", v2.get("dbm_dm_arch_mode_on"), 0.0)
+    near("ARCH_MODE=N（未归档）→ 0", v2.get("dbm_dm_arch_mode_on"), 0.0)
     near("STATUS 列降级也能取活跃数", v2.get("dbm_connections_running"), 1)
     near("V$PARAMETER 降级取 MAX_SESSIONS", v2.get("dbm_connections_limit"), 300)
     near("NAME/VALUE 变体 + 大写别名匹配", v2.get("dbm_questions_total"), 42)

@@ -40,11 +40,12 @@ DM8_METRICS = (
         layer="L2",
         unit="bool",
         kind="gauge",
-        help="实例是否处于 OPEN 状态（V$INSTANCE.STATUS = 'OPEN' → 1）",
+        help="实例是否处于 OPEN 状态（V$INSTANCE.STATUS$ = 'OPEN' → 1）",
         db_types=("dm8",),
         native=True,
         note="与 dbm_up 不同：dbm_up 只证明「端口通、能执行 SQL」，"
-             "而实例可能停在 MOUNT 状态（归档恢复未完成），此时能连上但不能读写业务表",
+             "而实例可能停在 MOUNT 状态（归档恢复未完成），此时能连上但不能读写业务表。"
+             "列名带 `$`：DM8 的 V$INSTANCE 用 STATUS$，照 Oracle 写 STATUS 会整条 SQL 失败",
     ),
     MetricSpec(
         name="dbm_dm_arch_mode_on",

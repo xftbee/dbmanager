@@ -195,12 +195,26 @@ def _stat(stats: Dict[str, float], *aliases: str) -> Optional[float]:
 
 
 def _collect_instance(cur: Any, values: Dict[SeriesKey, float]) -> None:
-    rows = _try_q(cur, "SELECT STATUS, START_TIME, SYSDATE AS NOW_TS FROM V$INSTANCE",
-                  "V$INSTANCE")
+    """实例状态与运行时长。
+
+    **DM8 的状态列叫 `STATUS$` 而不是 `STATUS`**（2026-11-28 真机取证：
+    `select STATUS from v$instance` → `[-2111] Invalid column name [STATUS]`）。
+    带 `$` 的列名是 DM 内部字典的原始列，很多文档与 Oracle 兼容说明里没提，
+    照着 Oracle 写就会整条 SQL 失败 —— 失败的代价不只是少一个状态位，
+    uptime 一起没了。所以先试 `STATUS$`，再回落 `STATUS`（老版本 / 兼容视图）。
+    """
+    rows: List[Dict[str, Any]] = []
+    for sql in (
+        "SELECT STATUS$, START_TIME, SYSDATE AS NOW_TS FROM V$INSTANCE",
+        "SELECT STATUS, START_TIME, SYSDATE AS NOW_TS FROM V$INSTANCE",
+    ):
+        rows = _try_q(cur, sql, "V$INSTANCE")
+        if rows:
+            break
     row = _first(rows)
     if not row:
         return
-    status = str(row.get("status") or "").upper()
+    status = str(row.get("status$") or row.get("status") or "").upper()
     if status:
         values["dbm_dm_instance_ok"] = 1.0 if status == "OPEN" else 0.0
     start, now = row.get("start_time"), row.get("now_ts")
@@ -213,10 +227,10 @@ def _collect_instance(cur: Any, values: Dict[SeriesKey, float]) -> None:
     except (TypeError, AttributeError):
         pass
 
+    # V$DATABASE 只有 ARCH_MODE（'Y'/'N'），没有 Oracle 的 LOG_MODE
+    # （真机 `select LOG_MODE from v$database` → Invalid column name）
     arch = _try_q(cur, "SELECT ARCH_MODE FROM V$DATABASE", "V$DATABASE(ARCH_MODE)")
-    if not arch:
-        arch = _try_q(cur, "SELECT LOG_MODE FROM V$DATABASE", "V$DATABASE(LOG_MODE)")
-    raw = str(_first(arch).get("arch_mode") or _first(arch).get("log_mode") or "").upper()
+    raw = str(_first(arch).get("arch_mode") or "").strip().upper()
     if raw:
         values["dbm_dm_arch_mode_on"] = 1.0 if raw in ("Y", "ARCHIVELOG", "1") else 0.0
 
@@ -224,21 +238,30 @@ def _collect_instance(cur: Any, values: Dict[SeriesKey, float]) -> None:
 def _collect_sessions(cur: Any, values: Dict[SeriesKey, float]) -> None:
     """会话数 / 活跃 / 等待。
 
-    Oracle 兼容视图里活跃会话在 `STATUS='ACTIVE'`，DM 自己的文档里是
-    `STATE='ACTIVE'`。两种都试，先试能一次拿全三档的那种。
+    **DM8 的动态视图是复数 `V$SESSIONS`**，`V$SESSION` 不存在
+    （真机：`[-2106] Invalid table or view name [V$SESSION]`）。而且它没有
+    Oracle 的 `STATUS` 列，活跃判定用字符串列 `STATE = 'ACTIVE'`；
+    运行态在 `RUN_STATUS`（'RUNNING' / 'WAIT'）。
+
+    先尽力一次取全（总数 + 活跃 + 等待），失败再退到只取总数 —— 不能写成
+    「一条 SQL 拿三个值，报错整组丢」，那样连接数会连带消失。
     """
     attempts = (
         "SELECT COUNT(*) AS total_sessions, "
         "SUM(CASE WHEN STATE = 'ACTIVE' THEN 1 ELSE 0 END) AS active_sessions, "
-        "SUM(CASE WHEN STATE = 'WAITING' THEN 1 ELSE 0 END) AS waiting_sessions "
-        "FROM V$SESSION",
+        "SUM(CASE WHEN RUN_STATUS = 'WAIT' THEN 1 ELSE 0 END) AS waiting_sessions "
+        "FROM V$SESSIONS",
+        "SELECT COUNT(*) AS total_sessions, "
+        "SUM(CASE WHEN STATE = 'ACTIVE' THEN 1 ELSE 0 END) AS active_sessions "
+        "FROM V$SESSIONS",
+        "SELECT COUNT(*) AS total_sessions FROM V$SESSIONS",
+        # 兼容视图（DM 的 Oracle 兼容模式下少数版本提供），放最后
         "SELECT COUNT(*) AS total_sessions, "
         "SUM(CASE WHEN STATUS = 'ACTIVE' THEN 1 ELSE 0 END) AS active_sessions "
         "FROM V$SESSION",
-        "SELECT COUNT(*) AS total_sessions FROM V$SESSION",
     )
     for sql in attempts:
-        rows = _try_q(cur, sql, "V$SESSION")
+        rows = _try_q(cur, sql, "V$SESSIONS")
         row = _first(rows)
         if not row:
             continue
@@ -269,52 +292,73 @@ def _collect_limits(cur: Any, values: Dict[SeriesKey, float]) -> None:
 def _collect_stats(cur: Any, values: Dict[SeriesKey, float]) -> None:
     """累计计数器（V$SYSSTAT）。
 
-    列名与统计项名在不同版本有差异，所以先试 `STAT_NAME/STAT_VAL`，
-    再试 `NAME/VALUE`；统计项用别名表匹配。
+    **列名是 `NAME` / `STAT_VAL`**（真机取证）。没有 `STAT_NAME`，也没有
+    `VALUE` —— 按 Oracle 的 `STAT_NAME/STAT_VAL` 写会报 `Invalid column name
+    [STAT_NAME]`，回落到 `NAME/VALUE` 又报 `[VALUE]`，两次都失败等于整组计数器
+    静默消失。三种组合都试一遍，命中即可。
+
+    统计项名同样是 DM 自己的一套（`sql executed count` / `logic read count`），
+    与 Oracle 的 `execute count` / `session logical reads` 只是语义相近、
+    字面完全不同，不能靠「看起来差不多」蒙。清单见 `_DM_STATS`。
     """
-    rows = _try_q(cur, "SELECT STAT_NAME, STAT_VAL FROM V$SYSSTAT", "V$SYSSTAT")
-    if not rows:
-        rows = _try_q(cur, "SELECT NAME, VALUE FROM V$SYSSTAT", "V$SYSSTAT(NAME/VALUE)")
+    rows: List[Dict[str, Any]] = []
+    for sql in (
+        "SELECT NAME, STAT_VAL FROM V$SYSSTAT",
+        "SELECT STAT_NAME, STAT_VAL FROM V$SYSSTAT",
+        "SELECT NAME, VALUE FROM V$SYSSTAT",
+    ):
+        rows = _try_q(cur, sql, "V$SYSSTAT")
+        if rows:
+            break
     stats: Dict[str, float] = {}
     for row in rows:
-        name = row.get("stat_name") or row.get("name")
+        name = row.get("name") or row.get("stat_name")
         value = _num(row.get("stat_val") if "stat_val" in row else row.get("value"))
         if name is not None and value is not None:
             stats[str(name).lower()] = value
     if not stats:
         return
 
-    execute = _stat(stats, "execute count", "execute_count", "sql execute count")
+    execute = _stat(stats, "sql executed count", "execute count", "execute_count")
     if execute is not None:
         values["dbm_questions_total"] = execute
 
-    commit = _stat(stats, "user commits", "commit count", "user_commits")
+    commit = _stat(stats, "transaction commit count", "user commits", "commit count")
     if commit is not None:
         values["dbm_commit_total"] = commit
-    rollback = _stat(stats, "user rollbacks", "rollback count", "user_rollbacks")
+    rollback = _stat(stats, "transaction rollback count", "user rollbacks", "rollback count")
     if rollback is not None:
         values["dbm_rollback_total"] = rollback
     if commit is not None and rollback is not None and commit + rollback > 0:
         values["dbm_rollback_ratio"] = round(rollback / (commit + rollback), 4)
 
-    deadlocks = _stat(stats, "deadlock")
+    deadlocks = _stat(stats, "transaction deadlock count", "deadlock")
     if deadlocks is not None:
         values["dbm_deadlocks_total"] = deadlocks
 
-    logical = _stat(stats, "logical reads", "logical read count")
-    physical = _stat(stats, "physical reads", "physical read count")
+    # DM 的读计数器是「读次数」而不是「读块数」：logic read count 与
+    # physical read count 同口径，比值才有意义
+    logical = _stat(stats, "logic read count", "logical reads")
+    physical = _stat(stats, "physical read count", "physical reads")
     if logical and physical is not None:
         # 命中率 = 1 - 物理读/逻辑读。逻辑读为 0（实例刚起来）时不输出
         values["dbm_cache_hit_ratio"] = round(max(0.0, 1.0 - physical / logical), 4)
 
-    scans = _stat(stats, "table scans", "full table scans", "table scan count")
+    scans = _stat(stats, "table scan count", "table scans", "full table scans")
     if scans is not None:
         values["dbm_full_scan_total"] = scans
 
-    disk_sorts = _stat(stats, "disk sorts", "sort disk", "disk sort count")
-    all_sorts = _stat(stats, "sorts", "sort count", "total sorts")
-    if disk_sorts is not None and all_sorts:
-        values["dbm_sort_disk_pct"] = _pct(disk_sorts, all_sorts)
+    # DM 没有「磁盘排序次数」这一项，排序按是否落盘分成三类：
+    # optimized（内存内优化）/ one-way / multi-way（需要临时空间，即落盘）。
+    # 分母必须是三者之和，只拿 multi-way 自己当分母会恒等于 100%。
+    disk_sorts = _stat(stats, "multi-way sort count", "disk sorts")
+    mem_sorts = _stat(stats, "optimized sort count")
+    one_way = _stat(stats, "one-way sort count")
+    if disk_sorts is not None:
+        total_sorts = disk_sorts + (mem_sorts or 0.0) + (one_way or 0.0)
+        pct = _pct(disk_sorts, total_sorts)
+        if pct is not None:
+            values["dbm_sort_disk_pct"] = pct
 
 
 def _collect_locks(cur: Any, values: Dict[SeriesKey, float]) -> None:
