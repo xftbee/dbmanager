@@ -28,16 +28,20 @@ export interface TablespaceResult {
   suggestions: string[]
 }
 
+// 后端这两个接口直接返回业务对象（没有 `{success, data}` 包裹），
+// http 拦截器已经把 axios 的 response 解成 response.data。
+// 早先这里又 `.then(res => res.data)`，多解一层拿到 undefined，
+// 表空间页面因此永远是空白 —— 页面自己拿到的 result 是 undefined。
 export const tablespaceApi = {
   analyze(instance_id: number, database?: string, top_n = 20) {
     return http.get('/tablespace/analyze', {
       params: { instance_id, database, top_n },
-    }).then((res: any) => res.data)
+    }) as Promise<any>
   },
 
   analyzeTable(instance_id: number, database: string, table: string) {
     return http.get('/tablespace/table-analyze', {
       params: { instance_id, database, table },
-    }).then((res: any) => res.data)
+    }) as Promise<any>
   },
 }
