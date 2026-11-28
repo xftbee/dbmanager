@@ -90,8 +90,11 @@ OCEANBASE_METRICS = (
         native=True,
         derived=True,
         cloud_name="内存使用率",
-        note="V$OB_TENANT_MEMORY 的 used/hold。与 MemStore 使用率是两个口径："
-             "这个含 SQL 执行、计划缓存等全部内存上下文，用于判断 unit 规格是否偏小",
+        note="V$OB_TENANT_MEMORY 的 (HOLD - FREE) / HOLD —— 4.x 该视图只有 HOLD / FREE "
+             "两列，没有 used，4.4.2.1 实测按 used 取永远取不到（指标静默消失）。"
+             "与 MemStore 使用率是两个口径：这个含 SQL 执行、计划缓存等全部内存上下文，"
+             "用于判断 unit 规格是否偏小。sys 租户下 FREE 是「上限」语义（接近 INT64_MAX），"
+             "相减无意义，此时不输出",
     ),
     MetricSpec(
         name="dbm_ob_unit_cpu_cores",

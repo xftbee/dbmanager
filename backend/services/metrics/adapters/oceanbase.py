@@ -49,6 +49,10 @@ logger = logging.getLogger(__name__)
 _disk_cache: Dict[int, Tuple[float, int]] = {}
 _CACHE_TTL = 300.0
 
+#: 视图名 -> request_time 是否是「微秒 epoch」（4.x 是，3.x 是 datetime）。
+#: 每个实例只判一次：这是 schema 常量，不是采样值。
+_audit_time_micro: Dict[str, bool] = {}
+
 
 # ── 小工具 ──────────────────────────────────────────────────────────────
 def _flt(value: Any) -> Optional[float]:
@@ -287,9 +291,11 @@ def _collect_status(values: Dict[SeriesKey, float], status: Dict[str, Any],
         if v is not None:
             values[name] = v
 
-    # 连接上限：OB 用 max_connections（部分版本叫 max_user_connections）
+    # 连接上限：OB 用 max_connections（部分版本叫 max_user_connections）。
+    # 默认值是 2147483647 —— 这是「不限制」，不是「上限 21 亿」。
+    # 原样输出会让「连接使用率 = 当前/上限」永远等于 0%，是典型的假绿。
     limit = _flt(variables.get("max_connections") or variables.get("max_user_connections"))
-    if limit is not None:
+    if limit is not None and limit < 2_000_000_000:
         values["dbm_connections_limit"] = limit
 
     # 写类语句 = insert + update + delete + replace（与 MySQL adapter 口径一致）
@@ -402,14 +408,35 @@ async def _collect_memstore(cursor: Any, values: Dict[SeriesKey, float]) -> None
 
 # ── 租户内存与 UNIT 配额 ─────────────────────────────────────────────────
 async def _collect_tenant_memory(cursor: Any, values: Dict[SeriesKey, float]) -> None:
+    """租户内存占用率。
+
+    `V$OB_TENANT_MEMORY` 的列是 **HOLD / FREE**（4.x 实测：TENANT_ID, SVR_IP,
+    SVR_PORT, HOLD, FREE），**没有 `used`**。照 Oracle 那套取 `used` 会得到
+    `_sum(...) = None`，于是这条指标在 4.x 上永久缺失 —— 而且不报错。
+    实际占用 = HOLD - FREE，分母是 HOLD（租户已从内存池拿到的量）。
+
+    必须先按 `effective_tenant_id()` 过滤：sys 租户下这个视图会返回**所有租户**
+    （sys / meta / 业务），直接求和会把 meta 租户那个接近 INT64_MAX 的 FREE
+    加进来，相减为负 —— 只能输出 0%，比缺失更容易误导。
+    """
     rows = await _try_rows(cursor, (
+        ("SELECT * FROM oceanbase.V$OB_TENANT_MEMORY "
+         "WHERE tenant_id = effective_tenant_id()", None),
         ("SELECT * FROM oceanbase.V$OB_TENANT_MEMORY", None),
         ("SELECT * FROM oceanbase.GV$OB_TENANT_MEMORY WHERE 1 = 1" + _TENANT_FILTER, None),
     ))
     if not rows:
         return
-    used = _sum(rows, "used")
     hold = _sum(rows, "hold")
+    free = _sum(rows, "free")
+    if hold is not None and free is not None:
+        used = hold - free
+    else:
+        used = _sum(rows, "used")
+    # used <= 0 说明 FREE 不是「空闲」而是「上限」（sys 与 meta 租户就是这样），
+    # 相减没有意义 —— 宁可不输出，也不给一个恒 0 的使用率
+    if used is None or used <= 0:
+        return
     pct = _pct(used, hold)
     if pct is not None:
         values["dbm_ob_tenant_mem_used_pct"] = pct
@@ -521,6 +548,29 @@ async def _collect_compaction(cursor: Any, values: Dict[SeriesKey, float]) -> No
 
 
 # ── SQL 审计：慢 SQL / 错误率 / 排队时间 ────────────────────────────────
+async def _audit_time_is_micro(cursor: Any, view: str) -> bool:
+    """`REQUEST_TIME` 的单位在版本间不同，必须先判定再写谓词。
+
+    OB 4.x 实测 `REQUEST_TIME` 是 **bigint 微秒 epoch**
+    （如 1795850437913702）。若沿用 `request_time > NOW() - INTERVAL 300 SECOND`，
+    OB 会把 datetime 隐式转成数字 20261128152037 再和 1.79e15 比 ——
+    **不报错，恒为假**，于是三条审计指标静默消失，而覆盖率仍显示已采集。
+    3.x 上该列是 datetime，反过来比微秒谓词同样恒假。所以只能二选一。
+    """
+    if view in _audit_time_micro:
+        return _audit_time_micro[view]
+    is_micro = True  # 判不出来时押 4.x（当前主流），但先尽力判
+    rows = await _try_rows(cursor, ((f"DESCRIBE oceanbase.{view}", None),))
+    for row in rows or ():
+        field = str(row.get("field") or row.get("FIELD") or "").lower()
+        if field == "request_time":
+            typ = str(row.get("type") or row.get("TYPE") or "").lower()
+            is_micro = not ("datetime" in typ or "timestamp" in typ)
+            break
+    _audit_time_micro[view] = is_micro
+    return is_micro
+
+
 async def _collect_sql_audit(cursor: Any, values: Dict[SeriesKey, float]) -> None:
     """窗口统计（gauge，不是 counter）。
 
@@ -533,13 +583,20 @@ async def _collect_sql_audit(cursor: Any, values: Dict[SeriesKey, float]) -> Non
     """
     window = SQL_AUDIT_WINDOW_SECONDS
     threshold = SLOW_SQL_THRESHOLD_US
+    # 时间谓词按 REQUEST_TIME 的实际类型生成（见 _audit_time_is_micro）。
+    # 微秒口径用 UNIX_TIMESTAMP(NOW()) 在库内换算，避免采集机与库的时钟/时区差。
+    uses_micro = await _audit_time_is_micro(cursor, "V$OB_SQL_AUDIT")
+    if uses_micro:
+        window_cond = f"request_time > (UNIX_TIMESTAMP(NOW()) - {window}) * 1000000"
+    else:
+        window_cond = f"request_time > NOW() - INTERVAL {window} SECOND"
     base = f"""
         SELECT COUNT(*) AS total,
                SUM(CASE WHEN elapsed_time > %s THEN 1 ELSE 0 END) AS slow,
                SUM(CASE WHEN ret_code <> 0 THEN 1 ELSE 0 END) AS errs,
                AVG(queue_time) AS queue_us
         FROM {{view}}
-        WHERE request_time > NOW() - INTERVAL {window} SECOND {{extra}}
+        WHERE {window_cond} {{extra}}
     """
     rows = await _try_rows(cursor, (
         (base.format(view="oceanbase.V$OB_SQL_AUDIT", extra="AND is_inner_sql = 0"), (threshold,)),
@@ -575,6 +632,7 @@ async def _collect_sql_audit(cursor: Any, values: Dict[SeriesKey, float]) -> Non
 def reset_caches() -> None:
     """清空进程内缓存（测试用）"""
     _disk_cache.clear()
+    _audit_time_micro.clear()
 
 
 __all__ = ["OceanBaseAdapter", "reset_caches"]

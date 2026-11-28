@@ -658,11 +658,19 @@ async def test_http() -> None:
         # M5 起 Oracle / M6 起 MongoDB 的标准指标全部实现，缺口均为 0。
         # 「有待接入指标」这个能力本身改用平台不支持的库类型验证 ——
         # 它返回的是「语义适用但没采集」，与 adapter 是否存在无关。
-        for db in ("oracle", "mongodb", "redis", "clickhouse"):
+        # clickhouse 例外：26.x 真机确认未压缩缓存计数器已移除，该端点为 1 项
+        for db in ("oracle", "mongodb", "redis"):
             r = await c.get("/api/v1/metrics/unsupported", headers=h,
                             params={"db_type": db})
             eq(f"unsupported({db}) 200", r.status_code, 200)
             eq(f"{db} 已无待接入指标", r.json()["count"], 0)
+
+        r = await c.get("/api/v1/metrics/unsupported", headers=h,
+                        params={"db_type": "clickhouse"})
+        eq("unsupported(clickhouse) 200", r.status_code, 200)
+        names = [i.get("name") for i in r.json().get("pending", [])]
+        eq("clickhouse 唯一待接入项是未压缩缓存命中率", names,
+           ["dbm_ck_uncompressed_cache_hit_ratio"])
 
         r = await c.get("/api/v1/metrics/catalog", headers=h, params={"db_type": "不存在"})
         eq("未知库类型不 500", r.status_code, 200)

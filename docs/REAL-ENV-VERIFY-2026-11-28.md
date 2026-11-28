@@ -19,11 +19,15 @@
 | TiDB | 8.5.8 | 4000 | ✅ 验证（原实现大面积失效） |
 | OceanBase CE | 4.4.2.1 | 2881 | ✅ 验证（原实现大面积失效） |
 | Oracle | 19.3.0.0 | 1521 | ✅ 第二轮验证（原实现 11 项采不到） |
+| Oracle 物理备库（Data Guard） | 19.3.0.0 | 1522 | ⚠️ 备库侧 `transport/apply lag = 0`；主库 `V$DATAGUARD_STATS` 为空（见第七节 5） |
 | DM8 | 社区镜像 V8 | 5236 | ✅ 第二轮验证（就地编译 `dmPython`，原实现 19 项全丢） |
-| ClickHouse / StarRocks / Doris | — | — | 该环境未部署，未验证 |
+| ClickHouse | 26.11.4.11 | 8123 | ✅ 第三轮验证（4 个计数器已改名/移除） |
+| Apache Doris | 4.1.3 | 9030 | ✅ 第三轮验证（零缺陷，单 BE 故倾斜度不出） |
+| StarRocks | allin1-ubuntu | 19030 | ✅ 第三轮验证（零缺陷，同上） |
 
 第一轮（上午，6 个库）用 `tests/real_env_verify.py`；第二轮（下午，Oracle /
-MySQL 从库 / DM8）见第六节，其中 DM8 走 `tests/real_env_verify_dm8.py`。
+MySQL 从库 / DM8）见第五节，其中 DM8 走 `tests/real_env_verify_dm8.py`；
+第三轮（15:00 后，三个 OLAP 库 + 真实延迟/慢查询/审计）见第七节。
 
 复跑方式（凭据只走环境变量，不落仓库）：
 
@@ -58,11 +62,14 @@ export DBM_DM_HOST=... DBM_DM_PORT=5236 DBM_DM_USER=labuser DBM_DM_PASSWORD='***
 | PostgreSQL | 24 | 24 / 24（100%） | 17 | 未装 `pg_stat_statements`（2）+ 单机无复制（3）+ 非同机（1）+ 分母 0（1） |
 | Redis | 23 | 23 / 23（100%） | 20 | 单节点无复制（2）+ 非集群（1） |
 | MongoDB | 24 | 24 / 24（100%） | 22 | 单节点无 oplog（2） |
-| TiDB | 19 | 19 / 33（57.6%） | 16 | 条件性 3 项；14 项进 `KNOWN_GAPS` |
-| OceanBase | 19 | 19 / 37（51.4%） | 11 | 需 sys 租户 / sql_audit（7）；18 项进 `KNOWN_GAPS` |
-| Oracle 19c | 38 | 38 / 38（100%） | 32 | 无 DG（2）+ PDB 无 SYSMETRIC/RESOURCE_LIMIT/UNDO 行（3）+ 无阻塞（1） |
-| MySQL 主从（从库） | 48 | 48 / 48（100%） | 47 | 非同机磁盘（1） |
+| TiDB | 19 | 19 / 33（57.6%） | 17 | 条件性 2 项；14 项进 `KNOWN_GAPS` |
+| OceanBase | 19 | 19 / 37（51.4%） | 14 | 需 sys 租户（2 + 磁盘 2）；18 项进 `KNOWN_GAPS` |
+| Oracle 19c | 38 | 38 / 38（100%） | 32 | DG 统计为空（2）+ PDB 无 SYSMETRIC/RESOURCE_LIMIT/UNDO 行（3）+ 无阻塞（1） |
+| MySQL 主从（从库） | 48 | 48 / 48（100%） | 47 | 非同机磁盘（1）；延迟真实存在时 47 |
 | DM8 | 19 | 19 / 20（95%） | 18 | 无排序样本（1）；复制延迟进 `KNOWN_GAPS` |
+| ClickHouse 26.11 | 26 | 26 / 27（96.3%） | 23 | 无副本表（2）+ `replication_delay`（1）+ `query_log` 未采到 0 样本 |
+| Doris 4.1.3 | 13 | 13 / 15（86.7%） | 11 | 单 BE 无倾斜度（2） |
+| StarRocks | 13 | 13 / 15（88.2%） | 13 | 单 BE 无倾斜度（2） |
 
 > **「能力覆盖」不等于「本次实采」**。`coverage()` 是静态能力口径（按 `EMITS` 算），
 > 条件性缺失（无从库、无慢查询样本、需 sys 租户）会让两者差一截。M7 当时报
@@ -336,13 +343,133 @@ dbm_dm_arch_mode_on          1.0000 bool   (ARCH_MODE='Y')
 
 | 项 | 状态 | 需要的条件 |
 |---|---|---|
-| ClickHouse / StarRocks / Doris | 未验证 | 该环境未部署 |
-| MySQL 主从**延迟 > 0** | 代码就绪，未出数 | 当前延迟恒 0，`dbm_replication_delay_seconds` 只验到「输出 0」这一条路径 |
-| Oracle DataGuard | 代码就绪，未出数 | 需一主一备；当前单实例，`dbm_ora_dg_transport_lag_seconds` 走不到 |
-| Oracle RAC / CDB 级指标 | 代码就绪，未出数 | 需 CDB 级或 DBA 账号；PDB + 普通账号下 `V$SYSMETRIC`、`V$RESOURCE_LIMIT`、UNDO 行都拿不到 |
-| TiDB 慢查询 / Cop 等待 | 代码就绪，未出数 | 需制造 >1s 的慢 SQL 才能在窗口内取到样本 |
-| OB `sql_audit` 相关 3 项 | 代码就绪，未出数 | 需 `ob_enable_sql_audit=1` 且产生流量 |
-| OB 服务器级指标（server_down / 磁盘水位） | 代码就绪，未出数 | 需 sys 租户凭据（`root@sys`） |
+| Oracle RAC / CDB 级指标 | 代码就绪，未出数 | 环境只做 Data Guard；RAC 需共享块存储 + Grid Infrastructure，单机 Docker 无解（见实验环境笔记 9.2） |
+| Oracle 主库侧 `dbm_ora_dg_transport_lag_seconds` | 代码就绪，未出数 | 备库已部署且实时应用正常，但主库 `V$DATAGUARD_STATS` 返回 0 行（`SYNCHRONIZED=NO`），见第七节 5 |
+| OB 服务器级指标（server_down / 磁盘水位） | 已验证（需 sys 凭据） | 用 `root@sys` 可采到 18/19；业务租户 `root@test` 读不到 `DBA_OB_SERVERS`，属权限边界不是实现缺陷 |
 | TiDB `dbm_questions_total` 等 14 项 | 已判为缺口 | 无 SQL 层累计计数源；只能用 Prometheus 侧的 `tidb_server_*`，属另一条数据通路 |
 | DM8 复制延迟 | 已判为缺口 | DM 主备走 DMHS/数据守护，SQL 层没有等价视图 |
 | DM8 的 `dbm_sort_disk_pct` | 条件性 | 需实例上发生过排序（含落盘）才有分母 |
+| ClickHouse 副本项（`replicas_readonly` / `queue`） | 条件性 | 需 `ReplicatedMergeTree` 表；单节点实验环境没有 |
+| Doris / StarRocks 倾斜度 | 条件性 | 需 ≥2 个 BE；当前各 1 个 BE，拿不到分母 |
+
+## 七、第三轮：三个 OLAP 库 + 真实延迟 / 慢查询 / 审计
+
+环境在 14:40~15:00 补齐了 ClickHouse 26.11、Doris 4.1.3、StarRocks、
+Oracle 物理备库（1522）、MySQL 从库（3307）。这一轮不只看「能不能采到」，
+还**主动制造了异常状态**（延迟、慢 SQL、错误 SQL），因为条件性指标只有在这个
+时候才会暴露口径错误。
+
+### 1. ClickHouse 26.11：4 个计数器改名/移除，覆盖率虚报 100%
+
+| 指标 | 现象 | 处理 |
+|---|---|---|
+| `dbm_ck_memory_used_bytes` | 恒缺 | `MemoryTracking` 25 起从 `asynchronous_metrics` 挪到 `system.metrics`，两个都查 |
+| `dbm_open_tables` | 恒缺 | `OpenTable` 已移除，回落 `AttachedTable`（已挂载到内存的表对象数） |
+| `dbm_ck_failed_queries_total` | 恒缺 | `system.events` 里**整个 Failed\* 家族都没了**（`LIKE '%fail%'` 返回空集不报错），改从 `system.errors` 求和 |
+| `dbm_ck_uncompressed_cache_hit_ratio` | 采集不到且**以后也采不到** | 未压缩缓存被废弃，`UncompressedCacheHits/Misses` 一并移除（26.11 只剩 `use_uncompressed_cache` 设置项）；从 `EMITS` 撤出、进 `KNOWN_GAPS` |
+| `dbm_ck_mark_cache_hit_ratio` | 首轮缺 | 不是缺陷：mark cache 尚未被访问过（hits+misses 均为 0），造 2 次命中后即出数 0.6667 |
+
+结果：实采 19 → **23**，覆盖率从「27/27 = 100%」的假象变成 **26/27 = 96.3%**。
+这 3.7% 就是原来被藏起来的那一项。
+
+### 2. OceanBase 4.4.2.1：两个字段错，3 项审计指标 + 1 项内存指标恒缺
+
+**（1）`V$OB_SQL_AUDIT.REQUEST_TIME` 是 bigint 微秒 epoch，不是 datetime**
+
+原谓词 `request_time > NOW() - INTERVAL 300 SECOND`，OB 会把 datetime 隐式转成
+数字 `20261128152037` 去和 `1795850437913702` 比 —— **不报错、恒为假、恒 0 行**。
+于是慢 SQL 数 / 错误率 / 排队时间三项静默消失，而 `EMITS` 仍宣称已采集。
+真机取证：`SELECT request_time FROM V$OB_SQL_AUDIT` 返回 `1795850437913702`。
+
+修法：先用 `DESCRIBE` 判 `REQUEST_TIME` 的类型（4.x=bigint 微秒、3.x=datetime），
+再生成对应谓词；微秒口径用 `(UNIX_TIMESTAMP(NOW()) - 300) * 1000000` 在库内换算，
+不依赖采集机时钟。修后真机：`slow=1`、`error_ratio=0.1449`、`queue_avg=17.88µs`。
+
+**（2）`V$OB_TENANT_MEMORY` 的列是 `HOLD` / `FREE`，没有 `used`**
+
+按 Oracle 那套取 `used` → `_sum` 得 `None` → 占比恒缺。真机：业务租户
+`HOLD=1480167424, FREE=667316224` → `(HOLD-FREE)/HOLD = 54.9%`。
+另外 sys 租户下这个视图返回**所有租户**，meta 租户的 `FREE` 接近 `INT64_MAX`，
+求和后相减为负 —— 必须按 `effective_tenant_id()` 过滤，且 `used<=0` 时不输出。
+
+**（3）`max_connections = 2147483647` 是「不限制」，不是「上限 21 亿」**
+
+原样输出会让「连接使用率 = 当前/上限」永远 0%，是典型假绿。改成 >= 2e9 就不输出
+（与 TiDB `max_connections=0` 的处理一致）。
+
+结果：实采 11 → **14**。`root@sys` 另测 18/19（只差连接上限这一项），
+证明 `DBA_OB_SERVERS` / `__all_virtual_disk_stat` 的查询本身是对的，
+业务租户采不到是权限边界。
+
+> 顺带确认一条**不是我们的 bug**：`SELECT * FROM V$OB_UNITS` 会带出
+> `Warning 1292 Truncated incorrect DECIMAL value: 'FULL'`，来自 OB 自己的视图定义
+> （`GV$OB_UNITS` 最后一列值为 `'FULL'`），不影响取到的数值。
+
+### 3. MySQL 主从：真实延迟验到了
+
+`STOP REPLICA SQL_THREAD` 时 `Seconds_Behind_Source` 是 **NULL**（不是 0），
+所以拿不到延迟。改用 `SOURCE_DELAY=120`：从库正常应用但延后，
+`Seconds_Behind_Source = 10 → 13`，adapter 采到 `dbm_replication_delay_seconds = 13.0`，
+`repl_thread_up{io,sql} = 1`，验完复位 `SOURCE_DELAY=0`。
+这是第一次在**延迟 > 0** 的状态下验证这条指标（此前只验过「输出 0」）。
+
+### 4. TiDB 8.5：慢查询与 Cop 等待出数
+
+`tidb_enable_slow_log` 默认开、阈值 300ms。造了 300 万行 `lab_big`，
+单线程扫描 + REGEXP 跑出 **5.35s** 的慢查询（`Cop_time=5.35s`）。
+修前 `dbm_tidb_slow_query_recent` / `dbm_tidb_coprocessor_wait_avg_seconds` 因窗口内
+无样本而不输出；修后 `slow_recent=1`、`cop_wait_avg=0.0001s`。
+
+后者的口径要写清：它是**窗口内所有查询的 `AVG(Cop_wait_avg)`**（每条查询的
+「每次 cop task 平均等待」再取均值），不是「慢查询的总 cop 时间」。
+本次大扫描是**在算**而不是在等（`Cop_time` 高、`Cop_wait_avg` 低），
+所以 0.0001s 是真实值而不是采错了。
+
+### 5. Oracle Data Guard：修好了一个环境缺陷，但主库统计仍是空的
+
+真机第一眼：主库 `V$ARCHIVE_DEST_STATUS.SYNCHRONIZED = NO`、
+`V$DATAGUARD_STATS` 返回 **0 行**，而备库侧 `transport lag / apply lag = 0`。
+
+查备库 alert log 找到根因：
+
+```
+ORA-19527: physical standby redo log must be renamed
+ORA-00312: online log 4 thread 1: '/opt/oracle/oradata/ORCLCDB/stdby_redo04.log'
+rfs (PID:173): No SRLs available for T-1
+```
+
+四组 standby redo log 全部不可用，RFS 只能退化成「收归档文件」，MRP 再从归档文件
+应用 —— 数据是同步的（`APPLIED=YES` 一直追到最新），但**实时应用链路是断的**。
+在备库上 `drop standby logfile group 4..7` 后按同路径重建，alert 立刻变成：
+
+```
+rfs (PID:490): Selected LNO:5 for T-1.S-21
+Recovery of Online Redo Log: Thread 1 Group 4 Seq 22 Reading mem 0
+```
+
+实时应用恢复（SRL 生效）。但主库 `V$DATAGUARD_STATS` **依然 0 行**、
+`SYNCHRONIZED` 仍是 `NO`；`ARCHIVED_SEQ# = APPLIED_SEQ#`、`GAP_STATUS = NO GAP`，
+说明备库已追平。
+
+判断：这套 DG 是**手工配置、未启用 broker（DGMGRL）**，主库拿不到备库回传的
+apply 反馈，因此 `V$DATAGUARD_STATS` 不填充。所以：
+
+- `dbm_ora_dg_transport_lag_seconds` 的解析逻辑离线已覆盖（`+00 00:00:05 → 5s`、
+  负值夹 0、空视图不输出）；
+- 真机上它只能判为**条件性缺失**，不能拿 `ARCHIVED_SEQ# - APPLIED_SEQ#` 去
+  伪造秒数 —— 那需要「日志切换频率」这种假设，等于造数据。
+
+### 6. Doris / StarRocks：零缺陷
+
+两个库各 13 项 `EMITS` 全部命中（含 `SHOW PROC '/backends'` 的 BE 状态、
+tablet 数、分区数、导入积压），只缺倾斜度 —— 单 BE 没有分母，属条件性。
+StarRocks 走 19030（内部 9030 与 Doris 冲突），adapter 不关心端口，配置即用。
+
+### 7. 第三轮对回归的连带修改
+
+- `m6_regression.py`：ClickHouse `EMITS` 27→26、覆盖率 100%→96.3%、
+  `catalog(clickhouse)` 唯一未采集项断言、HTTP 套件按新缺口改；
+- `metrics_catalog_regression.py`：`/metrics/unsupported` 对 clickhouse 返回 1 项
+  （此前断言所有库都为 0）；
+- `real_env_verify.py`：`_CONDITIONAL` 补 ClickHouse 的 query_log 4 项与
+  Doris/StarRocks 的倾斜度 4 项，每项都写了「为什么可以缺」。

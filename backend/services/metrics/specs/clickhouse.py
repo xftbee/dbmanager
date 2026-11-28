@@ -161,8 +161,9 @@ CLICKHOUSE_METRICS = (
         db_types=("clickhouse",),
         native=True,
         derived=True,
-        note="默认关闭该缓存（官方不建议对小查询开启）。计数为 0 时不输出，"
-             "避免给出「命中率 0%」的假信号",
+        note="**已不可采集**：CH 25 起未压缩缓存被废弃，system.events 里的 "
+             "UncompressedCacheHits/Misses 一并移除，26.11 只剩设置项没有计数器。"
+             "保留定义是为了让「这一版没有」与「采漏了」区分开（adapter 的 KNOWN_GAPS）",
     ),
     MetricSpec(
         name="dbm_ck_failed_queries_total",
@@ -170,10 +171,12 @@ CLICKHOUSE_METRICS = (
         layer="L2",
         unit="count",
         kind="counter",
-        help="失败查询累计数（system.events.FailedQuery）",
+        help="失败累计数（system.events.FailedQuery；CH 26 起改读 system.errors）",
         db_types=("clickhouse",),
         native=True,
-        note="含语法错、权限错、超时、内存超限。rate>0 时用 system.query_log 的 "
+        note="含语法错、权限错、超时、内存超限。CH 26 移除了 FailedQuery 事件，"
+             "改用 system.errors 各错误码 value 之和 —— 口径略宽（也含后台合并/复制异常），"
+             "所以只在 FailedQuery 不存在时才用。rate>0 时用 system.query_log 的 "
              "exception_code 定位具体原因",
     ),
     MetricSpec(

@@ -64,11 +64,23 @@ _CONDITIONAL = {
     "dbm_ob_server_down",             # 需 sys 租户
     "dbm_ob_server_disk_used_pct",    # 需 sys 租户
     "dbm_ob_tenant_mem_used_pct",     # 需 sys 租户
-    "dbm_ob_slow_sql_recent",         # 需开启 sql_audit
+    "dbm_ob_slow_sql_recent",         # sql_audit 关闭或窗口内 0 行时不输出
     "dbm_ob_sql_error_ratio",         # 同上
     "dbm_ob_queue_time_avg_seconds",  # 同上
     "dbm_tidb_ddl_job_max_age_seconds",        # 无积压时为 NULL
     "dbm_tidb_coprocessor_wait_avg_seconds",   # 无慢查询样本
+    # ClickHouse：query_log 是可关闭的（默认还带落盘延迟），窗口内为 0 行时
+    # adapter 故意不输出（0 会被读成「一切正常」）；副本项需要 ReplicatedMergeTree，
+    # 单节点单副本部署下 system.replicas 就是空表
+    "dbm_ck_slow_queries_recent",
+    "dbm_ck_query_error_ratio",
+    "dbm_ck_replicas_readonly",
+    "dbm_ck_replicas_queue",
+    # Doris / StarRocks：倾斜度需要 >=2 个 BE 才有分母，单 BE 集群必然缺
+    "dbm_doris_disk_skew_pct",
+    "dbm_doris_tablet_skew_ratio",
+    "dbm_sr_disk_skew_pct",
+    "dbm_sr_tablet_skew_ratio",
     # Oracle：只有 DataGuard 部署才有 V$DATAGUARD_STATS 行；
     # 没有阻塞会话时 max_block 本来就该是 0，adapter 不输出（与「查不到」区分）
     "dbm_ora_dg_transport_lag_seconds",

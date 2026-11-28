@@ -242,7 +242,10 @@ def test_specs() -> None:
     expected = {
         "mongodb": (MongoDBAdapter, 13, 24),
         "redis": (RedisAdapter, 16, 23),
-        "clickhouse": (ClickHouseAdapter, 15, 27),
+        # clickhouse 26 → 26：真机（26.11）验证后 `dbm_ck_uncompressed_cache_hit_ratio`
+        # 从 EMITS 里撤掉 —— CH 25 起未压缩缓存废弃、计数器一并移除，
+        # 留在声明里只会让覆盖率停在 100% 而图上永远空着
+        "clickhouse": (ClickHouseAdapter, 15, 26),
         "dm8": (DM8Adapter, 4, 19),
     }
     for db, (adapter, native_count, emit_count) in expected.items():
@@ -296,12 +299,21 @@ def test_specs() -> None:
     check("clickhouse 目录含 parts 数", "dbm_ck_parts_count" in flat_ck)
 
     # 覆盖度：口径是「已采集 / adapter 范围内的语义适用项」
-    for db, want in (("mongodb", 24), ("redis", 23), ("clickhouse", 27)):
+    for db, want in (("mongodb", 24), ("redis", 23)):
         cov = coverage(db)
         eq(f"{db}: 已采集 {want} 项", cov["collected"], want)
         eq(f"{db}: 覆盖率 100%", cov["pct"], 100.0)
         eq(f"{db}: 无缺口", cov["missing"], [])
         check(f"{db}: 云对齐率为 None（未建基准）", cov["cloud_pct"] is None)
+
+    # ClickHouse：真机 26.11 确认未压缩缓存计数器已不存在，缺口 1 项，
+    # 所以覆盖率不再报 100%。这个「掉下来的百分比」才是真实的。
+    cov = coverage("clickhouse")
+    eq("clickhouse: 已采集 26 项", cov["collected"], 26)
+    eq("clickhouse: 覆盖率 96.3%（剩 1 项无数据源）", cov["pct"], 96.3)
+    eq("clickhouse: 唯一缺口是未压缩缓存命中率", cov["missing"],
+       ["dbm_ck_uncompressed_cache_hit_ratio"])
+    check("clickhouse: 云对齐率为 None（未建基准）", cov["cloud_pct"] is None)
 
 
 def test_dm8_driver_gate() -> None:
@@ -836,14 +848,28 @@ async def test_http() -> None:
                          if not m["collected"] and not m["name"].startswith("dbm_host_")
                          and m["name"] not in ("dbm_up", "dbm_scrape_duration_seconds",
                                                "dbm_exporter_errors_total")]
-            eq(f"catalog({db}) 无未采集项", uncovered, [])
+            # ClickHouse 26.11 真机确认未压缩缓存计数器已不存在，这一项必须显示为
+            # 「未采集」，不作为失败 —— 藏起来才会让人以为采集是完整的
+            if db == "clickhouse":
+                eq(f"catalog({db}) 仅未压缩缓存未采集",
+                   uncovered, ["dbm_ck_uncompressed_cache_hit_ratio"])
+            else:
+                eq(f"catalog({db}) 无未采集项", uncovered, [])
 
-        # 覆盖度
-        for db in ("mongodb", "redis", "clickhouse"):
+        # 覆盖度：mongodb / redis 仍为满覆盖
+        for db in ("mongodb", "redis"):
             r = await c.get("/api/v1/metrics/coverage", params={"db_type": db}, headers=h)
             eq(f"coverage({db}) 200", r.status_code, 200)
             eq(f"coverage({db}) 100%", r.json().get("pct"), 100.0)
             eq(f"coverage({db}) 缺口为空", r.json().get("missing"), [])
+
+        # ClickHouse：96.3%（26/27），唯一缺口是已废弃的未压缩缓存命中率
+        r = await c.get("/api/v1/metrics/coverage", params={"db_type": "clickhouse"},
+                        headers=h)
+        eq("coverage(clickhouse) 200", r.status_code, 200)
+        eq("coverage(clickhouse) 96.3%", r.json().get("pct"), 96.3)
+        eq("coverage(clickhouse) 缺口 1 项", r.json().get("missing"),
+           ["dbm_ck_uncompressed_cache_hit_ratio"])
 
         r = await c.get("/api/v1/metrics/coverage", params={"db_type": "greenplum"}, headers=h)
         eq("coverage(greenplum) 200", r.status_code, 200)

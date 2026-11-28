@@ -43,8 +43,13 @@ _METRIC_NAMES = (
     "Merge",
     "PartMutation",
     "OpenTable",
+    # CH 25 起 `OpenTable` 被移除，改成 `AttachedTable`（已挂载到内存的表对象数）。
+    # 26.11 实测：system.metrics 里已没有 OpenTable，只有 AttachedTable。
+    "AttachedTable",
     "ContextLockWait",
     "DelayedInserts",
+    # 25 起 MemoryTracking 从 asynchronous_metrics 挪到了 metrics
+    "MemoryTracking",
     "TCPConnection",
     "HTTPConnection",
     "MySQLConnection",
@@ -60,8 +65,6 @@ _EVENT_NAMES = (
     "QueryTimeMicroseconds",
     "MarkCacheHits",
     "MarkCacheMisses",
-    "UncompressedCacheHits",
-    "UncompressedCacheMisses",
 )
 
 
@@ -121,13 +124,19 @@ class ClickHouseAdapter(BaseAdapter):
         "dbm_ck_replicas_readonly",
         "dbm_ck_replicas_queue",
         "dbm_ck_mark_cache_hit_ratio",
-        "dbm_ck_uncompressed_cache_hit_ratio",
         "dbm_ck_failed_queries_total",
         "dbm_ck_slow_queries_recent",
         "dbm_ck_query_error_ratio",
         "dbm_ck_longest_query_seconds",
         "dbm_ck_delayed_inserts",
     )
+
+    #: 语义适用但**这一版没有数据源**的指标。
+    #: `dbm_ck_uncompressed_cache_hit_ratio`：CH 25 起未压缩缓存被废弃，
+    #: `system.events` 里的 UncompressedCacheHits/Misses 一并移除
+    #: （26.11 实测只剩 `use_uncompressed_cache` 这个设置，没有计数器），
+    #: 所以不是「这次没采到」，而是再也采不到。
+    KNOWN_GAPS: Tuple[str, ...] = ("dbm_ck_uncompressed_cache_hit_ratio",)
 
     @classmethod
     async def collect(
@@ -156,6 +165,7 @@ class ClickHouseAdapter(BaseAdapter):
             values: Dict[SeriesKey, float] = {}
             await _collect_system_metrics(session, base, database, values)
             await _collect_events(session, base, database, values)
+            await _collect_errors(session, base, database, values)
             await _collect_async_metrics(session, base, database, values)
             await _collect_disks(session, base, database, values)
             await _collect_parts(session, base, database, values)
@@ -229,12 +239,24 @@ async def _collect_system_metrics(session: Any, base: str, database: str,
         values["dbm_connections_current"] = float(sum(parts))
 
     for src, dst in (("ContextLockWait", "dbm_lock_waits_current"),
-                     ("OpenTable", "dbm_open_tables"),
                      ("Merge", "dbm_ck_merges_running"),
                      ("PartMutation", "dbm_ck_mutations_running"),
                      ("DelayedInserts", "dbm_ck_delayed_inserts")):
         if src in got:
             values[dst] = got[src]
+
+    # 打开表数：优先老版本的 OpenTable，26.x 回落到 AttachedTable。
+    # 两者不是同一个计数器，但都表达「当前驻留在内存里的表对象数」，
+    # 在「表很多而只有少数被打开」的场景会有差异 —— 这条口径差异写在
+    # docs/REAL-ENV-VERIFY-2026-11-28.md，不在这里悄悄拍平。
+    open_tables = got.get("OpenTable")
+    if open_tables is None:
+        open_tables = got.get("AttachedTable")
+    if open_tables is not None:
+        values["dbm_open_tables"] = open_tables
+
+    if "MemoryTracking" in got:
+        values["dbm_ck_memory_used_bytes"] = got["MemoryTracking"]
 
 
 async def _collect_events(session: Any, base: str, database: str,
@@ -266,11 +288,28 @@ async def _collect_events(session: Any, base: str, database: str,
     if mark_hits is not None and mark_misses is not None and mark_hits + mark_misses > 0:
         values["dbm_ck_mark_cache_hit_ratio"] = round(mark_hits / (mark_hits + mark_misses), 4)
 
-    uh = ev.get("UncompressedCacheHits")
-    um = ev.get("UncompressedCacheMisses")
-    # 默认不开未压缩缓存，两个计数都是 0 —— 此时不输出比例，避免「命中率 0%」的假信号
-    if uh is not None and um is not None and uh + um > 0:
-        values["dbm_ck_uncompressed_cache_hit_ratio"] = round(uh / (uh + um), 4)
+    # 未压缩缓存的 Hits/Misses 在 CH 25 起已从 system.events 移除（该缓存本身被废弃），
+    # 所以 `dbm_ck_uncompressed_cache_hit_ratio` 不再是 EMITS 的一部分，见 KNOWN_GAPS。
+
+
+async def _collect_errors(session: Any, base: str, database: str,
+                          values: Dict[SeriesKey, float]) -> None:
+    """失败累计数：老版本读 `system.events.FailedQuery`，26.x 读 `system.errors`。
+
+    CH 26.11 实测 `system.events` 里**一个 Failed* 事件都没有**（`LIKE '%Fail%'`
+    返回空集，不报错），失败计数整体搬到了 `system.errors`（按错误码分组、带
+    value 累计值）。两者口径不完全相同：`system.errors` 还包含后台合并、复制、
+    磁盘等非查询类异常，所以只作为 `FailedQuery` 缺失时的来源，并在 spec 的
+    help 里写清。
+    """
+    if "dbm_ck_failed_queries_total" in values:
+        return
+    rows = await _try(session, base, database,
+                      "SELECT sum(value) AS total FROM system.errors", "system.errors")
+    row = _first(rows)
+    total = _num(row.get("total")) if row else None
+    if total is not None:
+        values["dbm_ck_failed_queries_total"] = total
 
 
 async def _collect_async_metrics(session: Any, base: str, database: str,
@@ -284,7 +323,9 @@ async def _collect_async_metrics(session: Any, base: str, database: str,
     got = _pairs(rows, "metric", "value")
     if "Uptime" in got:
         values["dbm_uptime_seconds"] = got["Uptime"]
-    if "MemoryTracking" in got:
+    # 25 之前 MemoryTracking 在这里；26.x 已挪到 system.metrics，主路径先取过，
+    # 这里只作老版本兜底（setdefault 语义：已有值不覆盖）
+    if "MemoryTracking" in got and "dbm_ck_memory_used_bytes" not in values:
         values["dbm_ck_memory_used_bytes"] = got["MemoryTracking"]
 
 
