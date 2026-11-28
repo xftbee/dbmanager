@@ -302,6 +302,7 @@ dbmanager/
 │   ├── .env.example             # 环境变量模板
 │   ├── tests/                   # ★ 自测（run_all.py 为唯一入口，L1/L2/L3/L4 分层）
 │   │   ├── run_all.py           # 统一入口：compileall + 回归 + 端到端 + 质量评测
+│   │   ├── real_env_verify.py   # 真机验证：真实 adapter 连真库，查「声明了却采不到」
 │   │   ├── p1_p4_e2e_acceptance.py   # 74 项跨模块端到端（全真实 HTTP）
 │   │   ├── security_regression.py    # 越权/注入/重放
 │   │   ├── topology_regression.py    # 拓扑树/成环/风暴合并
@@ -1784,6 +1785,54 @@ StarRocks / Doris 的 `SHOW PROC '/backends'` 里 `Alive` 是字符串 `"true"` 
 （不是报错，是取错）。所以先看列名含不含 `pending`，再看第一列的**值**含不含 `pending`，
 两条都不中就不输出 —— 宁可缺一个指标，不可给一个错的值。
 
+### 42. `EMITS` 是手写常量，不是事实 —— 覆盖率会替它撒谎
+
+`coverage()` 按 `EMITS` 算，而 `EMITS` 是人手抄的。字段名写错时，查询报错被降级链
+吞掉，`EMITS` 照旧声明「已实现」，覆盖率继续显示 100%。2026-11-28 真机核对时，
+TiDB 的 32 项声明里 18 项依赖 `SHOW GLOBAL STATUS` 的变量，而 8.5 上这些变量
+**整体不存在**（`LIKE 'X'` 返回空集而非报错），真机只采到 9 项，覆盖率却一直是 97%。
+
+规矩：
+- 新增 adapter 必须跑一次真机（`tests/real_env_verify.py`），只看离线回归会长期骗自己；
+- 该库拿不到的指标放 `KNOWN_GAPS`，不要留在 `EMITS` 里「先占个位」；
+- 报告里分开写「能力覆盖」与「本次实采」，两者差一截是正常的（条件性缺失）。
+
+### 43. 单位换算只能有一处：adapter 输出 0~1，promql 负责 ×100
+
+`unit="ratio"` 的语义是 0~1。趋势层 promql 统一写了 `dbm_xxx * 100`，模板阈值也就
+按百分比写（`gt 20`、`lt 99`）。如果 adapter 里再乘一次：
+
+- 回滚率 0.0632 → 6.32 → promql → 632 → `gt 20` **永久触发**；
+- 命中率 0.99 → 99 → promql → 9900 → `lt 99` **永不触发**（看起来一直很健康）。
+
+PG / Oracle 的 `rollback_ratio` 就这样错了很久，而 `pg_regression` 里断言的是
+`0.99`、`oracle_regression` 断的是 `9.09` —— 离线回归把错误口径固化成了预期。
+新增比率类指标时，先搜 `grep '* 100' adapters/`，确认没有第二处换算。
+
+### 44. 驱动版本没钉住传递依赖，等于没钉
+
+`requirements.txt` 写了 `motor==3.4.0`，但没写 `pymongo`。pip 解析到 `pymongo 4.17`
+后 motor 3.4 直接 `ImportError: cannot import name '_QUERY_OPTIONS'`，MongoDB 的
+查询页、监控、采集**同时失效**；又因为 `db_executor` 是在函数内 `import motor`，
+应用启动完全正常。
+
+- 钉库时把它的**主要传递依赖范围**一起写上（`pymongo>=4.9,<5.0`）；
+- 驱动缺失/版本冲突要在 `adapter_for()` 里降级，别让它变成 `dbm_up=0`；
+- 这类问题离线回归永远测不出（测试喂假客户端），只能靠真机跑一次。
+
+### 45. 「查询返回 0 行」和「查询不支持」在 SQL 层长得一模一样
+
+TiDB 8.5 的 `SHOW GLOBAL STATUS LIKE 'Questions'` 返回**空集**而不是报错；OB 4.4 的
+`information_schema.TABLES.data_length` **恒为 0**。两种情况都不会抛异常，代码会
+把它们当成「这次没采到」或「值是 0」，于是：
+
+- TiDB 的 QPS 类指标静默消失，覆盖率仍 97%；
+- OB 的 `dbm_disk_used_bytes = 0`，等于宣称「库是空的」，容量趋势画出断崖。
+
+规矩：**「测到的 0」要输出，「取不到」不输出，「不支持」要进缺口清单**。
+判据不是值本身，而是「查询是否成功 + 语义上该字段是否被这个版本填充」
+（OB 的判法是「有表却算出 0 字节」）。
+
 ---
 
-*最后更新：2026-11-25（M7 TiDB/StarRocks/Doris 代码完成，真机待验证）*
+*最后更新：2026-11-28（M7.5 真机验证：6 个库核对，修 6 个离线测不出的缺陷）*

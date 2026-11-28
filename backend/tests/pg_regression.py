@@ -229,7 +229,10 @@ async def test_derivation() -> None:
     await pgmod._collect_database(values, FakeConn(db_row=_db_row(), idx_row=_idx_row()))
     eq("upsert：commit", values.get("dbm_commit_total"), 1000.0)
     eq("upsert：rollback", values.get("dbm_rollback_total"), 10.0)
-    near("rollback_ratio = 10/(1000+10)*100", values.get("dbm_rollback_ratio"), 0.99)
+    # 声明层 unit="ratio" 就是 0~1；换算成百分比是 promql 的事（`* 100`）。
+    # 曾经这里断言 0.99（adapter 自己乘了 100），把双重换算固化成了「正确」。
+    near("rollback_ratio = 10/(1000+10)（0~1，不乘 100）",
+         values.get("dbm_rollback_ratio"), 0.009901, 0.0001)
     near("cache_hit_ratio = 900/1000", values.get("dbm_cache_hit_ratio"), 0.9)
     near("index_hit_ratio = 400/500", values.get("dbm_pg_index_hit_ratio"), 0.8)
     eq("deadlocks", values.get("dbm_deadlocks_total"), 0.0)
@@ -360,7 +363,8 @@ async def test_derivation() -> None:
         values, PgssConn(pgss_ok=True, pgss={"calls": 1000, "slow": 5, "total_ms": 5000}), 1001)
     eq("questions_total = sum(calls)", values.get("dbm_questions_total"), 1000.0)
     eq("slow_queries_total", values.get("dbm_slow_queries_total"), 5.0)
-    near("slow_query_ratio = 5/1000*100", values.get("dbm_slow_query_ratio"), 0.5)
+    near("slow_query_ratio = 5/1000（0~1，不乘 100）",
+         values.get("dbm_slow_query_ratio"), 0.005, 0.0001)
     eq("默认慢阈值随查询下发", PgssConn.last_args, (1000.0,))
 
     # 库自己配了阈值时要真的传到 SQL 参数里（只改返回值不传参 = 没生效）

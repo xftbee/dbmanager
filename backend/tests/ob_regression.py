@@ -162,12 +162,15 @@ def test_specs() -> None:
     # 「补上了」或「偷偷少了一项」都要变红
     cov = coverage("oceanbase")
     eq("缺口清单与 KNOWN_GAPS 一致", sorted(cov["missing"]), sorted(ob.KNOWN_GAPS))
-    eq("缺口数 7", len(ob.KNOWN_GAPS), 7)
+    # 2026-11-28 真机 OB CE 4.4.2.1 核对：SHOW GLOBAL STATUS 只有
+    # Threads_connected 与 Uptime 两行，MySQL 那套计数器整体不存在，
+    # 因此这 11 项从 EMITS 移到 KNOWN_GAPS。
+    eq("缺口数 18", len(ob.KNOWN_GAPS), 18)
     # 口径：语义适用 24 项标准指标（SQL_LIKE）+ 13 项 OB 原生 = 37 项 adapter 范围，
-    # 已采 30 项 → 30/37。平台指标（up / host_*）不计入分母，它们与库类型无关
+    # 已采 19 项 → 19/37。平台指标（up / host_*）不计入分母
     eq("adapter 范围 37 项（24 标准 + 13 原生）", cov["applicable"] - cov["collected_platform"], 37)
-    eq("已采 30 项", cov["collected"], 30)
-    eq("OB 覆盖率 = 30/37", cov["pct"], 81.1)
+    eq("已采 19 项", cov["collected"], 19)
+    eq("OB 覆盖率 = 19/37", cov["pct"], 51.4)
     # 云基线只建了 MySQL，OB 必须是 None（不建基准就不下结论）
     check("OB 云对齐率为 None（未建基准）", cov["cloud_pct"] is None, f"{cov['cloud_pct']}")
 
@@ -440,7 +443,13 @@ async def test_http() -> None:
         # 缺口清单里的指标要出现在目录里且标为未采集 —— 它们是 roadmap，不是不存在
         uncovered = [m["name"] for g in r.json()["groups"] for m in g["metrics"]
                      if not m["collected"] and not m["name"].startswith("dbm_host_")]
-        eq("目录标出 7 项未采集的缺口", sorted(uncovered), sorted([
+        eq("目录标出 18 项未采集的缺口", sorted(uncovered), sorted([
+            # MySQL 兼容层缺失（4.x 的 SHOW GLOBAL STATUS 只剩 2 项）
+            "dbm_questions_total", "dbm_slow_queries_total", "dbm_slow_query_ratio",
+            "dbm_commit_total", "dbm_rollback_total", "dbm_rollback_ratio",
+            "dbm_queries_read_total", "dbm_queries_write_total", "dbm_open_tables",
+            "dbm_connections_running", "dbm_connections_max_used",
+            # 语义不成立 / 无数据源
             "dbm_deadlocks_total", "dbm_tmp_disk_pct", "dbm_sort_disk_pct",
             "dbm_lock_wait_seconds_total", "dbm_lock_wait_avg_seconds",
             "dbm_replication_delay_seconds", "dbm_repl_thread_up",
@@ -449,8 +458,8 @@ async def test_http() -> None:
         r = await c.get("/api/v1/metrics/coverage", params={"db_type": "oceanbase"}, headers=h)
         eq("coverage 200", r.status_code, 200)
         body = r.json()
-        eq("OB 覆盖率 81.1%", body.get("pct"), 81.1)
-        eq("coverage 带缺口名单", len(body.get("missing") or []), 7)
+        eq("OB 覆盖率 51.4%", body.get("pct"), 51.4)
+        eq("coverage 带缺口名单", len(body.get("missing") or []), 18)
 
         r = await c.get("/api/v1/metrics/trends", params={"db_type": "oceanbase"}, headers=h)
         eq("trends 200", r.status_code, 200)
@@ -476,8 +485,11 @@ async def test_http() -> None:
         eq("模板接口 200", r.status_code, 200)
         rows = r.json().get("items") or []
         eq("OB 规则模板 17 条", len(rows), 17)
+        # 慢查询/活跃线程/回滚率这 3 条依赖的指标在 OB 上没有数据源，
+        # 模板会如实标为「不可用」而不是装进去当死规则
         unavailable = [t["name"] for t in rows if t.get("available") is False]
-        eq("OB 规则模板全部可出数（无死规则）", unavailable, [])
+        eq("OB 规则模板仅有 3 条不可用（缺数据源）", sorted(unavailable),
+           sorted(["活跃线程数偏高", "慢查询速率偏高", "事务回滚率偏高"]))
 
 
 # ─────────────────────────────────────────────────────────────

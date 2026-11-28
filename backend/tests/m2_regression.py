@@ -335,9 +335,10 @@ async def test_templates() -> None:
         check("MySQL up 可用", ok, why)
         ok, why = rts.metric_available("slow_queries_rate", "mysql")
         check("MySQL 慢查询率可用（M1 已采）", ok, why)
-        # OceanBase 目前复用 MySQL adapter（M4 才换独立 adapter），因此判为可用
+        # OceanBase 4.x 的 SHOW GLOBAL STATUS 只有 2 行（Threads_connected/Uptime），
+        # 没有 Slow_queries，慢查询率判为不可用才是诚实的（2026-11-28 真机核对）
         ok, why = rts.metric_available("slow_queries_rate", "oceanbase")
-        check("OceanBase 复用 MySQL 采集链路 → 判为可用", ok, why)
+        check("OceanBase 无慢查询累计量 → 判为不可用", not ok, why)
         ok, why = rts.metric_available("slow_queries_rate", "oracle")
         check("Oracle 慢查询率不可用（未接 adapter）", not ok, why)
         check("不可用原因写清库类型", "oracle" in why, why)

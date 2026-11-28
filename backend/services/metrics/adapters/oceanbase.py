@@ -132,18 +132,7 @@ class OceanBaseAdapter(BaseAdapter):
         # ── 标准层：OB 的 MySQL 兼容层 + 本适配器的 OB 原生换算 ──
         "dbm_uptime_seconds",
         "dbm_connections_current",
-        "dbm_connections_running",
-        "dbm_connections_max_used",
         "dbm_connections_limit",
-        "dbm_questions_total",
-        "dbm_slow_queries_total",
-        "dbm_open_tables",
-        "dbm_commit_total",
-        "dbm_rollback_total",
-        "dbm_queries_read_total",
-        "dbm_queries_write_total",
-        "dbm_slow_query_ratio",
-        "dbm_rollback_ratio",
         "dbm_lock_waits_current",
         "dbm_disk_used_bytes",
         "dbm_disk_used_pct",
@@ -163,10 +152,27 @@ class OceanBaseAdapter(BaseAdapter):
         "dbm_ob_queue_time_avg_seconds",
     )
 
-    #: 语义上适用但本版**尚未实现**的标准指标。列在这里是为了让
-    #: `coverage("oceanbase").pct` 的分母诚实（24 项适用、17 项已采），
-    #: 而不是从 canonical 里删掉 `oceanbase` 假装「OB 不需要这些」。
+    #: 语义上适用但**这个库上确实没有数据源**的标准指标。
+    #: 列在这里是为了让 `coverage("oceanbase").pct` 的分母诚实：既算进「应该采」，
+    #: 又不在 EMITS 里假装「已实现」。
+    #:
+    #: 2026-11-28 在 OB CE 4.4.2.1 上实测：`SHOW GLOBAL STATUS` 只有 2 行
+    #: （Threads_connected、Uptime），MySQL 那套计数器整体不存在；而且
+    #: `SHOW GLOBAL STATUS LIKE 'X'` 返回**空集**而非报错，极易被误判成
+    #: 「这次没采到」。累计量只能读 sys 租户的 GV$SYSSTAT，而普通实例通常
+    #: 只给用户租户凭据，所以不计入「已实现」。
     KNOWN_GAPS: Tuple[str, ...] = (
+        "dbm_questions_total",          # 仅 sys 租户 GV$SYSSTAT 有 sql 计数
+        "dbm_slow_queries_total",
+        "dbm_slow_query_ratio",
+        "dbm_commit_total",             # GV$SYSSTAT 无 commit/rollback count
+        "dbm_rollback_total",
+        "dbm_rollback_ratio",
+        "dbm_queries_read_total",
+        "dbm_queries_write_total",
+        "dbm_open_tables",
+        "dbm_connections_running",
+        "dbm_connections_max_used",
         "dbm_deadlocks_total",          # OB 无 Innodb_deadlocks；死锁需 __all_virtual_deadlock
         "dbm_tmp_disk_pct",             # 无 Created_tmp_disk_tables 计数器
         "dbm_sort_disk_pct",            # 无 Sort_merge_passes 计数器
@@ -340,7 +346,8 @@ async def _collect_capacity(cursor: Any, values: Dict[SeriesKey, float],
         rows = await _rows(
             cursor,
             """
-            SELECT COALESCE(SUM(COALESCE(data_length, 0) + COALESCE(index_length, 0)), 0) AS bytes
+            SELECT COALESCE(SUM(COALESCE(data_length, 0) + COALESCE(index_length, 0)), 0) AS bytes,
+                   COUNT(*) AS tables
             FROM information_schema.TABLES
             WHERE table_schema NOT IN
                   ('information_schema', 'mysql', 'performance_schema', 'sys', 'oceanbase')
@@ -353,7 +360,15 @@ async def _collect_capacity(cursor: Any, values: Dict[SeriesKey, float],
         return
 
     v = _pick(rows[0], "bytes") if rows else None
+    tables = _pick(rows[0], "tables") if rows else None
     if v is not None:
+        # OB 4.x 的 information_schema.TABLES 不填 data_length/index_length（恒为 0）。
+        # 有表却算出 0 字节不是「空库」，是「这个字段不可用」—— 输出 0 会让容量
+        # 趋势画出跌到零的断崖，也会让「库快满了」的判断永远不成立。
+        # 2026-11-28 在 OB CE 4.4.2.1 上用 labdb(1 张表, 100 行) 实测到 0。
+        if v == 0 and tables not in (None, 0):
+            logger.debug("OB 数据量不可用（data_length 恒 0，%s 张表）：不输出 disk_used_bytes", tables)
+            return
         values["dbm_disk_used_bytes"] = v
         _disk_cache[instance_id] = (now, int(v))
 

@@ -166,9 +166,12 @@ async def _collect_database(values: Dict[SeriesKey, float], conn: Any) -> None:
         values["dbm_rollback_total"] = rollback
 
     total_xact = None if commit is None or rollback is None else commit + rollback
+    # 声明层的 unit="ratio" 就是 0~1。这里不能乘 100：趋势层的 promql 已经写了
+    # `dbm_rollback_ratio * 100`，adapter 再乘一次就变成 0~10000，模板阈值 20 会
+    # 被任何 1% 以上的回滚率击穿。2026-11-28 在真机 PG 18.7 上实测到 6.32（应为 0.0632）。
     ratio = _ratio(rollback, total_xact, 6)
     if ratio is not None:
-        values["dbm_rollback_ratio"] = round(ratio * 100.0, 2)
+        values["dbm_rollback_ratio"] = round(ratio, 6)
 
     hit, read = _flt(row["hit"]), _flt(row["read"])
     cache = _ratio(hit, None if hit is None or read is None else hit + read)
@@ -354,7 +357,8 @@ async def _collect_statements(values: Dict[SeriesKey, float], conn: Any,
         values["dbm_slow_queries_total"] = slow
         ratio = _ratio(slow, calls, 6)
         if ratio is not None:
-            values["dbm_slow_query_ratio"] = round(min(ratio * 100.0, 100.0), 2)
+            # 同上：保持 0~1，换算交给 promql，否则慢查询占比越过 100 被 clamp 成 100%
+            values["dbm_slow_query_ratio"] = round(min(ratio, 1.0), 6)
 
 
 # ── 复制：主库看下游、备库看回放 ──────────────────────────────────────────

@@ -175,18 +175,36 @@ def _collect_from_info(info: Dict[str, Any]) -> Dict[SeriesKey, float]:
     put("dbm_redis_ops_per_sec", _num(info.get("instantaneous_ops_per_sec")))
     put("dbm_redis_connected_slaves", _num(info.get("connected_slaves")))
 
-    # keyspace 段形如 {'db0': 'keys=12,expires=3,avg_ttl=0', 'db1': ...}
+    # keyspace 段有两种形态，必须都认：
+    #   原始协议：{'db0': 'keys=12,expires=3,avg_ttl=0'}
+    #   redis-py 4+（decode_responses=True）：{'db0': {'keys': 12, 'expires': 3, ...}}
+    # 只处理字符串形态时，`dbm_redis_keys` 在 redis-py 5.x 上**永远采不到** ——
+    # 2026-11-28 在真机 Redis 7.4.1 上撞到：dbsize=102，指标却整条缺失。
     keys_total = 0.0
     found_keys = False
     for key, raw in info.items():
-        if not str(key).startswith("db") or not isinstance(raw, str):
+        name = key.decode("utf-8", "ignore") if isinstance(key, bytes) else str(key)
+        if not name.startswith("db") or not name[2:].isdigit():
             continue
-        for part in raw.split(","):
-            if part.startswith("keys="):
-                num = _num(part.split("=", 1)[1])
-                if num is not None:
-                    keys_total += num
-                    found_keys = True
+        if isinstance(raw, dict):
+            num = _num(raw.get("keys"))
+        elif isinstance(raw, str):
+            num = None
+            for part in raw.split(","):
+                if part.startswith("keys="):
+                    num = _num(part.split("=", 1)[1])
+                    break
+        elif isinstance(raw, bytes):
+            num = None
+            for part in raw.decode("utf-8", "ignore").split(","):
+                if part.startswith("keys="):
+                    num = _num(part.split("=", 1)[1])
+                    break
+        else:
+            num = None
+        if num is not None:
+            keys_total += num
+            found_keys = True
     if found_keys:
         values["dbm_redis_keys"] = keys_total
 

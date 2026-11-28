@@ -24,6 +24,7 @@
 | M5 Oracle | ✅ 2026-11-25 代码完成（⚠️ 未真机验证） | 49 项语义适用 / 38 项已采集（21 标准 + 17 原生）/ 覆盖率 100% / 185 项回归 / 新增 `OracleExecutor` 与前端类型 |
 | M6 MongoDB / Redis / ClickHouse / DM8 | ✅ 2026-11-25 代码完成（⚠️ 未真机验证） | 注册表 144 项 / 四类库 93 项已采集（48 原生）/ MongoDB·Redis·ClickHouse 覆盖率 100%、DM8 95% / 238 项回归 / greenplum·opengauss 复用 PG adapter |
 | M7 TiDB / StarRocks / Doris | ✅ 2026-11-25 代码完成（⚠️ 未真机验证） | 注册表 176 项 / 三类库 60 项已采集（32 原生）/ TiDB 97.0%、StarRocks 88.2%、Doris 86.7% / 252 项回归 / **拆掉 SQL_LIKE 哨兵，修掉 3 类库的假覆盖** |
+| M7.5 真机验证 | ✅ 2026-11-28（6 个库验证 / DM8 端口未开） | 新增 `tests/real_env_verify.py` / 修 6 个离线测不出的缺陷（motor 冲突、双重 ×100、Redis 键数、TiDB 8.5 无 STATUS、TiDB 容量字符串、OB 假零）/ TiDB 97.0%→57.6%、OB 81.1%→51.4% 为**纠偏后的真实值** / 全量回归 16 套件 27.2s |
 
 ---
 
@@ -698,6 +699,45 @@ StarRocks / Doris 再额外摘掉 `questions_total` / `commit_total` / `rollback
 | TiDB | `TIKV_STORE_STATUS` / `TIKV_REGION_PEERS` 是否都需要 `PROCESS` 权限；`mysql.tidb` 的 `tikv_gc_safe_point` 格式在 5.x/6.x/7.x 是否一致（当前兼容 `%Y%m%d-…%z` 与 `%Y-%m-%d …%z` 两种）；`TIDB_TRX` 需 4.0.7+；`DDL_JOBS.start_time` 在极老 job 上是否为 NULL |
 | StarRocks | `SHOW PROC '/backends'` 的 `MaxDiskUsedPct` 在 2.x / 3.x 是否都带 `%`；`/cluster_balance` 的实际形态（三形态兼容已覆盖，但没见过 3.x 真实输出）；`information_schema.loads` 需 2.4+ |
 | Doris | `SHOW PROC '/backends'` 在 1.2 / 2.0 的列名差异；`SHOW PROCESSLIST` 是否有 `Command` 列（无此列时只出连接总数）；`/cluster_balance` 的实际形态 |
+
+---
+
+## 八之五、真机验证（2026-11-28）：M1~M7 的第一次端到端核对
+
+上面的「待核对」清单，2026-11-28 用阿里云 ECS 实验环境的 8 个实例核掉了一部分。
+完整报告见 **`docs/REAL-ENV-VERIFY-2026-11-28.md`**，这里只留结论与影响。
+
+验证方式是让**真实 adapter 连真库**跑一遍，对照 `EMITS` / `KNOWN_GAPS`，
+新增 `tests/real_env_verify.py`（凭据走 `DBM_REAL_ENVS` 环境变量，不落仓库）。
+退出码 1 的条件是「声明了却采不到，且既不在条件性清单也不在 `KNOWN_GAPS`」。
+
+| 库 | 版本 | 声明 | 能力覆盖 | 本次实采 | 结论 |
+|---|---|---:|---|---:|---|
+| MySQL | 8.0.42 | 48 | 100% | 44 | 通过（4 项条件性） |
+| PostgreSQL | 18.7 | 24 | 100% | 17 | 通过，但修掉回滚率双重换算 |
+| Redis | 7.4.1 | 23 | 100% | 20 | 通过，但修掉键数永久缺失 |
+| MongoDB | 8.0.9 | 24 | 100% | 22 | 通过，但先修掉 motor/pymongo 冲突 |
+| TiDB | 8.5.8 | 32 → **19** | 97.0% → **57.6%** | 16 | **8.5 已无 MySQL 兼容计数器** |
+| OceanBase | 4.4.2.1 | 30 → **19** | 81.1% → **51.4%** | 11 | **SHOW GLOBAL STATUS 只剩 2 行** |
+| DM8 | 社区镜像 | 19 | — | — | 5236 未开放，未验证 |
+
+六个用离线回归测不出来的缺陷：
+
+1. `motor==3.4.0` 与 `pymongo 4.17` 不兼容 → MongoDB 查询页 / 监控 / 采集**同时失效**，
+   且应用启动不报错（`db_executor` 在函数内导入）。修：`motor==3.7.1` + 钉住 pymongo。
+2. PG / Oracle 的 `rollback_ratio`、PG 的 `slow_query_ratio` 在 adapter 里乘了 100，
+   而 promql 也乘 100 → 回滚率告警永久触发、命中率告警永不触发。修 3 处。
+3. Redis 键数：`redis-py` 5.x 把 `INFO` keyspace 解析成嵌套字典，代码只认字符串 →
+   真机 `dbsize=102` 而指标缺失。
+4. TiDB 8.5：`SHOW GLOBAL STATUS` 只剩 16 项，且 `LIKE 'X'` 返回**空集而非报错**，
+   18 项声明永远采不到而覆盖率仍显示正常。修：连接数走 `PROCESSLIST`，14 项进缺口。
+5. TiDB 容量是 `'20GiB'` 字符串；`TIDB_TRX` 空表 `SUM` 为 NULL；慢日志 0 条被当成
+   「没采到」—— 三者都让指标静默消失。
+6. OB 的 `information_schema.TABLES.data_length` 恒为 0，输出 0 等于宣称「库是空的」。
+
+结论写在方法论层面：**`EMITS` 是手写常量，不是事实**；离线回归会把错误口径固化成
+预期（PG 的 `0.99`、OB 的 `30/37` 都这样绿过）；协议兼容 ≠ 指标同源，而
+「语句支持但只剩个壳」比「语句不支持」更难发现。
 
 ---
 

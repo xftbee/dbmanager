@@ -13,7 +13,11 @@ cryptography==50.0.2
 aiomysql==0.2.0
 pymysql<2.0
 asyncpg==0.29.0
-motor==3.4.0
+# motor 3.4 只兼容 pymongo<4.9；pymongo 是 motor 的传递依赖，不写死会被 pip 解到 4.17，
+# 表现为 import motor 时 `cannot import name '_QUERY_OPTIONS'` —— Mongo 查询页与监控同时失效。
+# 3.7.1 起兼容 pymongo 4.9~4.17，且仍支持 Python 3.9。
+motor==3.7.1
+pymongo>=4.9,<5.0
 redis==5.0.4
 aiofiles==23.2.1
 pandas==2.2.2

@@ -152,25 +152,12 @@ class TiDBAdapter(BaseAdapter):
     db_type = "tidb"
 
     EMITS: Tuple[str, ...] = (
-        # ── 标准层：TiDB 的 MySQL 兼容层 ──
+        # ── 标准层：8.5 真机核对后仍在的项 ──
         "dbm_uptime_seconds",
         "dbm_connections_current",
         "dbm_connections_running",
-        "dbm_connections_max_used",
         "dbm_connections_limit",
-        "dbm_questions_total",
-        "dbm_slow_queries_total",
         "dbm_lock_waits_current",
-        "dbm_open_tables",
-        "dbm_conn_errors_total",
-        "dbm_threads_cached",
-        "dbm_threads_created_total",
-        "dbm_commit_total",
-        "dbm_rollback_total",
-        "dbm_queries_read_total",
-        "dbm_queries_write_total",
-        "dbm_slow_query_ratio",
-        "dbm_rollback_ratio",
         "dbm_disk_used_bytes",
         "dbm_disk_used_pct",
         # ── TiDB 原生层 ──
@@ -188,10 +175,30 @@ class TiDBAdapter(BaseAdapter):
         "dbm_tidb_coprocessor_wait_avg_seconds",
     )
 
-    #: 语义上适用但本版**尚未实现**的标准指标。列在这里是为了让
-    #: `coverage("tidb").pct` 的分母诚实，而不是从 canonical 里删掉 tidb
-    #: 假装「TiDB 不需要死锁统计」。
+    #: 语义上适用但**这个库上确实没有数据源**的标准指标。
+    #: 列在这里是为了让 `coverage("tidb").pct` 的分母诚实：既要算进「应该采」，
+    #: 又不能在 EMITS 里假装「已实现」。
+    #:
+    #: 2026-11-28 在 TiDB 8.5.8 上逐条核对：`SHOW GLOBAL STATUS` 只剩 16 项
+    #: （Ssl_*、Uptime、ddl_schema_version、server_id、tidb_gc_*），下列 MySQL
+    #: 兼容计数器**在该库上不存在**，而 `LIKE 'X'` 返回空集而非报错，很容易
+    #: 被误判成「这次没采到」。
     KNOWN_GAPS: Tuple[str, ...] = (
+        # SHOW GLOBAL STATUS 已无 Questions / Com_*；STATEMENTS_SUMMARY 是
+        # 可被淘汰的窗口表，拿它做 counter 会让 rate() 出负数
+        "dbm_questions_total",
+        "dbm_slow_queries_total",
+        "dbm_slow_query_ratio",
+        "dbm_commit_total",
+        "dbm_rollback_total",
+        "dbm_rollback_ratio",
+        "dbm_queries_read_total",
+        "dbm_queries_write_total",
+        "dbm_open_tables",
+        "dbm_connections_max_used",
+        "dbm_threads_cached",
+        "dbm_threads_created_total",
+        "dbm_conn_errors_total",
         # TiDB 确实检测死锁（ERROR 1213），但没有与 MySQL Innodb_deadlocks
         # 对应的累计视图；information_schema.deadlocks 是 6.x 才有且只保留最近若干条
         "dbm_deadlocks_total",
@@ -220,6 +227,7 @@ class TiDBAdapter(BaseAdapter):
             async with connection.cursor(aiomysql.DictCursor) as cursor:
                 status, variables = await _fetch_status_vars(cursor)
                 _collect_status(values, status, variables)
+                await _collect_connections(cursor, values)
                 await _collect_capacity(cursor, values, instance_id, disk_ttl)
                 await _collect_tikv_stores(cursor, values)
                 await _collect_region_peers(cursor, values)
@@ -270,58 +278,92 @@ def _s(status: Dict[str, Any], key: str) -> Optional[float]:
 
 def _collect_status(values: Dict[SeriesKey, float], status: Dict[str, Any],
                     variables: Dict[str, Any]) -> None:
-    """标准层里能由 TiDB 兼容变量直接折算的部分。
+    """只保留 TiDB 8.x 上**确实还有**的变量。
 
-    只放**在 TiDB 上确实存在**的变量。`Innodb_*` 系列一个都不在这里 ——
-    TiDB 没有 InnoDB，硬映射会让「没有」伪装成「是 0」。
+    2026-11-28 在真机 TiDB 8.5.8 上核对过：`SHOW GLOBAL STATUS` 只剩 16 项
+    （Ssl_*、Uptime、ddl_schema_version、server_id、tidb_gc_*），MySQL 兼容层的
+    Questions / Com_commit / Threads_connected / Open_tables **全部消失**；
+    而且 `SHOW GLOBAL STATUS LIKE 'Questions'` 返回的是**空集而不是报错**，
+    用 LIKE 逐条取值的写法会静默得到「没有这个指标」。
+
+    所以这里只信 Uptime。其余 MySQL 语义项已移到 KNOWN_GAPS —— 它们不是
+    「这次没采到」，而是这个库上根本没有对应数据源。
     """
     direct = {
         "dbm_uptime_seconds": "Uptime",
-        "dbm_connections_current": "Threads_connected",
-        "dbm_connections_running": "Threads_running",
-        "dbm_connections_max_used": "Max_used_connections",
-        "dbm_questions_total": "Questions",
-        "dbm_slow_queries_total": "Slow_queries",
-        "dbm_open_tables": "Open_tables",
-        "dbm_threads_cached": "Threads_cached",
-        "dbm_threads_created_total": "Threads_created",
-        "dbm_commit_total": "Com_commit",
-        "dbm_rollback_total": "Com_rollback",
-        "dbm_queries_read_total": "Com_select",
     }
     for name, key in direct.items():
         v = _s(status, key)
         if v is not None:
             values[name] = v
 
+    # max_connections=0 在 TiDB 里表示**不限制**，不是「上限为 0」。
+    # 输出 0 会让 `current / clamp_min(limit,1) * 100` 直接炸成百分之几万。
     limit = _flt(variables.get("max_connections"))
-    if limit is not None:
+    if limit is not None and limit > 0:
         values["dbm_connections_limit"] = limit
 
-    # 连接失败拆两类，口径与 MySQL adapter 一致，便于跨库对比
-    rejected = _s(status, "Connection_errors_max_connections")
-    if rejected is not None:
-        values[labeled("dbm_conn_errors_total", type="max_connect")] = rejected
-    aborted = _s(status, "Aborted_connects")
-    if aborted is not None:
-        values[labeled("dbm_conn_errors_total", type="aborted")] = aborted
 
-    # 写类语句 = insert + update + delete + replace
-    parts = [_s(status, "Com_insert"), _s(status, "Com_update"),
-             _s(status, "Com_delete"), _s(status, "Com_replace")]
-    present = [p for p in parts if p is not None]
-    if present:
-        values["dbm_queries_write_total"] = sum(present)
+async def _collect_connections(cursor: Any, values: Dict[SeriesKey, float]) -> None:
+    """连接数改走 PROCESSLIST。
 
-    slow_ratio = _ratio(_s(status, "Slow_queries"), _s(status, "Questions"))
-    if slow_ratio is not None:
-        values["dbm_slow_query_ratio"] = slow_ratio
+    MySQL 兼容层的 Threads_connected/Threads_running 在 TiDB 8.5 已不存在，
+    但 `information_schema.PROCESSLIST` 一直可用，且语义与 MySQL 一致：
+    总行数 = 当前会话数，COMMAND != 'Sleep' = 正在执行的连接。
+    """
+    rows = await _try_rows(cursor, (
+        ("SELECT COMMAND, COUNT(*) AS n FROM information_schema.PROCESSLIST "
+         "GROUP BY COMMAND", None),
+        ("SELECT COMMAND, COUNT(*) AS n FROM INFORMATION_SCHEMA.PROCESSLIST "
+         "GROUP BY COMMAND", None),
+    ))
+    if not rows:
+        return
+    total = 0.0
+    running = 0.0
+    for row in rows:
+        n = _pick(row, "n")
+        if n is None:
+            continue
+        total += n
+        cmd = str(_pick_raw(row, "command") or "").strip().lower()
+        if cmd and cmd != "sleep":
+            running += n
+    values["dbm_connections_current"] = total
+    values["dbm_connections_running"] = running
 
-    commit, rollback = _s(status, "Com_commit"), _s(status, "Com_rollback")
-    if commit is not None and rollback is not None:
-        ratio = _ratio(rollback, commit + rollback)
-        if ratio is not None:
-            values["dbm_rollback_ratio"] = ratio
+    limit = _flt(values.get("dbm_connections_limit"))
+    if limit is not None and 0 < limit < total:
+        # 只有真的有静态上限时才告警；TiDB 默认 unlimited，算比例没有意义
+        logger.debug("TiDB 连接数 %s 超过 max_connections %s", total, limit)
+
+
+def parse_size_bytes(text: Any) -> Optional[float]:
+    """把 `20GiB` / `18.71GiB` / `512MiB` / `10240` 解析成字节数。
+
+    TiDB 8.5 的 `TIKV_STORE_STATUS.CAPACITY/AVAILABLE` 是**带单位的字符串**，
+    直接 float() 会得到 None，于是容量水位整条静默缺失（真机实测踩到）。
+    """
+    if text is None:
+        return None
+    if isinstance(text, (int, float)):
+        return float(text)
+    raw = str(text).strip()
+    if not raw:
+        return None
+    units = (
+        ("tib", 1024 ** 4), ("tb", 1000 ** 4), ("ti", 1024 ** 4),
+        ("gib", 1024 ** 3), ("gb", 1000 ** 3), ("gi", 1024 ** 3),
+        ("mib", 1024 ** 2), ("mb", 1000 ** 2), ("mi", 1024 ** 2),
+        ("kib", 1024), ("kb", 1000), ("ki", 1024),
+        ("b", 1),
+    )
+    low = raw.lower()
+    for suffix, factor in units:
+        if low.endswith(suffix):
+            num = _flt(raw[: -len(suffix)].strip())
+            return None if num is None else num * factor
+    return _flt(raw)
 
 
 # ── 容量：业务数据量（缓存，information_schema 扫描较重） ────────────────
@@ -398,8 +440,9 @@ async def _collect_tikv_stores(cursor: Any, values: Dict[SeriesKey, float]) -> N
     available = None
     regions = None
     for row in rows:
-        cap = _pick(row, "capacity")
-        ava = _pick(row, "available", "available_size")
+        # CAPACITY/AVAILABLE 在 8.x 是 '20GiB' 这种带单位字符串，7.x 是纯数字
+        cap = parse_size_bytes(_pick_raw(row, "capacity"))
+        ava = parse_size_bytes(_pick_raw(row, "available", "available_size"))
         if cap is not None:
             total = (total or 0.0) + cap
         if ava is not None:
@@ -506,10 +549,13 @@ async def _collect_trx(cursor: Any, values: Dict[SeriesKey, float]) -> None:
         表现为「一个跑批任务把集群拖慢」，而慢查询里每条 SQL 都很快，看不出来
     """
     rows = await _try_rows(cursor, (
-        ("SELECT SUM(CASE WHEN state = 'LockWaiting' THEN 1 ELSE 0 END) AS waiting, "
-         "MAX(mem_buffer_bytes) AS mem FROM information_schema.TIDB_TRX", None),
-        ("SELECT SUM(CASE WHEN STATE = 'LockWaiting' THEN 1 ELSE 0 END) AS waiting, "
-         "MAX(MEM_BUFFER_BYTES) AS mem FROM INFORMATION_SCHEMA.TIDB_TRX", None),
+        # SUM/MAX 在空表上返回 NULL：必须 COALESCE 成 0。
+        # TIDB_TRX 为空 = 「当前没有事务」，是**测到的 0**，不是「没测到」。
+        # 不 COALESCE 的话，一个空闲集群的这两个指标会永久缺失（真机踩到）。
+        ("SELECT COALESCE(SUM(CASE WHEN state = 'LockWaiting' THEN 1 ELSE 0 END), 0) AS waiting, "
+         "COALESCE(MAX(mem_buffer_bytes), 0) AS mem FROM information_schema.TIDB_TRX", None),
+        ("SELECT COALESCE(SUM(CASE WHEN STATE = 'LockWaiting' THEN 1 ELSE 0 END), 0) AS waiting, "
+         "COALESCE(MAX(MEM_BUFFER_BYTES), 0) AS mem FROM INFORMATION_SCHEMA.TIDB_TRX", None),
     ))
     if not rows:
         return
@@ -549,8 +595,14 @@ async def _collect_slow_query(cursor: Any, values: Dict[SeriesKey, float]) -> No
         return
     row = rows[0]
     total = _pick(row, "total")
-    # 窗口内 0 条样本时（慢日志未开启 / 刚启动），比例全是无意义，输出 0 会被当正常
-    if not total:
+    if total is None:
+        return
+    if total == 0:
+        # 查询成功且窗口内 0 条：这是**测到的 0**，要输出。
+        # 只有「慢日志没开 / 视图不存在」才是没测到 —— 那种情况已经在上面的
+        # `if not rows: return` 里跳过了。把 0 一起吞掉会让空闲集群的
+        # 「最近慢查询数」整条消失，值班时无法区分「没有」和「没采」。
+        values["dbm_tidb_slow_query_recent"] = 0.0
         return
 
     slow = _pick(row, "slow")

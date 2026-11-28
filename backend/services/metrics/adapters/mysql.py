@@ -438,24 +438,40 @@ async def _collect_replication(cursor: Any, values: Dict[SeriesKey, float],
         return
 
     delay: Optional[float] = None
-    try:
-        await cursor.execute("SHOW SLAVE STATUS")
-        slave_row = await cursor.fetchone()
-        if slave_row and cursor.description:
-            cols = [d[0] for d in cursor.description]
-            record = dict(zip(cols, slave_row))
-            raw = record.get("Seconds_Behind_Master")
-            if raw is not None:
-                delay = float(raw)
-            # 线程状态只有在确认是从库（有 IO/SQL 线程字段）时才输出
-            for thread, field in (("io", "Slave_IO_Running"), ("sql", "Slave_SQL_Running")):
-                state = record.get(field)
-                if state is not None:
-                    values[labeled("dbm_repl_thread_up", thread=thread)] = (
-                        1.0 if str(state).strip().lower() == "yes" else 0.0
-                    )
-    except Exception:
-        delay = None
+    # MySQL 8.0.22 起 `SHOW SLAVE STATUS` 标为弃用（8.0.42 会回一条 Warning），
+    # 9.x 可能直接移除；`SHOW REPLICA STATUS` 是替代写法，但 5.7 与部分分支没有。
+    # 两套列名也不同（Replica_IO_Running / Slave_IO_Running），所以逐个试。
+    stmts = (
+        ("SHOW REPLICA STATUS", ("Replica_IO_Running", "Replica_SQL_Running")),
+        ("SHOW SLAVE STATUS", ("Slave_IO_Running", "Slave_SQL_Running")),
+    )
+    record: Optional[Dict[str, Any]] = None
+    thread_fields: Tuple[str, ...] = ()
+    for sql, fields in stmts:
+        try:
+            await cursor.execute(sql)
+            row = await cursor.fetchone()
+            if row and cursor.description:
+                cols = [d[0] for d in cursor.description]
+                record = dict(zip(cols, row))
+                thread_fields = fields
+                break
+        except Exception:  # noqa: BLE001  5.7 / MariaDB 不认新语法
+            continue
+
+    if record is not None:
+        raw = record.get("Seconds_Behind_Master")
+        if raw is None:
+            raw = record.get("Seconds_Behind_Source")
+        if raw is not None:
+            delay = float(raw)
+        # 线程状态只有在确认是从库（有 IO/SQL 线程字段）时才输出
+        for thread, field in zip(("io", "sql"), thread_fields):
+            state = record.get(field)
+            if state is not None:
+                values[labeled("dbm_repl_thread_up", thread=thread)] = (
+                    1.0 if str(state).strip().lower() == "yes" else 0.0
+                )
     _repl_cache[instance_id] = (now, delay)
     if delay is not None:
         values["dbm_replication_delay_seconds"] = delay

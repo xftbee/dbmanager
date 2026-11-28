@@ -434,7 +434,8 @@ def _collect_stats(values: Dict[SeriesKey, float], stats: Dict[str, float],
         values["dbm_rollback_total"] = rollbacks
     ratio = _ratio(rollbacks, (commits or 0) + (rollbacks or 0))
     if commits is not None and rollbacks is not None and ratio is not None:
-        values["dbm_rollback_ratio"] = round(ratio * 100, 2)
+        # 与 PostgreSQL 同一个坑：unit="ratio" 是 0~1，promql 里才 *100
+        values["dbm_rollback_ratio"] = round(ratio, 6)
 
     # 锁：enqueue time 单位是 1/100 秒
     deadlocks = s("enqueue deadlocks")

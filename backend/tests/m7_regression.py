@@ -121,7 +121,7 @@ def test_specs() -> None:
     section("A 声明层")
 
     expected = {
-        "tidb": (TiDBAdapter, 12, 32),
+        "tidb": (TiDBAdapter, 12, 19),
         "starrocks": (StarRocksAdapter, 11, 15),
         "doris": (DorisAdapter, 9, 13),
     }
@@ -153,7 +153,7 @@ def test_specs() -> None:
         eq(f"{adapter.db_type}: EMITS 每项都有采集代码", orphan, [])
 
     # 缺口清单必须与 coverage().missing 逐项相等（补上了或又漏一项都会变红）
-    for db, adapter, want_pct in ((("tidb"), TiDBAdapter, 97.0),
+    for db, adapter, want_pct in (("tidb", TiDBAdapter, 57.6),
                                   ("starrocks", StarRocksAdapter, 88.2),
                                   ("doris", DorisAdapter, 86.7)):
         cov = coverage(db)
@@ -161,7 +161,16 @@ def test_specs() -> None:
         eq(f"{db}: 覆盖率 {want_pct}%", cov["pct"], want_pct)
         check(f"{db}: 云对齐率为 None（未建基准）", cov["cloud_pct"] is None)
 
-    eq("tidb 缺口只有死锁", list(TiDBAdapter.KNOWN_GAPS), ["dbm_deadlocks_total"])
+    # 2026-11-28 真机 TiDB 8.5.8 核对后的结论：`SHOW GLOBAL STATUS` 只剩 16 项，
+    # MySQL 兼容计数器整体不存在（LIKE 查还返回空集而不是报错）。
+    # 这 14 项不是「待实现」，是「该库无数据源」，所以必须在 KNOWN_GAPS 里。
+    eq("tidb 缺口 14 项（8.5 无 MySQL 兼容计数器）", sorted(TiDBAdapter.KNOWN_GAPS), sorted([
+        "dbm_questions_total", "dbm_slow_queries_total", "dbm_slow_query_ratio",
+        "dbm_commit_total", "dbm_rollback_total", "dbm_rollback_ratio",
+        "dbm_queries_read_total", "dbm_queries_write_total", "dbm_open_tables",
+        "dbm_connections_max_used", "dbm_threads_cached", "dbm_threads_created_total",
+        "dbm_conn_errors_total", "dbm_deadlocks_total",
+    ]))
     eq("starrocks 缺口 2 项", sorted(StarRocksAdapter.KNOWN_GAPS),
        ["dbm_slow_queries_total", "dbm_uptime_seconds"])
     eq("doris 缺口 2 项", sorted(DorisAdapter.KNOWN_GAPS),
@@ -437,8 +446,7 @@ async def test_tidb() -> None:
 
     section("B5 TiDB 折算")
 
-    # ① 标准层不产生任何 InnoDB 指标
-    status = {"Variable_name": "x", "Value": "x"}
+    # ① 标准层只剩 Uptime：MySQL 兼容计数器在 TiDB 8.5 上整体不存在
     status = {
         "Uptime": "1000", "Threads_connected": "20", "Threads_running": "5",
         "Max_used_connections": "50", "Questions": "10000", "Slow_queries": "10",
@@ -446,34 +454,52 @@ async def test_tidb() -> None:
         "Com_commit": "900", "Com_rollback": "100", "Com_select": "8000",
         "Com_insert": "100", "Com_update": "50", "Com_delete": "20", "Com_replace": "10",
         "Connection_errors_max_connections": "2", "Aborted_connects": "7",
-        # 下面这些在 TiDB 上不存在，硬塞进来也不该被输出
         "Innodb_buffer_pool_read_requests": "999", "Innodb_row_lock_time": "999",
         "Innodb_deadlocks": "9", "Innodb_log_waits": "9",
     }
     v = {}
     tmod._collect_status(v, status, {"max_connections": "1000"})
     eq("TiDB: uptime", v.get("dbm_uptime_seconds"), 1000.0)
-    eq("TiDB: 连接数", v.get("dbm_connections_current"), 20.0)
     eq("TiDB: 连接上限", v.get("dbm_connections_limit"), 1000.0)
-    eq("TiDB: 写类语句 100+50+20+10", v.get("dbm_queries_write_total"), 180.0)
-    near("TiDB: 慢查询占比 10/10000", v.get("dbm_slow_query_ratio"), 0.001)
-    near("TiDB: 回滚率 100/1000", v.get("dbm_rollback_ratio"), 0.1)
+    # 即使 status 字典里塞进了这些键（有些分支版本会多打几个），也不能采信：
+    # 真机 8.5.8 上它们不存在，采信等于把伪造值写进告警
+    for absent in ("dbm_connections_current", "dbm_queries_write_total",
+                   "dbm_slow_query_ratio", "dbm_rollback_ratio",
+                   "dbm_questions_total", "dbm_open_tables", "dbm_commit_total"):
+        eq(f"TiDB: 不采信 {absent}（8.5 无该数据源）", absent in v, False)
     eq("TiDB: 不输出 Innodb 缓冲池命中率",
        "dbm_innodb_buffer_pool_hit_ratio" in v, False)
     eq("TiDB: 不输出 Innodb 锁等待时长", "dbm_lock_wait_seconds_total" in v, False)
     eq("TiDB: 不输出 Innodb 死锁", "dbm_deadlocks_total" in v, False)
     eq("TiDB: 不输出 Innodb log waits", "dbm_log_waits_total" in v, False)
-    eq("TiDB: 连接失败拆两类（max_connect）",
-       v.get(("dbm_conn_errors_total", (("type", "max_connect"),))), 2.0)
-    eq("TiDB: 连接失败拆两类（aborted）",
-       v.get(("dbm_conn_errors_total", (("type", "aborted"),))), 7.0)
 
-    # Questions=0 时比例没有分母
+    # max_connections=0 在 TiDB 里是「不限制」，不是「上限 0」
     v = {}
-    tmod._collect_status(v, {"Slow_queries": "5", "Questions": "0",
-                             "Com_commit": "0", "Com_rollback": "0"}, {})
-    eq("TiDB: 分母为 0 时不出慢查询占比", "dbm_slow_query_ratio" in v, False)
-    eq("TiDB: 分母为 0 时不出回滚率", "dbm_rollback_ratio" in v, False)
+    tmod._collect_status(v, {"Uptime": "1"}, {"max_connections": "0"})
+    eq("TiDB: max_connections=0 时不出上限（否则使用率会炸成几万 %）",
+       "dbm_connections_limit" in v, False)
+
+    # ①-2 连接数改走 PROCESSLIST
+    cur = FakeCursor([("PROCESSLIST", [
+        {"COMMAND": "Sleep", "n": 12},
+        {"COMMAND": "Query", "n": 3},
+    ])])
+    v = {}
+    await tmod._collect_connections(cur, v)
+    eq("TiDB: PROCESSLIST 总数 = 当前连接", v.get("dbm_connections_current"), 15.0)
+    eq("TiDB: COMMAND!=Sleep = 正在执行", v.get("dbm_connections_running"), 3.0)
+
+    cur = FakeCursor([("PROCESSLIST", Boom("denied"))])
+    v = {}
+    await tmod._collect_connections(cur, v)
+    eq("TiDB: PROCESSLIST 读不到时不输出", v, {})
+
+    # ①-3 容量字符串（TiDB 8.x 的 CAPACITY 是 '20GiB' 这种）
+    eq("TiDB: '20GiB' → 21474836480", tmod.parse_size_bytes("20GiB"), 21474836480.0)
+    eq("TiDB: '512MiB' → 536870912", tmod.parse_size_bytes("512MiB"), 536870912.0)
+    eq("TiDB: 纯数字原样", tmod.parse_size_bytes(10240), 10240.0)
+    eq("TiDB: 非法字符串 → None", tmod.parse_size_bytes("abc"), None)
+    eq("TiDB: None → None", tmod.parse_size_bytes(None), None)
 
     # ② GC safepoint
     cur = FakeCursor([("tikv_gc_safe_point", [{"VARIABLE_VALUE": now_safe_point(3600)}])])
@@ -517,18 +543,30 @@ async def test_tidb() -> None:
     eq("TiDB: 同步到标准层 lock_waits_current", v.get("dbm_lock_waits_current"), 3.0)
     eq("TiDB: 大事务内存 512MB", v.get("dbm_tidb_trx_max_mem_bytes"), 536870912.0)
 
+    # ④-2 空表：SUM/MAX 返回 NULL，COALESCE 后应是「测到的 0」
+    # 真实集群 TIDB_TRX 常年为空，不 COALESCE 会两个指标永久缺失（真机踩到）
+    cur = FakeCursor([("TIDB_TRX", [{"waiting": None, "mem": None}])])
+    v = {}
+    await tmod._collect_trx(cur, v)
+    eq("TiDB: 空表时 waiting=None 不输出", "dbm_tidb_trx_lock_waiting" in v, False)
+
     cur = FakeCursor([("TIDB_TRX", Boom("table doesn't exist"))])
     v = {}
     await tmod._collect_trx(cur, v)
     eq("TiDB: TIDB_TRX 4.0.7 之前不存在时整组跳过", v, {})
 
-    # ⑤ 慢查询：零样本不出比例
+    # ⑤ 慢查询：零样本是**测到的 0**，要输出（否则空闲集群整条指标消失）
     cur = FakeCursor([("SLOW_QUERY", [{"total": 0, "slow": 0, "cop_wait": 0}])])
     v = {}
     await tmod._collect_slow_query(cur, v)
-    eq("TiDB: 窗口内无样本时不出慢查询数", "dbm_tidb_slow_query_recent" in v, False)
+    eq("TiDB: 窗口内无样本时输出 0", v.get("dbm_tidb_slow_query_recent"), 0.0)
     eq("TiDB: 窗口内无样本时不出 Cop 等待",
        "dbm_tidb_coprocessor_wait_avg_seconds" in v, False)
+
+    cur = FakeCursor([("SLOW_QUERY", Boom("slow log disabled"))])
+    v = {}
+    await tmod._collect_slow_query(cur, v)
+    eq("TiDB: 慢日志读不到时不出 0（没测到不是 0）", v, {})
 
     cur = FakeCursor([("SLOW_QUERY", [{"total": 100, "slow": 2, "cop_wait": 0.05}])])
     v = {}
@@ -583,6 +621,15 @@ async def test_tidb() -> None:
     v = {}
     await tmod._collect_tikv_stores(cur, v)
     eq("TiDB: 数字 store_state=2（Tombstone）计入异常", v.get("dbm_tidb_store_down"), 1.0)
+
+    # ⑦-2 真机 8.5 的容量是带单位字符串（'20GiB'/'18.71GiB'）
+    rows = [{"STORE_ID": 1, "STORE_STATE_NAME": "Up",
+             "CAPACITY": "20GiB", "AVAILABLE": "19GiB", "REGION_COUNT": 66}]
+    cur = FakeCursor([("TIKV_STORE_STATUS", rows)])
+    v = {}
+    await tmod._collect_tikv_stores(cur, v)
+    near("TiDB: '20GiB/19GiB' → 水位 5%", v.get("dbm_tidb_store_used_pct"), 5.0, tol=0.1)
+    near("TiDB: 字符串容量也同步到标准层", v.get("dbm_disk_used_pct"), 5.0, tol=0.1)
 
     # 容量为 0 时没有分母
     rows = [{"STORE_ID": 1, "STORE_STATE_NAME": "Up", "CAPACITY": 0, "AVAILABLE": 0}]
@@ -661,7 +708,7 @@ async def test_http() -> None:
                                                "dbm_exporter_errors_total")]
             eq(f"catalog({db}) 未采集项都在 KNOWN_GAPS 内", uncovered, [])
 
-        for db, pct, gaps in (("tidb", 97.0, 1), ("starrocks", 88.2, 2), ("doris", 86.7, 2)):
+        for db, pct, gaps in (("tidb", 57.6, 14), ("starrocks", 88.2, 2), ("doris", 86.7, 2)):
             r = await c.get("/api/v1/metrics/coverage", params={"db_type": db}, headers=h)
             eq(f"coverage({db}) 200", r.status_code, 200)
             eq(f"coverage({db}) {pct}%", r.json().get("pct"), pct)

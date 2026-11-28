@@ -278,7 +278,8 @@ def test_derivation() -> None:
     eq("execute count → questions", values.get("dbm_questions_total"), 1_000_000)
     eq("commit", values.get("dbm_commit_total"), 50_000)
     eq("rollback", values.get("dbm_rollback_total"), 5_000)
-    near("回滚率 = 5000/55000*100", values.get("dbm_rollback_ratio"), 9.09, 0.02)
+    # 0~1，不乘 100：promql 里已经 `dbm_rollback_ratio * 100`
+    near("回滚率 = 5000/55000（0~1）", values.get("dbm_rollback_ratio"), 0.0909, 0.001)
     eq("死锁", values.get("dbm_deadlocks_total"), 3)
     # enqueue time 单位是 1/100 秒，少除 100 会得到 12345 秒（差 100 倍）
     near("锁等待时长 = 12345cs → 123.45s", values.get("dbm_lock_wait_seconds_total"), 123.45)
