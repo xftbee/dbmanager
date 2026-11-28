@@ -191,3 +191,11 @@ python tests/run_all.py                   # 全量 19 套件
 回归覆盖：类型归一化 21 项、默认值归一 9 项、差异判定与分级 21 项、
 DDL 生成 18 项、跨家族 5 项、字典导出 19 项、解析辅助 5 项、
 采集降级 13 项（假 aiomysql 精确构造缺列与查询失败）、DDL 可执行性 5 项。
+
+## 8. 界面
+
+```
+docs/screenshots/schema-diff.png        结构对比（DDL 面板折叠后的首屏）
+docs/screenshots/data-dictionary.png    数据字典扫描预览 + 三种格式下载
+docs/screenshots/dictionary-html.png    导出的 HTML 字典实际渲染效果
+```
