@@ -62,7 +62,7 @@ from services.sql_rule_service import (  # noqa: E402
     split_statements, strip_literals, validate_pattern,
 )
 
-TAG = "t28:"
+TAG = "t29:"   # t28 已被 verification_regression 占用，重号会导致用户/数据互相污染
 PASS, FAIL = [], []
 
 
@@ -579,13 +579,32 @@ async def test_i_http():
         eq("I 普通用户不可写 403", r.status_code, 403)
 
 
+async def _purge_user(username: str) -> None:
+    """删掉同名用户及其审计日志（audit_logs.user_id 有外键，顺序不能反）。"""
+    from models.audit_log import AuditLog
+    from models.user import User as U
+    async with AsyncSessionLocal() as db:
+        ids = [x[0] for x in (await db.execute(
+            select(U.id).where(U.username == username))).fetchall()]
+        if ids:
+            await db.execute(delete(AuditLog).where(AuditLog.user_id.in_(ids)))
+            await db.execute(delete(U).where(U.id.in_(ids)))
+            await db.commit()
+
+
 async def _make_normal_user(c: httpx.AsyncClient, admin_h: dict) -> dict:
-    # 用户名白名单是 [a-zA-Z0-9_]，TAG 里的冒号不能出现
-    username = "t28_viewer"
-    await c.post("/api/v1/users", headers=admin_h, json={
+    # 用户名白名单是 [a-zA-Z0-9_]，TAG 里的冒号不能出现。
+    # 先清掉可能残留的同名用户：上一次跑挂了（或别的套件留下同名账号）会让
+    # 「创建返回 400 用户名已存在」+「登录 401 密码不符」同时出现，测试结果
+    # 就变成了「上次跑到哪一步」的函数，而不是代码的函数。
+    username = "t29_viewer"
+    await _purge_user(username)
+    r = await c.post("/api/v1/users", headers=admin_h, json={
         "username": username, "password": "Viewer@123456",
         "email": f"{username}@dbmanager.com", "role": "user",
     })
+    if r.status_code not in (200, 201):
+        print("    （创建测试用户失败）", r.status_code, r.text[:120])
     r = await c.post("/api/v1/auth/login", json={"username": username, "password": "Viewer@123456"})
     if r.status_code != 200:
         return {}
@@ -618,7 +637,7 @@ async def cleanup():
         # 先清该用户产生的审计日志：audit_logs.user_id 有外键指向 users，
         # 直接删用户会被 1451 挡住。测试自己的痕迹自己收干净。
         victim_ids = [r[0] for r in (await db.execute(
-            select(U.id).where(U.username.like("t28_%")))).fetchall()]
+            select(U.id).where(U.username.like("t29_%")))).fetchall()]
         if victim_ids:
             await db.execute(delete(AuditLog).where(AuditLog.user_id.in_(victim_ids)))
             await db.execute(delete(U).where(U.id.in_(victim_ids)))
