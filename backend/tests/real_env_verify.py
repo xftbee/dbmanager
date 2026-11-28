@@ -109,6 +109,17 @@ class _Inst:
         self.username = cfg.get("username")
         self.database = cfg.get("database")
         self.name = f"real-{label}"
+        #: TiDB 的第二数据源需要状态端口；模型上存的是 JSON 字符串，
+        #: 这里按同样形态给，顺便验证 adapter 对字符串的解析分支
+        self.extra_options = json.dumps(cfg.get("extra_options") or {}) or None
+
+
+#: 采不到时给一句「下一步该改什么」，而不是只报名字
+_HINTS = {
+    "dbm_questions_total": "TiDB 这批累计计数器来自 :10080/metrics（extra_options.status_port）",
+    "dbm_commit_total": "同上；若状态端口已开仍缺，说明没有显式事务标签",
+    "dbm_conn_errors_total": "同上",
+}
 
 
 def _anomaly(name: str, value: float) -> str:
@@ -158,6 +169,10 @@ async def check_one(label: str, cfg: Dict[str, Any]) -> Tuple[int, List[str]]:
     unexplained = sorted(missing - _CONDITIONAL - set(getattr(cls, "KNOWN_GAPS", ())))
     if unexplained:
         print(f"  ✗ 声明了却采不到（且未解释）: {unexplained}")
+        for name in unexplained:
+            hint = _HINTS.get(name)
+            if hint:
+                print(f"       {name}: {hint}")
         problems.append(f"{label}: 无解释缺失 {unexplained}")
     explained = sorted(missing - set(unexplained))
     if explained:

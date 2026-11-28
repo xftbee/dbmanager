@@ -121,9 +121,9 @@ def test_specs() -> None:
     section("A 声明层")
 
     expected = {
-        "tidb": (TiDBAdapter, 12, 19),
-        "starrocks": (StarRocksAdapter, 11, 15),
-        "doris": (DorisAdapter, 9, 13),
+        "tidb": (TiDBAdapter, 12, 28),
+        "starrocks": (StarRocksAdapter, 11, 16),
+        "doris": (DorisAdapter, 9, 14),
     }
     prefixes = {"tidb": "dbm_tidb_", "starrocks": "dbm_sr_", "doris": "dbm_doris_"}
 
@@ -153,28 +153,25 @@ def test_specs() -> None:
         eq(f"{adapter.db_type}: EMITS 每项都有采集代码", orphan, [])
 
     # 缺口清单必须与 coverage().missing 逐项相等（补上了或又漏一项都会变红）
-    for db, adapter, want_pct in (("tidb", TiDBAdapter, 57.6),
-                                  ("starrocks", StarRocksAdapter, 88.2),
-                                  ("doris", DorisAdapter, 86.7)):
+    for db, adapter, want_pct in (("tidb", TiDBAdapter, 84.8),
+                                  ("starrocks", StarRocksAdapter, 94.1),
+                                  ("doris", DorisAdapter, 93.3)):
         cov = coverage(db)
         eq(f"{db}: 缺口 == KNOWN_GAPS", sorted(cov["missing"]), sorted(adapter.KNOWN_GAPS))
         eq(f"{db}: 覆盖率 {want_pct}%", cov["pct"], want_pct)
         check(f"{db}: 云对齐率为 None（未建基准）", cov["cloud_pct"] is None)
 
-    # 2026-11-28 真机 TiDB 8.5.8 核对后的结论：`SHOW GLOBAL STATUS` 只剩 16 项，
-    # MySQL 兼容计数器整体不存在（LIKE 查还返回空集而不是报错）。
-    # 这 14 项不是「待实现」，是「该库无数据源」，所以必须在 KNOWN_GAPS 里。
-    eq("tidb 缺口 14 项（8.5 无 MySQL 兼容计数器）", sorted(TiDBAdapter.KNOWN_GAPS), sorted([
-        "dbm_questions_total", "dbm_slow_queries_total", "dbm_slow_query_ratio",
-        "dbm_commit_total", "dbm_rollback_total", "dbm_rollback_ratio",
-        "dbm_queries_read_total", "dbm_queries_write_total", "dbm_open_tables",
-        "dbm_connections_max_used", "dbm_threads_cached", "dbm_threads_created_total",
-        "dbm_conn_errors_total", "dbm_deadlocks_total",
+    # 2026-11-28 真机 TiDB 8.5.8 第二轮：`SHOW GLOBAL STATUS` 确实没有 MySQL 兼容
+    # 计数器，但 TiDB **自己**在 :10080/metrics 暴露了 tidb_server_* /
+    # tidb_executor_statement_total。9 项累计计数器改从这条 HTTP 通路取，缺口降到 5 项。
+    eq("tidb 缺口 5 项（走 /metrics 后仍无源的）", sorted(TiDBAdapter.KNOWN_GAPS), sorted([
+        "dbm_open_tables", "dbm_connections_max_used",
+        "dbm_threads_cached", "dbm_threads_created_total", "dbm_deadlocks_total",
     ]))
-    eq("starrocks 缺口 2 项", sorted(StarRocksAdapter.KNOWN_GAPS),
-       ["dbm_slow_queries_total", "dbm_uptime_seconds"])
-    eq("doris 缺口 2 项", sorted(DorisAdapter.KNOWN_GAPS),
-       ["dbm_slow_queries_total", "dbm_uptime_seconds"])
+    eq("starrocks 缺口 1 项", sorted(StarRocksAdapter.KNOWN_GAPS),
+       ["dbm_slow_queries_total"])
+    eq("doris 缺口 1 项", sorted(DorisAdapter.KNOWN_GAPS),
+       ["dbm_slow_queries_total"])
 
     # ── 目录里不该出现语义不成立的指标（M7 的核心修复）──
     flat_tidb = {m["name"] for g in catalog(db_type="tidb")["groups"] for m in g["metrics"]}
@@ -420,8 +417,124 @@ async def test_doris() -> None:
 
 
 # ─────────────────────────────────────────────────────────────
-# B4 TiDB：GC / DDL / trx / region / store
+# B5 第二条数据源：TiDB /metrics、OB GV$SYSSTAT、FE 启动时间
 # ─────────────────────────────────────────────────────────────
+async def test_second_source() -> None:
+    """2026-11-28 第二轮真机验证后补的三条通路。
+
+    三条都遵守同一个规矩：**源不存在就不输出**，绝不补 0；而「家族在、
+    标签组合为 0」必须输出 0（那是真的没发生，不是没采到）。
+    """
+    from datetime import datetime
+
+    from services.metrics.adapters import doris as dmod
+    from services.metrics.adapters import oceanbase as obmod
+    from services.metrics.adapters import starrocks as smod
+    from services.metrics.adapters.tidb import apply_prom_metrics, parse_prom, status_port
+
+    section("B5 TiDB /metrics（第二数据源）")
+
+    dump = """
+# HELP tidb_server_query_total statement count
+# TYPE tidb_server_query_total counter
+tidb_server_query_total{resource_group="default",result="OK",type="Query"} 383
+tidb_server_query_total{resource_group="default",result="Error",type="Query"} 3
+tidb_server_query_total{resource_group="default",result="OK",type="Ping"} 10
+tidb_server_query_total{resource_group="default",result="OK",type="Quit"} 8
+tidb_executor_statement_total{db="",resource_group="default",type="Select"} 122
+tidb_executor_statement_total{db="",resource_group="default",type="Insert"} 211
+tidb_executor_statement_total{db="",resource_group="default",type="Update"} 9
+tidb_server_handshake_error_total 2
+tidb_server_slow_query_process_duration_seconds_count{sql_type="general"} 15
+tidb_server_slow_query_process_duration_seconds_count{sql_type="internal"} 99
+"""
+    series = parse_prom(dump)
+    v: dict = {}
+    apply_prom_metrics(series, v)
+
+    # Ping/Quit 不是「语句」，必须排除；Error 结果要计入（失败了也是发出来的语句）
+    eq("TiDB: Questions = Query 383+3（排除 Ping/Quit）", v.get("dbm_questions_total"), 386.0)
+    eq("TiDB: 读 = Select", v.get("dbm_queries_read_total"), 122.0)
+    eq("TiDB: 写 = Insert+Update", v.get("dbm_queries_write_total"), 220.0)
+    eq("TiDB: 连接错误 = 握手失败", v.get("dbm_conn_errors_total"), 2.0)
+    eq("TiDB: 慢查询只取 general（不含 internal 99）", v.get("dbm_slow_queries_total"), 15.0)
+    near("TiDB: 慢查询占比 15/386", v.get("dbm_slow_query_ratio"), 0.0389, tol=0.0002)
+
+    # 家族在、标签组合不在 → 0（真的没显式提交过事务），不是缺失
+    eq("TiDB: 家族在但没有 Commit 标签 → 0", v.get("dbm_commit_total"), 0.0)
+    eq("TiDB: 家族在但没有 Rollback 标签 → 0", v.get("dbm_rollback_total"), 0.0)
+    check("TiDB: commit+rollback 为 0 时不输出回滚率", "dbm_rollback_ratio" not in v)
+    check("TiDB: 没有源的不输出（open_tables）", "dbm_open_tables" not in v)
+
+    # 家族根本不存在 → 一个都不输出（老版本 / 端点只暴露了一半）
+    v2: dict = {}
+    apply_prom_metrics(parse_prom("tidb_server_handshake_error_total 1\n"), v2)
+    eq("TiDB: 只有握手计数时只输出该项", sorted(v2), ["dbm_conn_errors_total"])
+
+    class _Inst:
+        def __init__(self, opts):
+            self.extra_options = opts
+
+    eq("TiDB: 状态端口默认 10080", status_port(_Inst(None)), 10080)
+    eq("TiDB: extra_options 是 JSON 字符串", status_port(_Inst('{"status_port": 10081}')), 10081)
+    eq("TiDB: extra_options 是 dict", status_port(_Inst({"status_port": 10082})), 10082)
+    eq("TiDB: 非法 JSON 回落默认", status_port(_Inst("{oops")), 10080)
+    eq("TiDB: status_port 为 0 视为未配置", status_port(_Inst({"status_port": 0})), 10080)
+
+    section("B5 OceanBase GV$SYSSTAT")
+
+    cur = FakeCursor([("GV$SYSSTAT", [
+        {"name": "sql select count", "v": 100},
+        {"name": "sql insert count", "v": 5},
+        {"name": "sql other count", "v": 20},
+        {"name": "trans commit count", "v": 66002},
+    ])])
+    v = {}
+    await obmod._collect_tenant_counters(cur, v)
+    eq("OB: 读 = sql select count", v.get("dbm_queries_read_total"), 100.0)
+    eq("OB: 写 = insert", v.get("dbm_queries_write_total"), 5.0)
+    eq("OB: Questions = 100+5+20", v.get("dbm_questions_total"), 125.0)
+    # 受控实验证明 trans commit count 含内部事务，映射进来会让回滚率恒为 0.003%
+    check("OB: 不把 trans commit count 当 Com_commit", "dbm_commit_total" not in v)
+    check("OB: 也不输出回滚数/回滚率",
+          "dbm_rollback_total" not in v and "dbm_rollback_ratio" not in v)
+
+    cur = FakeCursor([("GV$SYSSTAT", Boom("权限不足"))])
+    v = {}
+    await obmod._collect_tenant_counters(cur, v)
+    eq("OB: 视图读不到时一个都不输出（不补 0）", v, {})
+
+    cur = FakeCursor([("GV$OB_PROCESSLIST", [{"running": 3}])])
+    v = {}
+    await obmod._collect_processlist_running(cur, v)
+    eq("OB: 活跃连接 = STATE=ACTIVE", v.get("dbm_connections_running"), 3.0)
+
+    section("B5 FE 启动时间（Doris / StarRocks）")
+
+    start = datetime(2026, 11, 28, 6, 0, 0)
+    now = datetime(2026, 11, 28, 8, 0, 0)
+    for tag, mod, key in (("Doris", dmod, "LastStartTime"), ("StarRocks", smod, "StartTime")):
+        cur = FakeCursor([
+            ("SHOW PROC '/frontends'", [{"Alive": "true", key: start}]),
+            ("SELECT NOW()", [{"now_ts": now}]),
+        ])
+        v = {}
+        await mod._collect_frontends(cur, v)
+        eq(f"{tag}: uptime = NOW() - {key} = 7200s",
+           v.get("dbm_uptime_seconds"), 7200.0)
+
+    # 启动时间晚于 NOW（时钟漂移）→ 不输出，别给个负的 uptime
+    cur = FakeCursor([
+        ("SHOW PROC '/frontends'", [{"Alive": "true", "StartTime": datetime(2026, 11, 28, 9, 0, 0)}]),
+        ("SELECT NOW()", [{"now_ts": now}]),
+    ])
+    v = {}
+    await smod._collect_frontends(cur, v)
+    check("StarRocks: uptime 为负时不输出", "dbm_uptime_seconds" not in v)
+
+
+# ─────────────────────────────────────────────────────────────
+
 def test_tidb_safe_point() -> None:
     from services.metrics.adapters.tidb import parse_safe_point
 
@@ -708,7 +821,7 @@ async def test_http() -> None:
                                                "dbm_exporter_errors_total")]
             eq(f"catalog({db}) 未采集项都在 KNOWN_GAPS 内", uncovered, [])
 
-        for db, pct, gaps in (("tidb", 57.6, 14), ("starrocks", 88.2, 2), ("doris", 86.7, 2)):
+        for db, pct, gaps in (("tidb", 84.8, 5), ("starrocks", 94.1, 1), ("doris", 93.3, 1)):
             r = await c.get("/api/v1/metrics/coverage", params={"db_type": db}, headers=h)
             eq(f"coverage({db}) 200", r.status_code, 200)
             eq(f"coverage({db}) {pct}%", r.json().get("pct"), pct)
@@ -801,6 +914,7 @@ def main() -> int:
     test_parsers()
     asyncio.run(test_starrocks())
     asyncio.run(test_doris())
+    asyncio.run(test_second_source())
     test_tidb_safe_point()
     asyncio.run(test_tidb())
     test_routing()

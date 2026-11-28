@@ -473,3 +473,107 @@ StarRocks 走 19030（内部 9030 与 Doris 冲突），adapter 不关心端口�
   （此前断言所有库都为 0）；
 - `real_env_verify.py`：`_CONDITIONAL` 补 ClickHouse 的 query_log 4 项与
   Doris/StarRocks 的倾斜度 4 项，每项都写了「为什么可以缺」。
+
+---
+
+## 八、第四轮：补采「SQL 层没有的计数器」
+
+前三轮把「声明了却采不到」清零后，剩下最大的两块是 TiDB 14 项、OceanBase 18 项。
+这一轮专门解决它们，结论是：**大部分不是没实现，是找错了数据源**。
+
+| 库 | 缺口（前） | 缺口（后） | 覆盖率 | 补的项 | 数据源 |
+|---|---:|---:|---|---:|---|
+| TiDB 8.5.8 | 14 | **5** | 57.6% → **84.8%** | 9 | TiDB 自身 `:10080/metrics` |
+| OceanBase 4.4.2.1 | 18 | **14** | 51.4% → **62.2%** | 4 | `oceanbase.GV$SYSSTAT` / `GV$OB_PROCESSLIST` |
+| Doris 2.1 | 2 | **1** | 86.7% → **93.3%** | 1 | `SHOW PROC '/frontends'.LastStartTime` |
+| StarRocks 3.x | 2 | **1** | 88.2% → **94.1%** | 1 | `SHOW PROC '/frontends'.StartTime` |
+
+### 8.1 TiDB：SQL 层确实没有，但它自己一直在暴露
+
+`SHOW GLOBAL STATUS` 只剩 16 个变量，这批计数器真的没了；但 TiDB 的
+`:10080/metrics` 从没断过。所以 adapter 加了**第二条通路**：HTTP 抓
+Prometheus 文本，解析后映射到标准层。
+
+| 标准指标 | 取哪个 tidb 指标 |
+|---|---|
+| `dbm_questions_total` | `tidb_server_query_total{type=Query\|StmtExecute}`（排除 Ping/Quit/InitDB） |
+| `dbm_queries_read_total` | `tidb_executor_statement_total{type=Select}` |
+| `dbm_queries_write_total` | `tidb_executor_statement_total{type=Insert/Update/Delete/Replace}` |
+| `dbm_commit_total` / `_rollback_total` / `_rollback_ratio` | `tidb_executor_statement_total{type=Commit/Rollback}` |
+| `dbm_conn_errors_total` | `tidb_server_handshake_error_total`（= MySQL Aborted_connects 语义） |
+| `dbm_slow_queries_total` | `tidb_server_slow_query_process_duration_seconds_count{sql_type=general}` |
+| `dbm_slow_query_ratio` | 上面两项相除 |
+
+三条工程约束都写进了代码注释：
+
+1. **两条通路并发跑**（`asyncio.create_task` + 结果先写独立 dict 再合并），
+   顺序执行会把 5s 抓取超时吃掉一半；
+2. **第二条通路失败不影响第一条**：端口没开/被安全组挡/返回非 200/解析异常，
+   都只让这 9 项消失，`dbm_up` 仍是 1；
+3. **状态端口默认 10080，可用 `extra_options.status_port` 覆盖**
+   （多实例同机部署必然要覆盖；`extra_options` 在模型上是 JSON 字符串，
+   两种形态都解析）。
+
+真机实测（8.5.8）：
+
+```
+dbm_commit_total 6   dbm_rollback_total 2   dbm_rollback_ratio 0.25
+dbm_questions_total 438   dbm_slow_queries_total 156   dbm_slow_query_ratio 0.3562
+```
+
+`slow_query_ratio` 35.6% 看着吓人，是因为这台实验库把
+`tidb_slow_log_threshold` 调成了 **100ms**（默认 300ms）。口径本身没问题。
+
+> 一个容易出假绿的点在这里被证实：`Commit`/`Rollback` 标签**存在但只在显式事务后出现**。
+> 所以「家族在、标签组合不在」必须输出 0，「家族根本不在」才不输出 ——
+> 两者混为一谈，要么让空闲集群永久缺数，要么给个假的 0。
+
+### 8.2 OceanBase：看一眼 `GV$SYSSTAT` 就够了
+
+上一轮的判断是「累计量只能读 sys 租户」，**这个判断是错的**。真机复核：
+普通租户 `root@test` 就能读 `oceanbase.GV$SYSSTAT`，只是每个 `name` 会返回
+多行（每台 OBServer 一行），必须 `GROUP BY name` 求和。
+
+补了 4 项：`questions_total`（select+insert+update+delete+replace+other）、
+`queries_read_total`、`queries_write_total`、`connections_running`
+（`GV$OB_PROCESSLIST.STATE='ACTIVE'`）。
+
+**两项查到了但故意不补**，这是这一轮最重要的判断：
+
+| 项 | 查到的值 | 为什么不用 |
+|---|---|---|
+| `dbm_commit_total` ← `trans commit count` | 66002 | 受控实验：10 条 autocommit 语句 + 1 次显式提交，只增加 **4**。它混了内部事务（GTS/日志/元数据），量级比用户语句大两个数量级。当 `Com_commit` 用会让回滚率恒等于 **0.003%**，曲线永远漂亮 |
+| `dbm_lock_wait_avg_seconds` ← `AVG(CONCURRENCY_WAIT_TIME)` | 0（10664 行全 0） | 造了真实行锁争用（持锁 6s + 并发 UPDATE），该列**全程仍为 0**。4.4.2.1 不填这一列，补进去就是永久「锁等待 0 秒」 |
+
+「能查到」不等于「口径对」—— 这两个都是查得到、但语义不对的典型。
+
+### 8.3 Doris / StarRocks：FE 启动时间
+
+`SHOW PROC '/frontends'` 里 Doris 的列叫 **`LastStartTime`**（不是 `StartTime`），
+StarRocks 是 `StartTime`。两个时间都用**数据库自己的 `NOW()`** 相减：
+
+容器里 FE 常跑 UTC 而采集机在东八区，用本机时间去减会固定差 8 小时
+（Oracle 的 `startup_time` 已经踩过同一个坑）。真机出来 8263s / 7774s，
+与 `SHOW PROC` 的时间戳吻合。
+
+`dbm_slow_queries_total` **没有补**：Doris 的 `__internal_schema.audit_log`
+确实能查（103 行、`query_time>1` 有 78 行），但它是**按时间分区滚动**的表，
+统计出来是「保留期内有多少条」，不是单调累计。喂给 counter 型声明会让
+`rate()` 时正时负。
+
+### 8.4 回归
+
+| 套件 | 变化 |
+|---|---|
+| `m7_regression.py` | TiDB 19→28 项 / 57.6%→84.8% / 缺口 14→5；SR 15→16、94.1%；Doris 13→14、93.3%；新增 `test_second_source()`（26 项）：Prometheus 文本解析、标签过滤、家族缺失 vs 标签缺失的三分法、`status_port` 四种输入形态、OB 计数映射与「不映射 commit」、FE uptime 与负值拦截 |
+| `ob_regression.py` | 缺口 18→14、已采 19→23、覆盖率 51.4%→62.2%、目录未采集项清单、规则模板「不可用」3→2 条（活跃线程数已可用） |
+| `run_all --offline` | 16 套件全绿，27.6s |
+
+真机复跑（`real_env_verify.py`，4 个库）全部无解释缺失：
+
+```
+tidb       实采 24 / 声明 28   覆盖 84.8%   缺口 5
+oceanbase  实采 18 / 声明 23   覆盖 62.2%   缺口 14
+doris      实采 12 / 声明 14   覆盖 93.3%   缺口 1
+starrocks  实采 14 / 声明 16   覆盖 94.1%   缺口 1
+```

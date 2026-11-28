@@ -24,15 +24,35 @@ log waits、磁盘临时表）永远拿不到值 —— 而目录页按 EMITS �
 关于「协议相同」这件事的代价
 ----------------------------
 `SHOW GLOBAL STATUS` 在 TiDB 上可用，但返回的变量集合与 MySQL 不同。
-所以本 adapter 只取**确认存在**的那些（Uptime / Threads_* / Questions / Com_*），
-取不到的（例如 `Innodb_deadlocks`）直接不映射 —— 宁可没有这一项，
-也不要输出一个恒为 0 的假死锁计数，那会让「今天没死锁」变成不可证伪的结论。
+所以本 adapter 只取**确认存在**的那些，取不到的（例如 `Innodb_deadlocks`）
+直接不映射 —— 宁可没有这一项，也不要输出一个恒为 0 的假死锁计数，
+那会让「今天没死锁」变成不可证伪的结论。
+
+第二个数据源：TiDB 自己的 Prometheus 端点
+-----------------------------------------
+2026-11-28 在 8.5.8 上核对：MySQL 兼容层已经没有 Questions / Com_commit /
+Slow_queries 这些计数器，但 TiDB **自己**一直在 `:10080/metrics` 暴露
+`tidb_server_*` 与 `tidb_executor_statement_total`。这些正是标准层缺的那批。
+
+所以本 adapter 有两条通路：
+  - SQL（主）：结构、容量、region、事务、慢日志 —— 需要近实时状态
+  - HTTP（辅）：累计计数器 —— SQL 层已经没有源，只能读它自己的 metrics
+
+第二条通路失败**不影响**第一条：状态端口没开放、被安全组挡住、或者只暴露在
+内网，都只会让那批累计计数器消失，其余指标照常。这条边界必须守住，
+否则一个「没开 10080」的实例会让整轮采集变空。
+
+状态端口默认按 TiDB 惯例取 10080，可在实例的 `extra_options` 里用
+`{"status_port": 10081}` 覆盖（多实例同机部署时必然要覆盖）。
 """
+import asyncio
+import json
 import logging
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import aiohttp
 import aiomysql
 
 from services.metrics.adapters.base import BaseAdapter, SeriesKey, labeled
@@ -51,6 +71,11 @@ _CACHE_TTL = 300.0
 #: 用**排除终态**而不是「包含 running」是因为版本新增中间态时，
 #: 白名单会把新状态静默当成已完成。
 _DDL_DONE_STATES = ("synced", "done", "cancelled", "rollback done", "complete")
+
+#: 状态端点（Prometheus 格式）的默认端口与超时。
+#: TiDB 惯例是 SQL 4000 / status 10080；多实例同机必须用 extra_options 覆盖。
+DEFAULT_STATUS_PORT = 10080
+PROM_TIMEOUT = 2.5
 
 
 # ── 小工具 ──────────────────────────────────────────────────────────────
@@ -173,19 +198,7 @@ class TiDBAdapter(BaseAdapter):
         "dbm_tidb_trx_max_mem_bytes",
         "dbm_tidb_slow_query_recent",
         "dbm_tidb_coprocessor_wait_avg_seconds",
-    )
-
-    #: 语义上适用但**这个库上确实没有数据源**的标准指标。
-    #: 列在这里是为了让 `coverage("tidb").pct` 的分母诚实：既要算进「应该采」，
-    #: 又不能在 EMITS 里假装「已实现」。
-    #:
-    #: 2026-11-28 在 TiDB 8.5.8 上逐条核对：`SHOW GLOBAL STATUS` 只剩 16 项
-    #: （Ssl_*、Uptime、ddl_schema_version、server_id、tidb_gc_*），下列 MySQL
-    #: 兼容计数器**在该库上不存在**，而 `LIKE 'X'` 返回空集而非报错，很容易
-    #: 被误判成「这次没采到」。
-    KNOWN_GAPS: Tuple[str, ...] = (
-        # SHOW GLOBAL STATUS 已无 Questions / Com_*；STATEMENTS_SUMMARY 是
-        # 可被淘汰的窗口表，拿它做 counter 会让 rate() 出负数
+        # ── 标准层：从 TiDB 自身 Prometheus 端点取（SQL 层已无这些计数器）──
         "dbm_questions_total",
         "dbm_slow_queries_total",
         "dbm_slow_query_ratio",
@@ -194,13 +207,27 @@ class TiDBAdapter(BaseAdapter):
         "dbm_rollback_ratio",
         "dbm_queries_read_total",
         "dbm_queries_write_total",
+        "dbm_conn_errors_total",
+    )
+
+    #: 语义上适用但**这个库上确实没有数据源**的标准指标。
+    #: 列在这里是为了让 `coverage("tidb").pct` 的分母诚实：既要算进「应该采」，
+    #: 又不能在 EMITS 里假装「已实现」。
+    #:
+    #: 2026-11-28 在 TiDB 8.5.8 上逐条核对过两条通路（SQL + :10080/metrics）：
+    #: 下面 5 项在**两条通路上都不存在**，不是「这次没采到」。
+    KNOWN_GAPS: Tuple[str, ...] = (
+        # TiDB 没有「打开表句柄」这个概念，information_schema 里只有表数量
         "dbm_open_tables",
+        # 只有当前值 tidb_server_connections，没有历史峰值；峰值要靠 VM 的
+        # max_over_time 算，属另一条数据通路，adapter 层拿不到
         "dbm_connections_max_used",
+        # go runtime 是 goroutine 模型，没有线程缓存/创建计数
         "dbm_threads_cached",
         "dbm_threads_created_total",
-        "dbm_conn_errors_total",
-        # TiDB 确实检测死锁（ERROR 1213），但没有与 MySQL Innodb_deadlocks
-        # 对应的累计视图；information_schema.deadlocks 是 6.x 才有且只保留最近若干条
+        # 确实检测死锁（ERROR 1213），但只有
+        # tidb_session_statement_deadlock_detect_duration_seconds（检测耗时直方图），
+        # 没有「死锁发生次数」计数器；拿直方图 _count 当死锁数会统计到每一次探测
         "dbm_deadlocks_total",
     )
 
@@ -224,17 +251,30 @@ class TiDBAdapter(BaseAdapter):
         )
         try:
             values: Dict[SeriesKey, float] = {}
-            async with connection.cursor(aiomysql.DictCursor) as cursor:
-                status, variables = await _fetch_status_vars(cursor)
-                _collect_status(values, status, variables)
-                await _collect_connections(cursor, values)
-                await _collect_capacity(cursor, values, instance_id, disk_ttl)
-                await _collect_tikv_stores(cursor, values)
-                await _collect_region_peers(cursor, values)
-                await _collect_gc(cursor, values)
-                await _collect_ddl(cursor, values)
-                await _collect_trx(cursor, values)
-                await _collect_slow_query(cursor, values)
+            # 第二条通路（TiDB 自身 /metrics）与 SQL 采集并发跑：
+            # 顺序执行会把 5s 的抓取超时吃掉一半，而两者互不依赖。
+            # 结果先写进独立 dict，SQL 全部采完后再合并 —— 避免两个协程
+            # 同时写同一个 dict 时出现「谁先写谁赢」的隐性顺序依赖。
+            prom_values: Dict[SeriesKey, float] = {}
+            prom_task = asyncio.create_task(_collect_prom(instance, prom_values))
+            try:
+                async with connection.cursor(aiomysql.DictCursor) as cursor:
+                    status, variables = await _fetch_status_vars(cursor)
+                    _collect_status(values, status, variables)
+                    await _collect_connections(cursor, values)
+                    await _collect_capacity(cursor, values, instance_id, disk_ttl)
+                    await _collect_tikv_stores(cursor, values)
+                    await _collect_region_peers(cursor, values)
+                    await _collect_gc(cursor, values)
+                    await _collect_ddl(cursor, values)
+                    await _collect_trx(cursor, values)
+                    await _collect_slow_query(cursor, values)
+            finally:
+                try:
+                    await asyncio.wait_for(prom_task, timeout=PROM_TIMEOUT)
+                except Exception:  # noqa: BLE001
+                    prom_task.cancel()
+            values.update(prom_values)
             return values
         finally:
             try:
@@ -620,4 +660,174 @@ def reset_caches() -> None:
     _disk_cache.clear()
 
 
-__all__ = ["TiDBAdapter", "parse_safe_point", "reset_caches"]
+# ── 第二条通路：TiDB 自身的 Prometheus 端点 ──────────────────────────────
+def status_port(instance: Any) -> int:
+    """解析状态端口：`extra_options.status_port` 优先，否则用 TiDB 惯例 10080。
+
+    `extra_options` 在模型上存的是 **JSON 字符串**（不是 dict），
+    两种形态都接受 —— 测试里常直接传 dict，线上是字符串。
+    """
+    raw = getattr(instance, "extra_options", None)
+    if raw:
+        opts: Any = raw
+        if isinstance(raw, (str, bytes)):
+            try:
+                opts = json.loads(raw)
+            except (ValueError, TypeError):
+                opts = None
+        if isinstance(opts, dict):
+            for key in ("status_port", "prometheus_port", "metrics_port"):
+                value = _flt(opts.get(key))
+                if value and int(value) > 0:
+                    return int(value)
+    return DEFAULT_STATUS_PORT
+
+
+def parse_prom(text: str) -> List[Tuple[str, Dict[str, str], float]]:
+    """解析 Prometheus 文本格式为 `(指标名, 标签, 值)` 列表。
+
+    只做本 adapter 需要的部分：忽略注释与空行，取每行最后一个空格后的数值。
+    不做 `# TYPE` 校验 —— TiDB 的同一家族里 counter/gauge 混杂，按类型过滤
+    反而会漏掉想要的那条。
+    """
+    out: List[Tuple[str, Dict[str, str], float]] = []
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        head, sep, tail = line.rpartition(" ")
+        if not sep:
+            continue
+        value = _flt(tail)
+        if value is None:
+            continue
+        name = head
+        labels: Dict[str, str] = {}
+        brace = head.find("{")
+        if brace > 0 and head.endswith("}"):
+            name = head[:brace]
+            for part in head[brace + 1:-1].split(","):
+                key, eq, val = part.partition("=")
+                if not eq:
+                    continue
+                labels[key.strip()] = val.strip().strip('"')
+        out.append((name, labels, value))
+    return out
+
+
+def prom_sum(series: Sequence[Tuple[str, Dict[str, str], float]],
+             metric: str, **match: str) -> Optional[float]:
+    """按标签过滤后求和；一条都不匹配返回 None（= 没有这个标签组合）。"""
+    total: Optional[float] = None
+    for name, labels, value in series:
+        if name != metric:
+            continue
+        if any(labels.get(k) != v for k, v in match.items()):
+            continue
+        total = (total or 0.0) + value
+    return total
+
+
+def prom_present(series: Sequence[Tuple[str, Dict[str, str], float]], metric: str) -> bool:
+    """该指标家族是否存在（用于区分「家族在但标签组合为 0」与「家族根本不报」）。"""
+    return any(name == metric for name, _labels, _value in series)
+
+
+def apply_prom_metrics(series: Sequence[Tuple[str, Dict[str, str], float]],
+                       values: Dict[SeriesKey, float]) -> None:
+    """把 TiDB 自己的计数器映射到标准层。
+
+    每条映射都遵循同一个三分法：
+      - 家族不存在 → 不输出（这个版本没这个源）
+      - 家族存在但标签组合不存在 → 输出 0（真的没发生过：例如从未显式提交事务）
+      - 有值 → 输出累计值
+    """
+    stmt = "tidb_executor_statement_total"
+    stmt_family = prom_present(series, stmt)
+
+    def _counter(metric: str, **match: str) -> Optional[float]:
+        value = prom_sum(series, metric, **match)
+        if value is None and stmt_family:
+            return 0.0
+        return value
+
+    # 语句数：MySQL 里是 Questions。TiDB 按协议命令分类，只取真正的语句执行
+    # （Query = 文本协议，StmtExecute = 二进制协议），不含 Ping/Quit/InitDB
+    query = prom_sum(series, "tidb_server_query_total", type="Query")
+    stmt_exec = prom_sum(series, "tidb_server_query_total", type="StmtExecute")
+    questions: Optional[float] = None
+    if query is not None or stmt_exec is not None:
+        questions = (query or 0.0) + (stmt_exec or 0.0)
+        values["dbm_questions_total"] = questions
+
+    commit = _counter(stmt, type="Commit")
+    if commit is not None:
+        values["dbm_commit_total"] = commit
+    rollback = _counter(stmt, type="Rollback")
+    if rollback is not None:
+        values["dbm_rollback_total"] = rollback
+    if commit is not None and rollback is not None and commit + rollback > 0:
+        values["dbm_rollback_ratio"] = round(rollback / (commit + rollback), 6)
+
+    read = _counter(stmt, type="Select")
+    if read is not None:
+        values["dbm_queries_read_total"] = read
+    write_parts = [prom_sum(series, stmt, type=t) for t in ("Insert", "Update", "Delete", "Replace")]
+    known = [p for p in write_parts if p is not None]
+    if known or stmt_family:
+        values["dbm_queries_write_total"] = sum(known)
+
+    # 连接错误 = 握手失败（MySQL 的 Aborted_connects 语义）
+    handshake = prom_sum(series, "tidb_server_handshake_error_total")
+    if handshake is not None:
+        values["dbm_conn_errors_total"] = handshake
+
+    # 慢查询累计条数：直方图的 _count 就是「进过慢日志的语句数」。
+    # 只取 sql_type=general（用户 SQL），internal 是统计信息收集/GC 自己产生的，
+    # 混进来会让凌晨固定飙高。
+    slow = prom_sum(series, "tidb_server_slow_query_process_duration_seconds_count",
+                    sql_type="general")
+    if slow is None:
+        slow = prom_sum(series, "tidb_server_slow_query_process_duration_seconds_count")
+    if slow is not None:
+        values["dbm_slow_queries_total"] = slow
+        slow_ratio = _ratio(slow, questions)
+        if slow_ratio is not None:
+            values["dbm_slow_query_ratio"] = round(min(slow_ratio, 1.0), 6)
+
+
+async def _collect_prom(instance: Any, values: Dict[SeriesKey, float]) -> None:
+    """抓 TiDB 自身 `/metrics` 并映射。
+
+    任何失败（端口没开、被安全组挡、返回非 200、解析异常）都只是**不输出**
+    这批累计计数器，绝不影响 SQL 通路 —— 所以这里从头到尾不抛异常。
+    """
+    host = getattr(instance, "host", None) or "127.0.0.1"
+    port = status_port(instance)
+    url = f"http://{host}:{port}/metrics"
+    try:
+        timeout = aiohttp.ClientTimeout(total=PROM_TIMEOUT)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url) as resp:
+                if resp.status != 200:
+                    logger.debug("TiDB 状态端点 %s 返回 %s，跳过累计计数器", url, resp.status)
+                    return
+                text = await resp.text()
+    except Exception as e:  # noqa: BLE001
+        logger.debug("TiDB 状态端点 %s 不可用（%s），跳过累计计数器", url, e)
+        return
+    try:
+        apply_prom_metrics(parse_prom(text), values)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("TiDB 状态端点 %s 解析失败：%s", url, e)
+
+
+__all__ = [
+    "TiDBAdapter",
+    "parse_safe_point",
+    "parse_prom",
+    "prom_sum",
+    "apply_prom_metrics",
+    "status_port",
+    "reset_caches",
+]

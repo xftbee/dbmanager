@@ -25,6 +25,7 @@
 | M6 MongoDB / Redis / ClickHouse / DM8 | ✅ 2026-11-25 代码完成（⚠️ 未真机验证） | 注册表 144 项 / 四类库 93 项已采集（48 原生）/ MongoDB·Redis·ClickHouse 覆盖率 100%、DM8 95% / 238 项回归 / greenplum·opengauss 复用 PG adapter |
 | M7 TiDB / StarRocks / Doris | ✅ 2026-11-25 代码完成（⚠️ 未真机验证） | 注册表 176 项 / 三类库 60 项已采集（32 原生）/ TiDB 97.0%、StarRocks 88.2%、Doris 86.7% / 252 项回归 / **拆掉 SQL_LIKE 哨兵，修掉 3 类库的假覆盖** |
 | M7.5 真机验证 | ✅ 2026-11-28（6 个库验证 / DM8 端口未开） | 新增 `tests/real_env_verify.py` / 修 6 个离线测不出的缺陷（motor 冲突、双重 ×100、Redis 键数、TiDB 8.5 无 STATUS、TiDB 容量字符串、OB 假零）/ TiDB 97.0%→57.6%、OB 81.1%→51.4% 为**纠偏后的真实值** / 全量回归 16 套件 27.2s |
+| M7.6 缺口补采 | ✅ 2026-11-28（11 个实例真机） | TiDB 加**第二条通路**（自身 `:10080/metrics`）补 9 项 → 84.8%；OB 走 `GV$SYSSTAT` 补 4 项 → 62.2%；Doris/StarRocks 补 FE uptime → 93.3% / 94.1% / 「查得到但口径不对」的 2 项（OB commit 计数含内部事务、锁等待列恒 0）**明确不补** / m7 290 项、ob 139 项、全量 16 套件 |
 
 ---
 
@@ -720,6 +721,10 @@ StarRocks / Doris 再额外摘掉 `questions_total` / `commit_total` / `rollback
 | TiDB | 8.5.8 | 32 → **19** | 97.0% → **57.6%** | 16 | **8.5 已无 MySQL 兼容计数器** |
 | OceanBase | 4.4.2.1 | 30 → **19** | 81.1% → **51.4%** | 11 | **SHOW GLOBAL STATUS 只剩 2 行** |
 | DM8 | 社区镜像 | 19 | — | — | 5236 未开放，未验证 |
+
+> 上表是 M7.5 首次真机验证的**当时**结论。TiDB / OB 的覆盖率在 M7.6 补采后
+> 分别升到 84.8% / 62.2%（见里程碑表的 M7.6 行与
+> `docs/REAL-ENV-VERIFY-2026-11-28.md` 第八节）—— 那次下降是纠偏，这次上升是真补。
 
 六个用离线回归测不出来的缺陷：
 

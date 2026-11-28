@@ -24,6 +24,7 @@
 `UsedPct` 是 `"8.23 %"` 带百分号的字符串（`float()` 会抛异常）。
 """
 import logging
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import aiomysql
@@ -128,6 +129,7 @@ class DorisAdapter(BaseAdapter):
 
     EMITS: Tuple[str, ...] = (
         # ── 标准层 ──
+        "dbm_uptime_seconds",
         "dbm_connections_current",
         "dbm_connections_running",
         "dbm_disk_used_bytes",
@@ -144,10 +146,14 @@ class DorisAdapter(BaseAdapter):
         "dbm_doris_unhealthy_tablet",
     )
 
-    #: 语义适用但本版未实现：FE 启动时间（SHOW PROC 无此列）与慢查询（需 audit log）、
-    #: 导入任务（无 information_schema.loads，需逐库 SHOW LOAD）。
+    #: 语义适用但本版未实现。
+    #:
+    #: 慢查询：Doris 的 `__internal_schema.audit_log` 确实存在且可读
+    #: （真机 103 行、query_time>1 的有 78 行），但它是**按时间分区滚动**的表 ——
+    #: 统计出来的是「保留期内有多少条慢查询」，不是单调累计计数器。
+    #: 声明层 `dbm_slow_queries_total` 是 counter，喂窗口值会让 `rate()` 时正时负，
+    #: 所以宁可不补，等有了「累计慢查询数」的源再说。
     KNOWN_GAPS: Tuple[str, ...] = (
-        "dbm_uptime_seconds",
         "dbm_slow_queries_total",
     )
 
@@ -289,6 +295,51 @@ async def _collect_frontends(cursor: Any, values: Dict[SeriesKey, float]) -> Non
                 down += 1
     if counted:
         values["dbm_doris_fe_down"] = float(down)
+    await _collect_uptime(cursor, rows, values)
+
+
+def _as_datetime(value: Any) -> Optional[datetime]:
+    """把 FE 的启动时间列转成 datetime。
+
+    aiomysql 一般直接给 datetime；但 `SHOW PROC` 走的是文本协议，
+    部分版本给字符串。两种都接，解析不了返回 None（不猜）。
+    """
+    if isinstance(value, datetime):
+        return value
+    if value is None:
+        return None
+    text = str(value).strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+async def _collect_uptime(cursor: Any, rows: List[Dict[str, Any]],
+                          values: Dict[SeriesKey, float]) -> None:
+    """FE 运行时长 = 库内 NOW() - 启动时间。
+
+    两个时间都取**数据库自己的时钟**：容器里 FE 常跑在 UTC 而采集机在东八区，
+    用本机时间去减会差 8 小时（Oracle 的 startup_time 已经踩过同一个坑）。
+    Doris 的列叫 `LastStartTime`（不是 StartTime），另有 `LiveSince` 可兜底。
+    """
+    if "dbm_uptime_seconds" in values or not rows:
+        return
+    start = None
+    for row in rows:
+        start = (_as_datetime(_raw(row, "laststarttime", "starttime", "livesince"))
+                 or start)
+    if start is None:
+        return
+    now_rows = await _try_rows(cursor, (("SELECT NOW() AS now_ts", None),))
+    now = _as_datetime(_raw(now_rows[0], "now_ts")) if now_rows else None
+    if now is None:
+        return
+    uptime = (now - start).total_seconds()
+    if uptime >= 0:
+        values["dbm_uptime_seconds"] = round(uptime, 1)
 
 
 # ── 连接数 ─────────────────────────────────────────────────────────────

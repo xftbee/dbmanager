@@ -29,6 +29,7 @@ Doris 是 StarRocks 的前身，SHOW PROC 的协议与列名一致，所以**声
   平均值会把这个信号稀释掉。
 """
 import logging
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import aiomysql
@@ -141,6 +142,7 @@ class StarRocksAdapter(BaseAdapter):
 
     EMITS: Tuple[str, ...] = (
         # ── 标准层（StarRocks 能取到的少数通用语义）──
+        "dbm_uptime_seconds",
         "dbm_connections_current",
         "dbm_connections_running",
         "dbm_disk_used_bytes",
@@ -162,8 +164,11 @@ class StarRocksAdapter(BaseAdapter):
     #: 语义上适用但本版未实现。StarRocks 有慢查询日志（fe.audit.log / audit_log 表）
     #: 与 FE 启动时间，但都需要额外配置或解析文件，本版不做；
     #: `dbm_uptime_seconds` 在 SHOW PROC '/frontends' 里没有对应列。
+    #: 慢查询：StarRocks 的审计日志需要单独开启（FE 配置 audit_log_enable），
+    #: 且默认库 `starrocks_audit_db__` 在本次真机上**不存在**；即使开启了，
+    #: 它也是按时间滚动的表而不是单调累计计数器，不能喂给 counter 型声明。
+    #: FE 启动时间已经从 `SHOW PROC '/frontends'` 的 StartTime 取到（见 _collect_uptime）。
     KNOWN_GAPS: Tuple[str, ...] = (
-        "dbm_uptime_seconds",
         "dbm_slow_queries_total",
     )
 
@@ -316,6 +321,45 @@ async def _collect_frontends(cursor: Any, values: Dict[SeriesKey, float]) -> Non
                 down += 1
     if counted:
         values["dbm_sr_fe_down"] = float(down)
+    await _collect_uptime(cursor, rows, values)
+
+
+def _as_datetime(value: Any) -> Optional[datetime]:
+    """启动时间列 → datetime（aiomysql 通常给 datetime，文本协议下是字符串）。"""
+    if isinstance(value, datetime):
+        return value
+    if value is None:
+        return None
+    text = str(value).strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+async def _collect_uptime(cursor: Any, rows: List[Dict[str, Any]],
+                          values: Dict[SeriesKey, float]) -> None:
+    """FE 运行时长 = 库内 NOW() - StartTime。
+
+    必须用**数据库自己的时钟**相减：FE 容器常跑在 UTC 而采集机在东八区，
+    拿本机时间去减会固定差 8 小时。StarRocks 的列就是 `StartTime`。
+    """
+    if "dbm_uptime_seconds" in values or not rows:
+        return
+    start = None
+    for row in rows:
+        start = _as_datetime(_raw(row, "starttime", "laststarttime")) or start
+    if start is None:
+        return
+    now_rows = await _try_rows(cursor, (("SELECT NOW() AS now_ts", None),))
+    now = _as_datetime(_raw(now_rows[0], "now_ts")) if now_rows else None
+    if now is None:
+        return
+    uptime = (now - start).total_seconds()
+    if uptime >= 0:
+        values["dbm_uptime_seconds"] = round(uptime, 1)
 
 
 # ── 连接数（PROCESSLIST） ───────────────────────────────────────────────

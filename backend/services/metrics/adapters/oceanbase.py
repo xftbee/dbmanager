@@ -136,10 +136,15 @@ class OceanBaseAdapter(BaseAdapter):
         # ── 标准层：OB 的 MySQL 兼容层 + 本适配器的 OB 原生换算 ──
         "dbm_uptime_seconds",
         "dbm_connections_current",
+        "dbm_connections_running",
         "dbm_connections_limit",
         "dbm_lock_waits_current",
         "dbm_disk_used_bytes",
         "dbm_disk_used_pct",
+        # ── 标准层：来自 oceanbase.GV$SYSSTAT（SQL 层没有这批计数器）──
+        "dbm_questions_total",
+        "dbm_queries_read_total",
+        "dbm_queries_write_total",
         # ── OB 原生层 ──
         "dbm_ob_memstore_used_bytes",
         "dbm_ob_memstore_used_pct",
@@ -160,28 +165,28 @@ class OceanBaseAdapter(BaseAdapter):
     #: 列在这里是为了让 `coverage("oceanbase").pct` 的分母诚实：既算进「应该采」，
     #: 又不在 EMITS 里假装「已实现」。
     #:
-    #: 2026-11-28 在 OB CE 4.4.2.1 上实测：`SHOW GLOBAL STATUS` 只有 2 行
-    #: （Threads_connected、Uptime），MySQL 那套计数器整体不存在；而且
-    #: `SHOW GLOBAL STATUS LIKE 'X'` 返回**空集**而非报错，极易被误判成
-    #: 「这次没采到」。累计量只能读 sys 租户的 GV$SYSSTAT，而普通实例通常
-    #: 只给用户租户凭据，所以不计入「已实现」。
+    #: 2026-11-28 在 OB CE 4.4.2.1 上用真机逐项核对（普通租户 root@test）：
+    #: `SHOW GLOBAL STATUS` 只剩 2 行，但 `oceanbase.GV$SYSSTAT` 一直可读，
+    #: 语句/事务计数从那取（**不需要 sys 租户**，之前判断有误）。
+    #: 下面 11 项是真没有源的，不是「没权限」。
     KNOWN_GAPS: Tuple[str, ...] = (
-        "dbm_questions_total",          # 仅 sys 租户 GV$SYSSTAT 有 sql 计数
-        "dbm_slow_queries_total",
-        "dbm_slow_query_ratio",
-        "dbm_commit_total",             # GV$SYSSTAT 无 commit/rollback count
+        "dbm_slow_queries_total",       # 只有窗口型 sql_audit，没有单调累计量
+        "dbm_slow_query_ratio",         # 分母（总语句数）是累计量，分子是窗口量，不能相除
+        # 受控实验证明 `trans commit count` 含内部事务（10 条语句只 +4），
+        # 当 Com_commit 用会让回滚率恒为 0.003% —— 假绿，所以宁可不补
+        "dbm_commit_total",
         "dbm_rollback_total",
         "dbm_rollback_ratio",
-        "dbm_queries_read_total",
-        "dbm_queries_write_total",
-        "dbm_open_tables",
-        "dbm_connections_running",
-        "dbm_connections_max_used",
-        "dbm_deadlocks_total",          # OB 无 Innodb_deadlocks；死锁需 __all_virtual_deadlock
+        "dbm_open_tables",              # OB 无「打开表句柄」概念
+        "dbm_connections_max_used",     # 只有当前值，历史峰值要靠 VM 的 max_over_time
+        "dbm_deadlocks_total",          # 4.4.2.1 无 __all_virtual_deadlock / DBA_OB_DEADLOCK
         "dbm_tmp_disk_pct",             # 无 Created_tmp_disk_tables 计数器
         "dbm_sort_disk_pct",            # 无 Sort_merge_passes 计数器
         "dbm_lock_wait_seconds_total",  # 无 Innodb_row_lock_time 累计量
-        "dbm_lock_wait_avg_seconds",    # 同上，均值也无源
+        # 真机做了行锁争用（持锁 6s + 并发 UPDATE），GV$OB_SQL_AUDIT 的
+        # CONCURRENCY_WAIT_TIME 全程为 0 —— 该列在 4.4.2.1 上不填，
+        # 补进去就是永久的「锁等待 0 秒」假绿，所以宁可不补
+        "dbm_lock_wait_avg_seconds",
         "dbm_replication_delay_seconds",  # 需 GV$OB_LOG_STAT 的 scn 差换算成秒，口径待定
         "dbm_repl_thread_up",           # OB 无 io/sql 线程；用 dbm_ob_ls_leader_missing 表达
     )
@@ -209,6 +214,8 @@ class OceanBaseAdapter(BaseAdapter):
             async with connection.cursor(aiomysql.DictCursor) as cursor:
                 status, variables = await _fetch_status_vars(cursor)
                 _collect_status(values, status, variables)
+                await _collect_tenant_counters(cursor, values)
+                await _collect_processlist_running(cursor, values)
                 await _collect_lock_waits(cursor, values)
                 await _collect_capacity(cursor, values, instance_id, disk_ttl)
                 await _collect_memstore(cursor, values)
@@ -314,6 +321,104 @@ def _collect_status(values: Dict[SeriesKey, float], status: Dict[str, Any],
         ratio = _ratio(rollback, commit + rollback)
         if ratio is not None:
             values["dbm_rollback_ratio"] = ratio
+
+
+# ── 租户级累计计数（oceanbase.GV$SYSSTAT） ───────────────────────────────
+#: OB 把「语句数/事务数」记在自己的虚拟表 `GV$SYSSTAT` 里，**不在** MySQL 兼容层的
+#: `SHOW GLOBAL STATUS` 里（后者在 4.4.2.1 上只剩 2 行）。真机核对过的名字如下，
+#: 与 MySQL 的 Com_* / Questions 只是语义相近，不是同名同义。
+_SYSSTAT_SQL = {
+    "select": "sql select count",
+    "insert": "sql insert count",
+    "update": "sql update count",
+    "delete": "sql delete count",
+    "replace": "sql replace count",
+    "other": "sql other count",
+}
+_SYSSTAT_COMMIT = "trans commit count"
+_SYSSTAT_ROLLBACK = "trans rollback count"
+#: 这两个名字保留在文件里只是为了说明「查到了但不用」的原因（见下方 docstring），
+#: 不要在映射里引用它们。
+
+
+async def _collect_tenant_counters(cursor: Any, values: Dict[SeriesKey, float]) -> None:
+    """补上 `SHOW GLOBAL STATUS` 已经不报的那批累计计数器。
+
+    真机（4.4.2.1，普通租户 root@test 即可，**不需要 sys 租户**）验证：
+    `oceanbase.GV$SYSSTAT` 每个 name 会有多行（每台 OBServer 一行），
+    所以必须 `GROUP BY name` 求和 —— 直接取值只会拿到某一台的分片。
+
+    只映射**增量可解释**的项：做 10 条语句 +1 次显式提交的受控实验，
+    `sql select count` 与 `sql other count` 的增量与语句数一一对应，
+    所以 select/insert/update/delete/replace/other 可信。
+
+    **`trans commit count` 不可信**：同一实验里只增加 4，而语句有 10 条 ——
+    它混进了内部事务（GTS/日志/元数据），量级比用户语句大两个数量级。
+    用它当 `Com_commit` 会让回滚率恒等于 0.003%，是典型的假绿，
+    所以 commit/rollback 仍留在 KNOWN_GAPS。
+    """
+    names = list(_SYSSTAT_SQL.values())
+    placeholders = ",".join(["%s"] * len(names))
+    rows = await _try_rows(cursor, (
+        (f"SELECT name, SUM(value) AS v FROM oceanbase.GV$SYSSTAT "
+         f"WHERE name IN ({placeholders}) GROUP BY name", tuple(names)),
+        (f"SELECT name, SUM(value) AS v FROM oceanbase.V$SYSSTAT "
+         f"WHERE name IN ({placeholders}) GROUP BY name", tuple(names)),
+    ))
+    if not rows:
+        return
+    stats: Dict[str, float] = {}
+    for row in rows:
+        name = row.get("name")
+        value = _flt(row.get("v"))
+        if name is not None and value is not None:
+            stats[str(name)] = value
+    if not stats:
+        return
+
+    def get(kind: str) -> Optional[float]:
+        return stats.get(_SYSSTAT_SQL[kind])
+
+    read = get("select")
+    if read is not None:
+        values.setdefault("dbm_queries_read_total", read)
+
+    known_write = [p for p in (get(k) for k in ("insert", "update", "delete", "replace"))
+                   if p is not None]
+    if known_write:
+        values.setdefault("dbm_queries_write_total", sum(known_write))
+
+    # Questions 在 MySQL 里是「客户端发来的语句数」。这里用 select+insert+update+
+    # delete+replace+other 求和 —— `sql other count` 含 DDL 与事务控制语句，
+    # 不算进来的话，纯 DDL 负载会显示 QPS=0。
+    present = [p for p in (get(k) for k in ("select", "insert", "update", "delete",
+                                            "replace", "other")) if p is not None]
+    if present:
+        values.setdefault("dbm_questions_total", sum(present))
+
+
+async def _collect_processlist_running(cursor: Any, values: Dict[SeriesKey, float]) -> None:
+    """活跃连接数走 `GV$OB_PROCESSLIST`。
+
+    `Threads_running` 在 4.4.2.1 的 `SHOW GLOBAL STATUS` 里已经不报，
+    而「当前有多少会话在真正干活」是连接水位告警的核心分母。
+    STATE='ACTIVE' 是 OB 自己的取值（MySQL 是 COMMAND<>'Sleep'）。
+    """
+    if "dbm_connections_running" in values:
+        return
+    rows = await _try_rows(cursor, (
+        ("SELECT COUNT(*) AS running FROM oceanbase.GV$OB_PROCESSLIST "
+         "WHERE STATE = 'ACTIVE'" + _TENANT_FILTER, None),
+        ("SELECT COUNT(*) AS running FROM oceanbase.V$OB_PROCESSLIST "
+         "WHERE STATE = 'ACTIVE'", None),
+        ("SELECT COUNT(*) AS running FROM oceanbase.GV$OB_PROCESSLIST "
+         "WHERE COMMAND <> 'Sleep'" + _TENANT_FILTER, None),
+    ))
+    if not rows:
+        return
+    v = _pick(rows[0], "running")
+    if v is not None:
+        values.setdefault("dbm_connections_running", v)
 
 
 # ── 锁等待：OB 用自己的锁视图，不用 Innodb_row_lock_current_waits ─────────
