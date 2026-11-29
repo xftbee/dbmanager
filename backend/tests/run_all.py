@@ -245,6 +245,14 @@ def build_suites(full: bool) -> List[Dict]:
             "timeout": 300,
         },
         {
+            "name": "mgr",
+            "title": "MGR 组复制采集（视图形态/多数派/游离可写/模板）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "mgr_regression.py")],
+            "needs": [],
+            "timeout": 300,
+        },
+        {
             "name": "m2",
             "title": "健康分分母 + 规则模板（覆盖度/磁盘口径/幂等）",
             "layer": "L2",

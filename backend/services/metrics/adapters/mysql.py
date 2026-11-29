@@ -73,6 +73,18 @@ def _pct(numerator: Optional[float], denominator: Optional[float]) -> Optional[f
     return round(min(value * 100.0, 100.0), 2)
 
 
+def _flag(value: Any) -> Optional[float]:
+    """把 `SHOW GLOBAL VARIABLES` 里的布尔量转成 0/1。缺失返回 None。
+
+    MySQL 的布尔变量在不同版本/不同变量上可能是 `ON`/`OFF`、`1`/`0`、
+    也可能是 `TRUE`/`FALSE`。只认 `ON` 会让 `super_read_only=1` 被误判成关闭 ——
+    而这一项正是「游离节点是否可写」的判据，判错就等于把危险状态报成正常。
+    """
+    if value is None:
+        return None
+    return 1.0 if str(value).strip().upper() in ("ON", "1", "TRUE") else 0.0
+
+
 class MySQLAdapter(BaseAdapter):
     db_type = "mysql"
 
@@ -128,6 +140,18 @@ class MySQLAdapter(BaseAdapter):
         "dbm_mysql_table_locks_waited_total",
         "dbm_mysql_open_files",
         "dbm_mysql_innodb_history_list_length",
+        # MGR 层
+        "dbm_mysql_mgr_is_member",
+        "dbm_mysql_mgr_members_online",
+        "dbm_mysql_mgr_view_size",
+        "dbm_mysql_mgr_majority_ok",
+        "dbm_mysql_mgr_member_up",
+        "dbm_mysql_mgr_queue_transactions",
+        "dbm_mysql_mgr_applier_queue",
+        "dbm_mysql_mgr_conflicts_total",
+        "dbm_mysql_mgr_local_rollback_total",
+        "dbm_mysql_mgr_view_id",
+        "dbm_mysql_super_read_only",
     )
 
     @staticmethod
@@ -168,6 +192,15 @@ class MySQLAdapter(BaseAdapter):
                 await _collect_replication(cursor, values, instance_id)
                 await _collect_binlog(cursor, values, instance_id, disk_ttl)
                 await _collect_latency(cursor, values, instance_id, disk_ttl)
+                await _collect_mgr(cursor, values, db_type)
+
+                # super_read_only 是所有 MySQL 都有的变量，不属于 MGR 专属；
+                # 之所以在这里采，是因为「脱离集群却仍可写」这一最危险的状态
+                # 只能由它和 dbm_mysql_mgr_is_member 组合判定。
+                if db_type == "mysql":
+                    sro = _flag(variables.get("super_read_only"))
+                    if sro is not None:
+                        values["dbm_mysql_super_read_only"] = sro
 
             return values
         finally:
@@ -475,6 +508,114 @@ async def _collect_replication(cursor: Any, values: Dict[SeriesKey, float],
     _repl_cache[instance_id] = (now, delay)
     if delay is not None:
         values["dbm_replication_delay_seconds"] = delay
+
+
+async def _collect_mgr(cursor: Any, values: Dict[SeriesKey, float], db_type: str) -> None:
+    """MGR（组复制）成员状态与认证队列。
+
+    为什么不能复用 `_collect_replication`
+    ------------------------------------
+    MGR 节点上 `SHOW REPLICA STATUS` / `SHOW SLAVE STATUS` 都返回**空集**
+    （组复制用的是自己的 applier 通道，不出现在传统主从视图里）。
+    实测 3 节点 MGR 集群：传统口径下一项复制指标都采不到，健康分的「复制」
+    维度直接无从计算 —— 不是报警失败，是整个维度在平台上不存在。
+
+    如何判断「这台是不是 MGR 节点」
+    ------------------------------
+    只看 `performance_schema.replication_group_members` 的行数，实测三种形态：
+
+    | 实例 | 返回 |
+    |---|---|
+    | 普通 MySQL（8.0/8.4，未配组复制） | **0 行** |
+    | MGR 节点，组复制已启动 | N 行，MEMBER_HOST 有值 |
+    | MGR 节点，组复制未启动（游离） | **1 行，MEMBER_HOST 为 NULL** |
+
+    所以「空集 = 不是 MGR」是安全的：普通 MySQL 不会被画上 MGR 图，
+    也不会触发「游离节点」告警。而游离的 MGR 节点有那一行 NULL 占位，
+    正好被识别为「是 MGR 但不在组里」—— 这正是最需要告警的状态。
+
+    认证队列只在视图有效（total > 0）时采：游离节点上
+    `replication_group_member_stats` 会留着上一次的值，输出它等于用一个陈旧的
+    队列深度去描述一台已经不在组里的机器。
+    """
+    if db_type != "mysql":
+        return
+    try:
+        await cursor.execute(
+            "SELECT MEMBER_ID, MEMBER_HOST, MEMBER_STATE, MEMBER_ROLE "
+            "FROM performance_schema.replication_group_members"
+        )
+        members = await cursor.fetchall()
+    except Exception:  # noqa: BLE001  5.7 无该表，或账号无 performance_schema 权限
+        return
+    if not members:
+        return  # 不是 MGR 节点：一条都不输出
+
+    online = 0
+    total = 0
+    my_online = False
+    my_uuid = ""
+    try:
+        await cursor.execute("SELECT @@server_uuid")
+        row = await cursor.fetchone()
+        my_uuid = str(row[0]) if row else ""
+    except Exception:  # noqa: BLE001
+        pass
+
+    for row in members:
+        member_id = str(row[0] or "")
+        host = row[1]
+        state = str(row[2] or "").strip().upper()
+        role = str(row[3] or "").strip().upper() or "UNKNOWN"
+        if not host:
+            # 游离节点的 NULL 占位行：不是真实成员，不计入 total
+            continue
+        total += 1
+        is_up = state == "ONLINE"
+        if is_up:
+            online += 1
+            if my_uuid and member_id == my_uuid:
+                my_online = True
+        values[labeled("dbm_mysql_mgr_member_up", member=str(host), role=role)] = (
+            1.0 if is_up else 0.0
+        )
+
+    # 多数派：floor(total/2) + 1。total==1 时 1 票即多数派 —— 对应 force_members
+    # 之后「单成员组」的真实语义，MGR 此时确实允许写入。
+    quorum = total // 2 + 1 if total else 1
+    values["dbm_mysql_mgr_view_size"] = float(total)
+    values["dbm_mysql_mgr_members_online"] = float(online)
+    values["dbm_mysql_mgr_is_member"] = 1.0 if my_online else 0.0
+    values["dbm_mysql_mgr_majority_ok"] = 1.0 if total and online >= quorum else 0.0
+
+    if not total:
+        return  # 视图里没有真实成员 → 不采认证队列（避免用到陈旧值）
+
+    try:
+        await cursor.execute(
+            "SELECT VIEW_ID, COUNT_TRANSACTIONS_IN_QUEUE, COUNT_CONFLICTS_DETECTED, "
+            "COUNT_TRANSACTIONS_REMOTE_IN_APPLIER_QUEUE, "
+            "COUNT_TRANSACTIONS_LOCAL_ROLLBACK "
+            "FROM performance_schema.replication_group_member_stats "
+            "WHERE CHANNEL_NAME='group_replication_applier'"
+        )
+        stats = await cursor.fetchone()
+    except Exception:  # noqa: BLE001
+        stats = None
+    if stats and len(stats) >= 5:
+        for name, raw in (
+            ("dbm_mysql_mgr_view_id", stats[0]),
+            ("dbm_mysql_mgr_queue_transactions", stats[1]),
+            ("dbm_mysql_mgr_conflicts_total", stats[2]),
+            ("dbm_mysql_mgr_applier_queue", stats[3]),
+            ("dbm_mysql_mgr_local_rollback_total", stats[4]),
+        ):
+            if raw is None:
+                continue
+            try:
+                values[name] = float(raw)
+            except (TypeError, ValueError):
+                continue
 
 
 async def _collect_binlog(cursor: Any, values: Dict[SeriesKey, float],

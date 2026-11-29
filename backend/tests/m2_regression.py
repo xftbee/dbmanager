@@ -312,7 +312,7 @@ async def test_templates() -> None:
         check("seed 幂等：第二次不再插入", s2["inserted"] == 0, str(s2))
 
         mysql_rows = await rts.list_templates(db, "mysql")
-        eq("MySQL 模板 18 条", len(mysql_rows), 18)
+        eq("MySQL 模板 21 条", len(mysql_rows), 21)
         check("模板名在同一库类型内唯一",
               len({r.name for r in mysql_rows}) == len(mysql_rows))
 
@@ -355,15 +355,19 @@ async def test_templates() -> None:
         db.add(tmp)
         await db.flush()
         try:
+            # 模板数从这里取而不是写死：模板会随新指标增加而变，
+            # 写死会让「新增一条模板」变成「修 5 处断言」。数量本身在
+            # 上面「MySQL 模板 21 条」那一条里已经锁定了。
+            n_tpl = len(rts.SEEDS["mysql"])
             r1 = await rts.apply_to_instance(db, tmp, created_by=1)
             await db.commit()
-            eq("首次 apply 建满规则", r1["created"], 18)
+            eq("首次 apply 建满规则", r1["created"], n_tpl)
             eq("首次 apply 无跳过", r1["skipped"], 0)
 
             r2 = await rts.apply_to_instance(db, tmp, created_by=1)
             await db.commit()
             eq("二次 apply 不重复建（幂等）", r2["created"], 0)
-            eq("二次 apply 全部跳过", r2["skipped"], 18)
+            eq("二次 apply 全部跳过", r2["skipped"], n_tpl)
             check("跳过原因是「已有同名规则」",
                   all("已有同名规则" in d.get("reason", "") for d in r2["details"]),
                   str(r2["details"][:1]))
@@ -371,7 +375,7 @@ async def test_templates() -> None:
             rules = (await db.execute(
                 select(AlertRule).where(AlertRule.instance_id == tmp.id)
             )).scalars().all()
-            eq("实例规则数 = 模板数", len(rules), 18)
+            eq("实例规则数 = 模板数", len(rules), n_tpl)
             check("规则指标都在趋势清单里（否则查询构造不出来）",
                   all(r.metric in TREND_METRICS for r in rules),
                   str([r.metric for r in rules if r.metric not in TREND_METRICS]))
@@ -382,11 +386,11 @@ async def test_templates() -> None:
             r3 = await rts.apply_to_instance(db, tmp, overwrite=True, created_by=1)
             await db.commit()
             eq("overwrite 模式不新增", r3["created"], 0)
-            eq("overwrite 模式更新全部", r3["updated"], 18)
+            eq("overwrite 模式更新全部", r3["updated"], n_tpl)
             n = len((await db.execute(
                 select(AlertRule).where(AlertRule.instance_id == tmp.id)
             )).scalars().all())
-            eq("overwrite 后规则总数不变", n, 18)
+            eq("overwrite 后规则总数不变", n, n_tpl)
         finally:
             await db.execute(delete(AlertRule).where(AlertRule.instance_id == tmp.id))
             await db.execute(delete(DbInstance).where(DbInstance.id == tmp.id))

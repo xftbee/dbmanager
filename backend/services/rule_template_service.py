@@ -71,7 +71,7 @@ def _t(
 
 #: 各库类型的默认规则集。
 #:
-#: MySQL 18 条全部落在 M1 已采集的指标上（唯一全绿的一套）。
+#: MySQL 21 条全部落在 M1/MGR 已采集的指标上（唯一全绿的一套）。
 #: PG / OB / Oracle 的库内指标要等 M3/M4/M5 的 adapter，这里先声明 ——
 #: 它们是 roadmap 也是配置知识，apply 时会跳过并说明原因，不会装成死规则。
 SEEDS: Dict[str, List[Dict[str, Any]]] = {
@@ -112,6 +112,23 @@ SEEDS: Dict[str, List[Dict[str, Any]]] = {
            description="io 或 sql 线程任一停摆；主库无此 series"),
         _t("事务回滚率偏高", "rollback_ratio", "gt", 20, for_seconds=600,
            description="回滚 / 提交 ≥ 20%，通常是应用侧异常或锁冲突"),
+        # ── MGR（组复制）──
+        # 这三条只在真正输出 MGR series 的实例上会命中。普通 MySQL 不输出
+        # dbm_mysql_mgr_*，规则装着也不会触发 —— 不会误报，但也意味着
+        # 「装了这条规则」不等于「这个实例是 MGR」。要确认看监控页有没有 MGR 图。
+        _t("MGR 失去多数派", "mgr_majority_ok", "lt", 0.5, level="critical",
+           description="组内 ONLINE 成员数不足多数派，MGR 已冻结全部写入。"
+                       "这是组复制最致命的状态：延迟只是慢，这里是完全写不进去。"
+                       "需在存活节点上 force_members 收敛视图后逐个 rejoin"),
+        _t("MGR 游离节点仍可写", "mgr_orphan_writable", "gt", 0.5, for_seconds=60,
+           level="critical",
+           description="该节点已不在组内，但 super_read_only=0 仍可写 —— "
+                       "写入的数据永远进不了组，是分叉的直接来源。"
+                       "exit_state_action=READ_ONLY 对「重启后插件未启动」这种情形不生效"),
+        _t("MGR 认证队列积压", "mgr_queue_transactions", "gt", 100, for_seconds=300,
+           description="本地认证队列持续 >100，说明认证跟不上。"
+                       "flow_control 会反压 primary，表现为业务写入变慢而不是报错，"
+                       "容易被误判成应用侧问题"),
     ],
     "postgresql": [
         _t("实例不可用", "up", "lt", 0.5, level="critical",

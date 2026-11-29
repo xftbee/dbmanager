@@ -404,12 +404,33 @@ async def test_contract_live() -> None:
     # 非从库不输出 replication_delay（这是设计而非缺失），所以允许 EMITS 有而输出无
     unexpected = db_metrics - set(adapter.EMITS)
     eq("实采未出现未声明指标", sorted(unexpected), [])
+    # 设计上「条件性不输出」的指标：本地实例不是从库、也不是 MGR 成员，
+    # 这些系列本来就不该出现。断言要按「应该输出的集合」算，
+    # 而不是拿 EMITS 全集去比 —— 否则每加一组条件性指标就得改一次阈值，
+    # 久而久之会把阈值改到失去意义。
+    conditional = {
+        "dbm_replication_delay_seconds",
+        "dbm_repl_thread_up",
+        "dbm_mysql_mgr_is_member",
+        "dbm_mysql_mgr_members_online",
+        "dbm_mysql_mgr_view_size",
+        "dbm_mysql_mgr_majority_ok",
+        "dbm_mysql_mgr_member_up",
+        "dbm_mysql_mgr_queue_transactions",
+        "dbm_mysql_mgr_applier_queue",
+        "dbm_mysql_mgr_conflicts_total",
+        "dbm_mysql_mgr_local_rollback_total",
+        "dbm_mysql_mgr_view_id",
+    }
+    expected = set(adapter.EMITS) - conditional
     check("实采覆盖大多数声明指标",
-          len(db_metrics) >= len(adapter.EMITS) - 2,
-          f"{len(db_metrics)}/{len(adapter.EMITS)}")
+          len(db_metrics & expected) >= len(expected) - 2,
+          f"{len(db_metrics & expected)}/{len(expected)}")
     check("每条实采指标都在注册表", all(n in REGISTRY for n in db_metrics))
     if "dbm_replication_delay_seconds" not in db_metrics:
         print("  ⊘ 非从库，未输出 dbm_replication_delay_seconds（符合设计）")
+    if not any(n.startswith("dbm_mysql_mgr_") for n in db_metrics):
+        print("  ⊘ 非 MGR 成员，未输出 dbm_mysql_mgr_*（符合设计）")
 
 
 

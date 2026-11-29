@@ -162,4 +162,139 @@ MYSQL_METRICS = (
         note="持续增长 = 有长事务/未提交事务卡住 purge，undo 表空间会一直涨；"
              "单纯加 purge 线程治不了根因",
     ),
+    # ── MGR（组复制）──
+    # 为什么单独一组而不是复用 dbm_repl_thread_up / dbm_replication_delay_seconds：
+    # MGR 节点上 `SHOW REPLICA STATUS` 返回空集，传统主从口径完全采不到东西，
+    # 而 MGR 真正的健康信号（成员状态、多数派、认证队列）在另一套视图里。
+    # 两套口径混用会让「复制正常」与「没有数据」无法区分。
+    MetricSpec(
+        name="dbm_mysql_mgr_is_member",
+        category="replication",
+        layer="L2",
+        unit="bool",
+        kind="gauge",
+        help="本节点是否以 ONLINE 状态处于组内（1/0）",
+        db_types=MYSQL_ONLY,
+        native=True,
+        note="0 有两种含义：被踢出组（RECOVERING/ERROR/UNREACHABLE）或组复制根本没启动。"
+             "配合 dbm_mysql_super_read_only 才能分出危险的那一种 —— 不在组内却仍可写",
+    ),
+    MetricSpec(
+        name="dbm_mysql_mgr_members_online",
+        category="replication",
+        layer="L2",
+        unit="count",
+        kind="gauge",
+        help="当前视图内处于 ONLINE 状态的成员数",
+        db_types=MYSQL_ONLY,
+        native=True,
+        note="3 节点组降到 1 说明已失去多数派；降 2 虽然还能写但已无冗余",
+    ),
+    MetricSpec(
+        name="dbm_mysql_mgr_view_size",
+        category="replication",
+        layer="L2",
+        unit="count",
+        kind="gauge",
+        help="当前视图内的成员总数（含 RECOVERING/UNREACHABLE 等非 ONLINE 成员）",
+        db_types=MYSQL_ONLY,
+        native=True,
+        note="与 members_online 的差值即「在视图里但没起来」的成员数。"
+             "UNREACHABLE 的成员会一直占着坑，导致它自己无法 rejoin（旧 incarnation 未清理）",
+    ),
+    MetricSpec(
+        name="dbm_mysql_mgr_majority_ok",
+        category="replication",
+        layer="L2",
+        unit="bool",
+        kind="gauge",
+        help="是否达到多数派（ONLINE 成员数 >= floor(视图成员数/2)+1）",
+        db_types=MYSQL_ONLY,
+        native=True,
+        note="0 = MGR 已冻结全部写入（block all updates）。这是组复制最致命的状态，"
+             "比复制延迟严重一个数量级：延迟只是变慢，这里是完全写不进去",
+    ),
+    MetricSpec(
+        name="dbm_mysql_mgr_member_up",
+        category="replication",
+        layer="L2",
+        unit="bool",
+        kind="gauge",
+        help="按成员维度标记是否 ONLINE（标签 member / role）",
+        db_types=MYSQL_ONLY,
+        native=True,
+        note="谁能从视图里看见谁取决于节点自身视角，所以同一时刻各节点输出的 series 可能不同；"
+             "跨节点对比时以 primary 的为准",
+    ),
+    MetricSpec(
+        name="dbm_mysql_mgr_queue_transactions",
+        category="replication",
+        layer="L2",
+        unit="count",
+        kind="gauge",
+        help="本地认证队列中待处理的事务数",
+        db_types=MYSQL_ONLY,
+        native=True,
+        note="持续 >0 说明本节点认证跟不上，通常是 CPU 饱和或大事务；"
+             "flow_control 会因此反压 primary，表现为业务写入变慢而不是报错",
+    ),
+    MetricSpec(
+        name="dbm_mysql_mgr_applier_queue",
+        category="replication",
+        layer="L2",
+        unit="count",
+        kind="gauge",
+        help="已认证待 apply 的远程事务数",
+        db_types=MYSQL_ONLY,
+        native=True,
+        note="这是 MGR 里最接近「复制延迟」的信号 —— MGR 没有 Seconds_Behind_Source",
+    ),
+    MetricSpec(
+        name="dbm_mysql_mgr_conflicts_total",
+        category="replication",
+        layer="L2",
+        unit="count",
+        kind="counter",
+        help="累计认证冲突数",
+        db_types=MYSQL_ONLY,
+        native=True,
+        note="单主模式正常应为 0；非 0 说明有节点在组外写入了数据后又加入，"
+             "或发生了主角色切换期间的双写",
+    ),
+    MetricSpec(
+        name="dbm_mysql_mgr_local_rollback_total",
+        category="replication",
+        layer="L2",
+        unit="count",
+        kind="counter",
+        help="累计因认证冲突被本地回滚的事务数",
+        db_types=MYSQL_ONLY,
+        native=True,
+        note="COUNT_TRANSACTIONS_LOCAL_ROLLBACK。与 conflicts_total 一起看能区分"
+             "「本节点是牺牲品」还是「冲突发生在别处」",
+    ),
+    MetricSpec(
+        name="dbm_mysql_mgr_view_id",
+        category="replication",
+        layer="L2",
+        unit="count",
+        kind="gauge",
+        help="当前组视图号",
+        db_types=MYSQL_ONLY,
+        native=True,
+        note="视图号单调递增。频繁跳变说明成员反复进出；"
+             "长期不变而成员数在变，说明视图没有收敛（GCS 层卡住）",
+    ),
+    MetricSpec(
+        name="dbm_mysql_super_read_only",
+        category="availability",
+        layer="L2",
+        unit="bool",
+        kind="gauge",
+        help="super_read_only 是否开启（1/0）",
+        db_types=MYSQL_ONLY,
+        native=True,
+        note="MGR 单主模式下 secondary 会被自动置 1。若某节点 super_read_only=0 且不在组内，"
+             "说明它脱离了集群却仍然可写 —— 写入的数据永远进不了组，是最危险的分叉来源",
+    ),
 )

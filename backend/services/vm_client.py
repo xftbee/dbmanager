@@ -332,6 +332,56 @@ TREND_METRICS: Dict[str, Dict[str, Any]] = {
         "category": "replication",
         "note": "取 min：io 或 sql 任一停摆都算异常；主库无此 series，曲线为空",
     },
+    # ── MGR（组复制）──
+    # MGR 节点上上面的 replication_delay / repl_thread 都是空的（SHOW REPLICA STATUS
+    # 返回空集），所以这一组不是补充，而是 MGR 场景下唯一可用的复制健康信号。
+    "mgr_members_online": {
+        "promql": 'dbm_mysql_mgr_members_online{{instance_id="{iid}"}}',
+        "unit": "个",
+        "title": "MGR 在线成员数",
+        "spec": "dbm_mysql_mgr_members_online",
+        "category": "replication",
+        "note": "3 节点组降到 1 = 已失去多数派；降到 2 仍可写但已无冗余",
+    },
+    "mgr_majority_ok": {
+        "promql": 'dbm_mysql_mgr_majority_ok{{instance_id="{iid}"}}',
+        "unit": "bool",
+        "title": "MGR 是否达到多数派",
+        "spec": "dbm_mysql_mgr_majority_ok",
+        "category": "replication",
+        "note": "0 = 组已冻结全部写入（block all updates）。这是 MGR 最致命的状态，"
+                "比延迟严重一个数量级",
+    },
+    "mgr_applier_queue": {
+        "promql": 'dbm_mysql_mgr_applier_queue{{instance_id="{iid}"}}',
+        "unit": "个",
+        "title": "MGR 待 apply 事务数",
+        "spec": "dbm_mysql_mgr_applier_queue",
+        "category": "replication",
+        "note": "MGR 里最接近「复制延迟」的信号 —— 组复制没有 Seconds_Behind_Source",
+    },
+    "mgr_queue_transactions": {
+        "promql": 'dbm_mysql_mgr_queue_transactions{{instance_id="{iid}"}}',
+        "unit": "个",
+        "title": "MGR 认证队列积压",
+        "spec": "dbm_mysql_mgr_queue_transactions",
+        "category": "replication",
+        "note": "持续 >0 会通过 flow_control 反压 primary，表现为业务写入变慢而不是报错",
+    },
+    "mgr_orphan_writable": {
+        # 两个条件必须同时成立：不在组内(is_member=0) 且 没开超级只读(super_read_only=0)。
+        # 这是「脱离集群却仍可写」——写入的数据永远进不了组，是最危险的分叉来源。
+        # 单看 is_member=0 会误伤正常停机；单看 super_read_only=0 会误伤正常主库。
+        "promql": '(dbm_mysql_mgr_is_member{{instance_id="{iid}"}} == 0) '
+                  'and (dbm_mysql_super_read_only{{instance_id="{iid}"}} == 0)',
+        "unit": "bool",
+        "title": "MGR 游离节点仍可写",
+        "spec": "dbm_mysql_mgr_is_member",
+        "category": "replication",
+        "note": "1 = 该节点已脱离组但未置只读。MGR 的 exit_state_action=READ_ONLY "
+                "只在「运行中被踢出」时生效，重启后插件未启动则保护消失，"
+                "节点会以可写状态裸奔",
+    },
     # ── 容量 ──
     "disk_used": {
         "promql": 'dbm_disk_used_bytes{{instance_id="{iid}"}} / 1024 / 1024',
