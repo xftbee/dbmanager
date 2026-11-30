@@ -274,7 +274,10 @@ class SensitiveDataDiscoveryService:
                     sensitive_type=matched_pattern.name,
                     confidence=matched_pattern.confidence,
                     sample_values=sample_values,
-                    has_rule=False,  # TODO: 后续对比 MaskingRule 表
+                    # 这里只做「零上下文」的默认值：扫描服务拿不到脱敏规则库，
+                    # 由调用方（/sensitive-data/discover）在返回前用
+                    # MaskingService.mark_existing_rules 统一回填。
+                    has_rule=False,
                 ))
 
             scanned += 1

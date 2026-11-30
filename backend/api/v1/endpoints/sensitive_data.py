@@ -164,12 +164,12 @@ async def generate_masking_rules(
 # ── 辅助函数 ─────────────────────────────────────────────────────────────────
 
 async def _mark_existing_rules(db, instance_id: int, columns: List[SensitiveColumn]):
-    for col in columns:
-        rule = await MaskingService.get_rule_by_column(
-            db, instance_id, col.table_schema, col.table_name, col.column_name
-        )
-        if rule:
-            col.has_rule = True
+    """回填「这一列是否已被脱敏规则覆盖」。
+
+    口径放在 `MaskingService.mark_existing_rules` 里，与真实查询时的脱敏判定同源；
+    端点只负责调用，避免两处各写一份实例/库/表/列的匹配条件而慢慢走偏。
+    """
+    await MaskingService.mark_existing_rules(db, instance_id, columns)
 
 
 def _col_to_dict(col: SensitiveColumn) -> dict:

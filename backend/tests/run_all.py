@@ -245,6 +245,14 @@ def build_suites(full: bool) -> List[Dict]:
             "timeout": 300,
         },
         {
+            "name": "masking",
+            "title": "敏感数据发现 ↔ 脱敏规则联动（覆盖判定/精确查找/口径对齐）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "masking_regression.py")],
+            "needs": ["mysql"],
+            "timeout": 300,
+        },
+        {
             "name": "mgr",
             "title": "MGR 组复制采集（视图形态/多数派/游离可写/模板）",
             "layer": "L2",

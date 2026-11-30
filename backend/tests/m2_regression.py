@@ -249,6 +249,78 @@ def test_disk_scale() -> None:
 
 
 # ─────────────────────────────────────────────────────────────
+# C2 MGR 复制维度：多数派优先于延迟
+# ─────────────────────────────────────────────────────────────
+def test_mgr_replication() -> None:
+    from services.health_score import _n, _pack, _score_replication
+
+    section("C2 MGR 复制维度")
+
+    def mgr(is_member, online, size, majority, sro=None):
+        return {
+            "is_member": is_member,
+            "members_online": online,
+            "view_size": size,
+            "majority_ok": majority,
+            "super_read_only": sro,
+        }
+
+    eq("3/3 在线且有多数派 → 100", _score_replication(None, "mysql", mgr(1, 3, 3, 1))["score"], 100.0)
+    eq("2/3 在线仍有多数派 → 60（可写但冗余已失）",
+       _score_replication(None, "mysql", mgr(1, 2, 3, 1))["score"], 60.0)
+    eq("1/3 在线仍有「多数派标记」也不该满分（防御：标记与视图不一致时按视图判）",
+       _score_replication(None, "mysql", mgr(1, 1, 3, 1))["score"], 30.0)
+
+    lost = _score_replication(None, "mysql", mgr(1, 1, 3, 0))
+    eq("失去多数派 → 0 分", lost["score"], 0.0)
+    check("失去多数派 → 文案点明「多数派」", "多数派" in lost["reason"], lost["reason"])
+    check("失去多数派 → 文案给出在线/总数", "1/3" in lost["reason"], lost["reason"])
+
+    # 单成员组（force_members 之后）：1/1 在线就是多数派
+    eq("单成员组 1/1 → 100", _score_replication(None, "mysql", mgr(1, 1, 1, 1))["score"], 100.0)
+
+    loose = _score_replication(None, "mysql", mgr(0, None, None, 0, 0))
+    eq("游离且仍可写 → 0 分", loose["score"], 0.0)
+    check("游离且仍可写 → 文案点明脑裂风险", "脑裂" in loose["reason"], loose["reason"])
+
+    stopped = _score_replication(None, "mysql", mgr(0, None, None, 0, 1))
+    eq("游离但已只读 → 不计入得分（停机态）", stopped["score"], None)
+    check("游离但已只读 → covered=False", stopped["covered"] is False)
+
+    unknown = _score_replication(None, "mysql", mgr(0, None, None, 0, None))
+    eq("游离且读写状态未知 → 40（存疑不判死）", unknown["score"], 40.0)
+
+    # 普通主从不能被 MGR 分支劫持：五条 MGR 指标全 None 时必须回到延迟口径
+    eq("普通主从延迟 10s → 100（未被 MGR 分支影响）",
+       _score_replication(10.0, "mysql", mgr(None, None, None, None))["score"], 100.0)
+    eq("普通主从延迟 600s → 0", _score_replication(600.0, "mysql", mgr(None, None, None, None))["score"], 0.0)
+    eq("非 MySQL 无延迟 → 不计入", _score_replication(None, "postgresql", None)["score"], None)
+
+    # 整包：MGR 维覆盖后覆盖率应为 5/5，且不再出现「未覆盖复制」
+    v = dict(FULL)
+    v["replication_delay"] = None
+    v.update({
+        "mgr_is_member": 1.0, "mgr_members_online": 3.0,
+        "mgr_view_size": 3.0, "mgr_majority_ok": 1.0,
+    })
+    h = _pack(4, "mgr-full", "mysql", v, True)
+    eq("MGR 实例 → 5/5 维度覆盖", h["covered_dimensions"], 5)
+    eq("MGR 实例 → 复制维度不再出现在 uncovered",
+       [u["key"] for u in h["uncovered"]], [])
+    eq("MGR 实例 → 满分 100", h["score"], 100.0)
+
+    v2 = dict(v)
+    v2["mgr_members_online"] = 1.0
+    v2["mgr_majority_ok"] = 0.0
+    h2 = _pack(5, "mgr-lost", "mysql", v2, True)
+    check("失去多数派会拉低总分（不只是维度扣分）", h2["score"] < 100, f"score={h2['score']}")
+    eq("失去多数派 → level 下降", h2["level"], "critical")
+
+    eq("_n 整数不带小数点", _n(3.0), "3")
+    eq("_n 未知显示问号", _n(None), "?")
+
+
+# ─────────────────────────────────────────────────────────────
 # D 取数方式：派生指标不能套 last_over_time
 # ─────────────────────────────────────────────────────────────
 async def test_derived_guard() -> None:
@@ -410,6 +482,7 @@ async def main_async() -> int:
     test_denominator()
     test_applicability_text()
     test_disk_scale()
+    test_mgr_replication()
     await test_derived_guard()
 
     try:

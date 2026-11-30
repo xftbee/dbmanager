@@ -48,6 +48,13 @@ _LOOKBACK = "30s"
 DISK_WARN_PCT = 70.0
 DISK_CRIT_PCT = 90.0
 
+#: 「已经写不进去 / 还能写出分叉」这类状态的**总分上限**。
+#:
+#: 复制维度只占 0.15 权重，若只把这一维记 0 分，其余四维满分时总分仍有 85 ——
+#: 落在 good 区间，大盘显示绿色。而实际情况是组已经拒绝写入、业务已停。
+#: 分维度加权适合表达「劣化程度」，表达不了「一票否决」，所以这类状态额外封顶。
+MAX_SCORE_ON_WRITE_RISK = 50.0
+
 #: 维度声明。
 #:
 #: `weight` 是原始权重，最后按「已覆盖维度的权重和」归一化；`requires` 是该维度
@@ -87,7 +94,7 @@ DIMENSIONS: Tuple[Dict[str, Any], ...] = (
         "name": "复制",
         "weight": 0.15,
         "requires": ("dbm_replication_delay_seconds",),
-        "note": "主备延迟；非从库不输出该指标",
+        "note": "主备看延迟；MGR 看多数派与成员在线数；非复制架构不输出指标",
     },
 )
 
@@ -145,12 +152,16 @@ def _dim(
     *,
     raw_weight: Optional[float] = None,
     applicable: bool = True,
+    cap: Optional[float] = None,
 ) -> Dict[str, Any]:
     """构造维度结果。
 
     score=None 表示「不可评」：可能是指标未采集（applicable=True）或该库类型
     根本没有这个概念（applicable=False）。两者都不进分母，但原因文案不同 ——
     前者是待办（接 adapter），后者是正常（PG 没有 InnoDB）。
+
+    `cap` 是**总分上限**（不是本维上限）：用于「一票否决」型故障，见
+    `MAX_SCORE_ON_WRITE_RISK` 的说明。加权平均只能表达劣化，表达不了停机。
     """
     meta = next((d for d in DIMENSIONS if d["key"] == key), {})
     return {
@@ -163,6 +174,7 @@ def _dim(
         "applicable": applicable,
         "reason": reason,
         "note": meta.get("note", ""),
+        "cap": cap,
     }
 
 
@@ -262,7 +274,88 @@ def _score_disk(used_pct: Optional[float], db_type: Optional[str]) -> Dict[str, 
     return _dim("disk", 100, f"磁盘使用率 {used_pct:.0f}%，健康")
 
 
-def _score_replication(delay: Optional[float], db_type: Optional[str]) -> Dict[str, Any]:
+def _n(v: Optional[float]) -> str:
+    """计数值的展示格式：整数不带小数点，未知显示 `?`。"""
+    if v is None:
+        return "?"
+    return str(int(v)) if float(v).is_integer() else f"{v:.1f}"
+
+
+def _score_mgr_replication(mgr: Dict[str, Optional[float]]) -> Dict[str, Any]:
+    """MGR 节点的复制维度。
+
+    为什么不能沿用延迟口径：MGR 没有「主备延迟」这个概念，节点上
+    `SHOW REPLICA STATUS` 返回空集，`dbm_replication_delay_seconds` 永远不产出 ——
+    于是复制维度在 MGR 上恒为「未覆盖」，等于把最需要盯的一维从分母里摘掉了。
+
+    MGR 真正的健康信号是**多数派**：单主模式下失去多数派，组会拒绝写入，
+    这不是「慢」而是「停」；反过来，节点脱离组却仍可写，是分叉的源头。
+    两者的严重性都比延迟高一个量级，所以档位给得比延迟更硬。
+    """
+    is_member = mgr.get("is_member")
+    online = mgr.get("members_online")
+    size = mgr.get("view_size")
+    majority = mgr.get("majority_ok")
+    sro = mgr.get("super_read_only")
+
+    # 1) 先分「在不在组里」。
+    #    顺序不能反：游离节点的 majority_ok 也是 0（它根本没有组视图），
+    #    若先判多数派，会把「这台机器掉队了」误报成「整个组写不进去了」——
+    #    同一个 0 分，处置动作却完全相反（拉回节点 vs 全组止损）。
+    if is_member is not None and is_member < 1:
+        if sro is None:
+            return _dim(
+                "replication", 40,
+                "组复制未启动，且无法确认是否已置只读 —— 存在写入分叉风险",
+            )
+        if sro >= 1:
+            # 干净的停机态：既不在组里，也不接受写入。不扣分，但也不进分母 ——
+            # 给它 100 分会让「已下线节点」看起来比在线节点还健康。
+            return _dim(
+                "replication", None,
+                "组复制未启动且已置只读，视为停机状态，不计入得分",
+            )
+        return _dim(
+            "replication", 0,
+            "未加入任何组且仍可写 —— 写进去的数据永远进不了组，是典型的脑裂源",
+            cap=MAX_SCORE_ON_WRITE_RISK,
+        )
+
+    # 2) 在组内（或身份未知但已有多数派信号）：失去多数派时组拒绝写入 ——
+    #    这不是「慢」，是「停」。单主模式下 PRIMARY 自己还 ONLINE，光看本机状态
+    #    一切正常，所以必须显式判这一条。
+    if majority is not None and majority < 1:
+        return _dim(
+            "replication", 0,
+            f"组内在线 {_n(online)}/{_n(size)}，未达多数派 —— 组已无法写入",
+            cap=MAX_SCORE_ON_WRITE_RISK,
+        )
+
+    if size and online is not None and online < size:
+        missing = size - online
+        # 仍有多数派：还能写，但冗余已失。缺一个给 60，缺到只剩少数派给 30 ——
+        # 这两种状态的运维动作完全不同（补节点 vs 先止损），分数要能区分。
+        score = 60 if missing * 2 < size else 30
+        return _dim(
+            "replication", score,
+            f"组内在线 {_n(online)}/{_n(size)}，缺 {_n(missing)} 个成员"
+            "（仍有多数派，可写但冗余已失）",
+        )
+    return _dim("replication", 100, f"组内 {_n(online or size)}/{_n(size or online)} 成员在线，健康")
+
+
+def _score_replication(
+    delay: Optional[float],
+    db_type: Optional[str],
+    mgr: Optional[Dict[str, Optional[float]]] = None,
+) -> Dict[str, Any]:
+    mgr = mgr or {}
+    # MGR 分支优先：只要有任一 MGR 指标（含 is_member=0 的游离态），就走组复制口径。
+    # 普通 MySQL 不会产出这些 series（`replication_group_members` 空集时 adapter 直接跳过），
+    # 所以这里不会把主从实例误判成 MGR。
+    if mgr.get("is_member") is not None or mgr.get("majority_ok") is not None:
+        return _score_mgr_replication(mgr)
+
     if delay is None:
         dim = _uncovered("replication", db_type, ("dbm_replication_delay_seconds",))
         if dim["applicable"]:
@@ -327,7 +420,16 @@ def _build(values: Dict[str, Optional[float]], db_type: Optional[str]) -> List[D
         _score_slow_queries(values.get("slow_queries_rate"), db_type),
         _score_lock_waits(values.get("lock_waits"), db_type),
         _score_disk(values.get("disk_used_pct"), db_type),
-        _score_replication(values.get("replication_delay"), db_type),
+        _score_replication(
+            values.get("replication_delay"), db_type,
+            {
+                "is_member": values.get("mgr_is_member"),
+                "members_online": values.get("mgr_members_online"),
+                "view_size": values.get("mgr_view_size"),
+                "majority_ok": values.get("mgr_majority_ok"),
+                "super_read_only": values.get("super_read_only"),
+            },
+        ),
     ]
 
 
@@ -349,6 +451,12 @@ def _pack(
             d["covered"] = True
             d["reason"] = "实例无法连接（dbm_up=0）"
     score, ratio = _aggregate(dims)
+
+    # 一票否决型故障：加权平均表达不了「组已经不接受写入了」，
+    # 所以这类维度额外给总分封顶（见 MAX_SCORE_ON_WRITE_RISK）。
+    caps = [d["cap"] for d in dims if d.get("covered") and d.get("cap") is not None]
+    if score is not None and caps:
+        score = min(score, min(caps))
 
     covered = [d for d in dims if d["covered"]]
     uncovered = [
@@ -418,6 +526,13 @@ async def compute_health(
         "replication_delay": await _last_value_async(
             f'dbm_replication_delay_seconds{{instance_id="{iid}"}}'
         ),
+        # MGR 专属：这几条 series 只有 MySQL 系且判定为组复制节点时才会产出，
+        # 普通 MySQL / 其他库查不到就返回 None，复制维度自动回落延迟口径。
+        "mgr_is_member": await _last_value_async(f'dbm_mysql_mgr_is_member{{instance_id="{iid}"}}'),
+        "mgr_members_online": await _last_value_async(f'dbm_mysql_mgr_members_online{{instance_id="{iid}"}}'),
+        "mgr_view_size": await _last_value_async(f'dbm_mysql_mgr_view_size{{instance_id="{iid}"}}'),
+        "mgr_majority_ok": await _last_value_async(f'dbm_mysql_mgr_majority_ok{{instance_id="{iid}"}}'),
+        "super_read_only": await _last_value_async(f'dbm_mysql_super_read_only{{instance_id="{iid}"}}'),
     }
     return _pack(iid, instance_name, db_type, values, available=up >= 1)
 
@@ -456,6 +571,12 @@ async def compute_health_batch(instances: List[Any]) -> Dict[int, Dict[str, Any]
     locks = await _batch('dbm_lock_waits_current{{instance_id=~"{ids}"}}')
     disk_pct = await _batch('dbm_disk_used_pct{{instance_id=~"{ids}"}}')
     repl = await _batch('dbm_replication_delay_seconds{{instance_id=~"{ids}"}}')
+    # MGR 五条一起批取：N 实例 × 5 次往返的代价比多 5 条 promql 高得多
+    mgr_member = await _batch('dbm_mysql_mgr_is_member{{instance_id=~"{ids}"}}')
+    mgr_online = await _batch('dbm_mysql_mgr_members_online{{instance_id=~"{ids}"}}')
+    mgr_view = await _batch('dbm_mysql_mgr_view_size{{instance_id=~"{ids}"}}')
+    mgr_majority = await _batch('dbm_mysql_mgr_majority_ok{{instance_id=~"{ids}"}}')
+    sro = await _batch('dbm_mysql_super_read_only{{instance_id=~"{ids}"}}')
     up = await _batch('dbm_up{{instance_id=~"{ids}"}}')
 
     result: Dict[int, Dict[str, Any]] = {}
@@ -472,6 +593,11 @@ async def compute_health_batch(instances: List[Any]) -> Dict[int, Dict[str, Any]
             "lock_waits": locks.get(iid),
             "disk_used_pct": disk_pct.get(iid),
             "replication_delay": repl.get(iid),
+            "mgr_is_member": mgr_member.get(iid),
+            "mgr_members_online": mgr_online.get(iid),
+            "mgr_view_size": mgr_view.get(iid),
+            "mgr_majority_ok": mgr_majority.get(iid),
+            "super_read_only": sro.get(iid),
         }
         result[inst.id] = _pack(
             inst.id, inst.name, getattr(inst, "db_type", None), values, available=av >= 1

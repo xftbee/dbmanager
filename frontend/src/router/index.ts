@@ -34,6 +34,7 @@ const router = createRouter({
         { path: 'knowledge', name: 'Knowledge', component: () => import('../views/knowledge/KnowledgeView.vue') },
         // 第一阶段：安全管控
         { path: 'workflow', name: 'Workflow', component: () => import('../views/workflow/WorkflowView.vue') },
+        { path: 'changes', name: 'Changes', component: () => import('../views/ops/ChangeTimelineView.vue') },
         { path: 'masking', name: 'Masking', component: () => import('../views/masking/MaskingRulesView.vue') },
         { path: 'sensitive-data', name: 'SensitiveData', component: () => import('../views/masking/SensitiveDataDiscoveryView.vue') },
         // 第二阶段：监控大盘 + 执行计划

@@ -161,16 +161,69 @@ class MaskingService:
         table_name: str,
         column_name: str,
     ) -> Optional[MaskingRule]:
-        """根据实例+库+表+列查找已有的脱敏规则"""
+        """按「实例 + 库 + 表 + 列」精确查找已存在的那一条规则。
+
+        用途是**去重**（生成规则前判断「同一条规则是不是已经建过」），所以作用域
+        要求完全一致；「这一列在查询时到底会不会被脱敏」是另一个问题，见
+        `is_column_masked`，两者不能互相替代。
+
+        列名是 `database_name`：早先这里写成 `MaskingRule.database`，模型上并不存在
+        该属性，任何调用都会抛 AttributeError —— 而调用方在 try 里吞掉后只表现为
+        「扫描失败」，看起来像采集问题，实际是这几行代码从未成功执行过。
+        """
         result = await db.execute(
             select(MaskingRule).where(
                 MaskingRule.instance_id == instance_id,
-                MaskingRule.database == database,
+                MaskingRule.database_name == database,
                 MaskingRule.table_name == table_name,
                 MaskingRule.column_name == column_name,
             )
         )
-        return result.scalar_one_or_none()
+        # 表上没有唯一约束，历史数据可能重复；用 first() 而不是
+        # scalar_one_or_none()，否则一旦有重复就抛 MultipleResultsFound，
+        # 把「已经存在规则」变成「请求失败」。
+        return result.scalars().first()
+
+    @staticmethod
+    async def mark_existing_rules(
+        db: AsyncSession,
+        instance_id: int,
+        columns: List[Any],
+    ) -> int:
+        """给扫描结果里的敏感列回填 `has_rule`，返回被覆盖的列数。
+
+        判定必须与真实查询时的脱敏口径一致（`get_rules` + `apply_masking_to_result`），
+        否则扫描报告会与用户实际看到的明文/密文对不上。三处刻意的取舍：
+
+        1. **全局规则也算覆盖**：`instance_id IS NULL` 的规则对所有实例生效，
+           直接复用 `get_rules` 即可，不必自己拼一遍实例条件；
+        2. **不看库名**：运行时只按「表名 + 列名」匹配，数据库名根本不参与。
+           这里若按库过滤，会出现「报告说没规则、查询却已脱敏」的自相矛盾，
+           反过来也会把已覆盖的列报成裸奔 —— 后者会让人去建重复规则；
+        3. **一次查库、内存匹配**：扫描一库动辄几十上百个敏感列，逐列发 SQL
+           在宽表上会明显拖慢扫描；顺带也避免大小写问题（运行时用 lower() 比较）。
+
+        `columns` 是 duck-typed 的：只要求有 `table_name` / `column_name` / `has_rule`
+        三个属性，不 import 扫描模块的 dataclass，避免两个服务互相依赖。
+        """
+        if not columns:
+            return 0
+        rules = await MaskingService.get_rules(db, instance_id)
+        if not rules:
+            return 0
+        covered = {
+            ((r.table_name or "").lower(), (r.column_name or "").lower())
+            for r in rules
+        }
+        hit = 0
+        for col in columns:
+            key = ((col.table_name or "").lower(), (col.column_name or "").lower())
+            if key in covered:
+                col.has_rule = True
+                hit += 1
+            else:
+                col.has_rule = False
+        return hit
 
     @staticmethod
     def apply_masking_to_result(
