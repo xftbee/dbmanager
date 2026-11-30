@@ -184,7 +184,7 @@ import { useRoute, useRouter } from 'vue-router'
 import {
   Database, Terminal, Table2, Download, Upload, ClipboardList, Users, Server, Shield,
   ChevronDown, LogOut, UserCog, Activity, BookOpen, Wrench, ClipboardCheck, EyeOff, Clock, GitFork,
-  Sparkles, Lightbulb, ScanSearch, HardDrive, MoreHorizontal, Stethoscope, ShieldCheck, FileText, Gauge, BookMarked, Siren, CheckCircle2, ListTree, GitCompare, FileSpreadsheet, ShieldAlert, History
+  Sparkles, Lightbulb, ScanSearch, HardDrive, MoreHorizontal, Stethoscope, ShieldCheck, FileText, Gauge, BookMarked, Siren, CheckCircle2, ListTree, GitCompare, FileSpreadsheet, ShieldAlert, History, ArrowLeftRight
 } from 'lucide-vue-next'
 import { useAuthStore } from '../../stores/auth'
 import { useConnectionStore } from '../../stores/connections'
@@ -243,6 +243,7 @@ const moreNavItemsGroup3 = computed(() => auth.isAdmin ? [
   { path: '/monitor-dashboard', label: '监控大盘', icon: Activity },
   { path: '/monitor', label: '数据库监控', icon: Activity },
   { path: '/ops', label: '运维管理', icon: Wrench },
+  { path: '/switchover', label: '切换编排', icon: ArrowLeftRight },
   { path: '/backup', label: '备份恢复', icon: HardDrive },
   { path: '/diagnostics', label: '参数诊断', icon: Lightbulb },
   { path: '/scheduler', label: '定时任务', icon: Clock },

@@ -11,6 +11,7 @@
                  / metrics_catalog_regression / pg_regression / ob_regression / oracle_regression
                  / m6_regression
                  / m2_regression / slo / case / triage / verification
+                 / switchover_regression
                  （进程内 ASGI 或纯本地采样，只需要 MySQL 在跑）
     L3 链路      alert_storm_e2e（评估器→合并，需要后端 + VM 在跑）
                  p1_p4_e2e_acceptance（P0-P4 跨模块端到端，需要后端 + VM）
@@ -258,6 +259,14 @@ def build_suites(full: bool) -> List[Dict]:
             "layer": "L2",
             "cmd": [py, str(tests / "mgr_regression.py")],
             "needs": [],
+            "timeout": 300,
+        },
+        {
+            "name": "switchover",
+            "title": "切换编排（位点方向/回滚门禁/成员解析/任务落库）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "switchover_regression.py")],
+            "needs": ["mysql"],
             "timeout": 300,
         },
         {

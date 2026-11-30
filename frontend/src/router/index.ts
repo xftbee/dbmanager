@@ -58,6 +58,8 @@ const router = createRouter({
         { path: 'data-dictionary', name: 'DataDictionary', component: () => import('../views/schema/DataDictionaryView.vue') },
         // SQL 审核规则（可配的拦截口径）
         { path: 'sql-rules', name: 'SqlRules', component: () => import('../views/rules/SqlRuleView.vue') },
+        // 切换编排（主从切换 / MGR 主节点转移）
+        { path: 'switchover', name: 'Switchover', component: () => import('../views/ops/SwitchoverView.vue') },
       ]
     },
     { path: '/:pathMatch(.*)*', redirect: '/' }
