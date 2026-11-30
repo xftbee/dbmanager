@@ -160,6 +160,7 @@ class StarRocksAdapter(BaseAdapter):
         "dbm_uptime_seconds",
         "dbm_connections_current",
         "dbm_connections_running",
+        "dbm_connections_limit",
         "dbm_disk_used_bytes",
         "dbm_disk_used_pct",
         # ── StarRocks 原生层 ──
@@ -213,6 +214,7 @@ class StarRocksAdapter(BaseAdapter):
                 await _collect_balance(cursor, values)
                 await _collect_frontends(cursor, values)
                 await _collect_processlist(cursor, values)
+                await _collect_connections_limit(cursor, values)
                 await _collect_loads(cursor, values)
             return values
         finally:
@@ -419,6 +421,31 @@ async def _collect_processlist(cursor: Any, values: Dict[SeriesKey, float]) -> N
         if cmd and cmd != "sleep":
             running += 1
     values["dbm_connections_running"] = float(running)
+
+
+# ── 连接上限 ───────────────────────────────────────────────────────────
+async def _collect_connections_limit(cursor: Any, values: Dict[SeriesKey, float]) -> None:
+    """连接上限，取自 FE 配置 `qe_max_connection`。
+
+    StarRocks 的 `SHOW VARIABLES` 里没有 max_connections，上限只存在于 FE 配置。
+    补这一项是为了让健康分的连接维度能算出「已用 / 上限」—— 只有分子时该维度
+    会被判为「未覆盖」，看起来像采集失败，实际只是缺分母。
+
+    注意 StarRocks 返回的列比 Doris 多一列 `AliasNames`，所以必须按列名取值，
+    不能按下标（下标一挪就取到别名数组上，`float("[]")` 抛异常后静默丢失）。
+    """
+    rows = await _try_rows(cursor, (
+        ("ADMIN SHOW FRONTEND CONFIG LIKE 'qe_max_connection'", None),
+    ))
+    if not rows:
+        return
+    raw = _raw(rows[0], "value")
+    try:
+        limit = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return
+    if limit > 0:
+        values["dbm_connections_limit"] = limit
 
 
 # ── 导入任务（information_schema.loads，StarRocks 2.4+） ────────────────

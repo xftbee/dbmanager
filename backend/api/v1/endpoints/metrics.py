@@ -55,21 +55,8 @@ def _check_access(request: Request, authorization: str) -> None:
         raise HTTPException(status_code=401, detail="无效的抓取令牌")
 
 
-@router.get("/metrics", response_class=PlainTextResponse, include_in_schema=False)
-async def export_metrics(
-    request: Request,
-    target: int = Query(..., description="实例 ID"),
-    authorization: str = Header(default="", alias="Authorization"),
-    db: AsyncSession = Depends(get_db),
-):
-    """
-    导出指定实例的 Prometheus 指标。
-
-    抓取失败会以 `dbm_up 0` 形式体现，而不是 HTTP 错误，
-    以保证抓取端每次都能拿到完整快照。
-    """
-    _check_access(request, authorization)
-
+async def _render_instance(target: int, db: AsyncSession) -> str:
+    """按实例 ID 渲染指标文本。两个入口（query / path）共用，避免逻辑分叉。"""
     instance = await InstanceService.get_instance(db, target)
     if not instance:
         # 实例不存在属于配置错误，返回 404 让抓取端在 targets 页面直接暴露
@@ -92,7 +79,77 @@ async def export_metrics(
         disk_ttl=settings.METRICS_DISK_CACHE_TTL,
     )
 
+    return content
+
+
+#: Prometheus 抓取目标的服务发现端点。
+#:
+#: 之前每个实例都要在 vmagent 的 scrape.yml 里手写一条 job（`params.target`），
+#: 结果是：**在 DBManager 里注册了实例，指标却永远进不了 VM** —— 注册和采集
+#: 是两条互不相干的人工路径，忘一步就静默空白（健康分显示「未覆盖」，而
+#: 「未覆盖」和「真的没问题」在界面上长得一样）。改成本端点后，vmagent 每 30 秒
+#: 拉一次列表，注册即接入、删除即下架，不再有第二步。
+#:
+#: 只返回必需的三样：地址、路径、鉴权由 vmagent 侧的 http_sd 配置承担；
+#: 这里用 `__metrics_path__` 把实例 ID 放进路径而不是 query，是为了让
+#: 同一个 target 能产出多条独立序列（path 不同 = 抓取任务不同）。
+@router.get("/sd/targets", include_in_schema=True)
+async def service_discovery(
+    request: Request,
+    authorization: str = Header(default="", alias="Authorization"),
+    db: AsyncSession = Depends(get_db),
+):
+    _check_access(request, authorization)
+
+    instances = await InstanceService.get_instances(db, 0, "admin")
+    targets = [
+        {
+            "targets": [f"{settings.METRICS_SD_HOST}:{settings.METRICS_SD_PORT}"],
+            "labels": {
+                "__metrics_path__": f"/metrics/{inst.id}",
+                "instance_id": str(inst.id),
+                "instance_name": inst.name,
+                "db_type": (inst.db_type or "").lower(),
+            },
+        }
+        for inst in instances
+    ]
+    return targets
+
+
+@router.get("/metrics/{target}", response_class=PlainTextResponse, include_in_schema=False)
+async def export_metrics_by_path(
+    request: Request,
+    target: int,
+    authorization: str = Header(default="", alias="Authorization"),
+    db: AsyncSession = Depends(get_db),
+):
+    """路径形式的指标导出（供服务发现使用）。行为与 `/metrics?target=` 完全一致。"""
+    _check_access(request, authorization)
     return PlainTextResponse(
-        content=content,
+        content=await _render_instance(target, db),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
+
+
+@router.get("/metrics", response_class=PlainTextResponse, include_in_schema=False)
+async def export_metrics(
+    request: Request,
+    target: int = Query(..., description="实例 ID"),
+    authorization: str = Header(default="", alias="Authorization"),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    导出指定实例的 Prometheus 指标。
+
+    抓取失败会以 `dbm_up 0` 形式体现，而不是 HTTP 错误，
+    以保证抓取端每次都能拿到完整快照。
+
+    保留 query 形式是为了兼容已部署的抓取配置（含 SLO 回归里的直连断言）；
+    新部署请用 `/metrics/{id}` + `/sd/targets`。
+    """
+    _check_access(request, authorization)
+    return PlainTextResponse(
+        content=await _render_instance(target, db),
         media_type="text/plain; version=0.0.4; charset=utf-8",
     )

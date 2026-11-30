@@ -151,6 +151,7 @@ class DorisAdapter(BaseAdapter):
         "dbm_uptime_seconds",
         "dbm_connections_current",
         "dbm_connections_running",
+        "dbm_connections_limit",
         "dbm_disk_used_bytes",
         "dbm_disk_used_pct",
         # ── Doris 原生层 ──
@@ -202,6 +203,7 @@ class DorisAdapter(BaseAdapter):
                 await _collect_balance(cursor, values)
                 await _collect_frontends(cursor, values)
                 await _collect_processlist(cursor, values)
+                await _collect_connections_limit(cursor, values)
             return values
         finally:
             try:
@@ -402,6 +404,32 @@ async def _collect_processlist(cursor: Any, values: Dict[SeriesKey, float]) -> N
         if cmd and cmd != "sleep":
             running += 1
     values["dbm_connections_running"] = float(running)
+
+
+# ── 连接上限 ───────────────────────────────────────────────────────────
+async def _collect_connections_limit(cursor: Any, values: Dict[SeriesKey, float]) -> None:
+    """连接上限。
+
+    Doris 没有 MySQL 那种 `max_connections` 会话变量（`SHOW VARIABLES` 里查不到），
+    上限在 FE 配置 `qe_max_connection` 里，只能走 `ADMIN SHOW FRONTEND CONFIG`。
+
+    没有这一项，健康分的连接维度就永远算不出来：`_score_connections` 要的是
+    「已用 / 上限」，只有分子没有分母时会判定「未覆盖」—— 界面上表现为
+    「采集不到」，而实际上连接数一直都采到了，缺的只是分母。
+    """
+    rows = await _try_rows(cursor, (
+        ("ADMIN SHOW FRONTEND CONFIG LIKE 'qe_max_connection'", None),
+    ))
+    if not rows:
+        return
+    # 列名 Key/Value；StarRocks 同一条语句多一列 AliasNames，按名取值不受影响
+    raw = _raw(rows[0], "value")
+    try:
+        limit = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return
+    if limit > 0:
+        values["dbm_connections_limit"] = limit
 
 
 __all__ = ["DorisAdapter", "parse_percent", "parse_size"]

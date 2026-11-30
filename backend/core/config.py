@@ -54,6 +54,12 @@ class Settings(BaseSettings):
     METRICS_DISK_CACHE_TTL: int = 300   # 磁盘用量查询缓存（秒），避免频繁扫 information_schema
     METRICS_SCRAPE_TIMEOUT: int = 5     # 单次采集超时（秒）
 
+    # 服务发现回报给 vmagent 的抓取地址。必须是**抓取端能访问到本服务**的地址：
+    # 同机部署填 127.0.0.1，分机部署填本机内网 IP。写成外网地址会让 vmagent 绕一圈
+    # 出口再回来，既浪费带宽也容易被安全组拦。
+    METRICS_SD_HOST: str = "127.0.0.1"
+    METRICS_SD_PORT: int = 8000
+
     # AIOps · 宿主机层指标（psutil 采本机，远程实例不采）
     # 开关：关闭后 /metrics 不再输出 dbm_host_*（例如多实例共用宿主时想只看 DB 指标）
     HOST_METRICS_ENABLED: bool = True

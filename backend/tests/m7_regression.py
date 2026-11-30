@@ -122,8 +122,8 @@ def test_specs() -> None:
 
     expected = {
         "tidb": (TiDBAdapter, 12, 28),
-        "starrocks": (StarRocksAdapter, 11, 16),
-        "doris": (DorisAdapter, 9, 14),
+        "starrocks": (StarRocksAdapter, 11, 17),
+        "doris": (DorisAdapter, 9, 15),
     }
     prefixes = {"tidb": "dbm_tidb_", "starrocks": "dbm_sr_", "doris": "dbm_doris_"}
 
@@ -154,8 +154,8 @@ def test_specs() -> None:
 
     # 缺口清单必须与 coverage().missing 逐项相等（补上了或又漏一项都会变红）
     for db, adapter, want_pct in (("tidb", TiDBAdapter, 84.8),
-                                  ("starrocks", StarRocksAdapter, 94.1),
-                                  ("doris", DorisAdapter, 93.3)):
+                                  ("starrocks", StarRocksAdapter, 94.4),
+                                  ("doris", DorisAdapter, 93.8)):
         cov = coverage(db)
         eq(f"{db}: 缺口 == KNOWN_GAPS", sorted(cov["missing"]), sorted(adapter.KNOWN_GAPS))
         eq(f"{db}: 覆盖率 {want_pct}%", cov["pct"], want_pct)
@@ -187,9 +187,14 @@ def test_specs() -> None:
         flat = {m["name"] for g in catalog(db_type=db)["groups"] for m in g["metrics"]}
         for wrong in ("dbm_questions_total", "dbm_commit_total", "dbm_rollback_total",
                       "dbm_queries_write_total", "dbm_replication_delay_seconds",
-                      "dbm_repl_thread_up", "dbm_tmp_disk_pct", "dbm_connections_limit",
+                      "dbm_repl_thread_up", "dbm_tmp_disk_pct",
                       "dbm_innodb_buffer_pool_hit_ratio"):
             check(f"{db} 目录不含 {wrong}", wrong not in flat)
+        # 2026-11-30：连接上限从「不成立」变成「成立」—— 上限在 FE 配置
+        # `qe_max_connection` 里（SHOW VARIABLES 查不到），真机已取到 1024/4096。
+        # 之前把它列进黑名单是因为「拿不到可靠分母」，现在拿到了，断言要反过来。
+        check(f"{db} 目录含连接上限（FE qe_max_connection）",
+              "dbm_connections_limit" in flat)
     flat_sr = {m["name"] for g in catalog(db_type="starrocks")["groups"] for m in g["metrics"]}
     check("starrocks 目录含导入积压", "dbm_sr_load_pending" in flat_sr)
     flat_doris = {m["name"] for g in catalog(db_type="doris")["groups"] for m in g["metrics"]}
@@ -902,7 +907,7 @@ async def test_http() -> None:
                                                "dbm_exporter_errors_total")]
             eq(f"catalog({db}) 未采集项都在 KNOWN_GAPS 内", uncovered, [])
 
-        for db, pct, gaps in (("tidb", 84.8, 5), ("starrocks", 94.1, 1), ("doris", 93.3, 1)):
+        for db, pct, gaps in (("tidb", 84.8, 5), ("starrocks", 94.4, 1), ("doris", 93.8, 1)):
             r = await c.get("/api/v1/metrics/coverage", params={"db_type": db}, headers=h)
             eq(f"coverage({db}) 200", r.status_code, 200)
             eq(f"coverage({db}) {pct}%", r.json().get("pct"), pct)
@@ -949,6 +954,49 @@ async def test_http() -> None:
         eq("tidb 待接入项 == KNOWN_GAPS",
            sorted(m["name"] for m in r.json().get("pending") or []),
            sorted(TiDBAdapter.KNOWN_GAPS))
+
+        # ── 服务发现（2026-11-30）──
+        # 之前每个实例要在 vmagent 里手写一条 job，注册实例 ≠ 接入采集，
+        # 忘了加就静默空白。改成 /sd/targets 后注册即生效，这里锁住三件事：
+        # 清单包含全部实例、每条带 __metrics_path__、路径式与 query 式输出一致。
+        # `/sd/targets` 与 `/metrics` 走同一套鉴权（固定 Token + IP 白名单），
+        # 不是 JWT —— 抓取器没有用户会话。所以这里必须用 METRICS_TOKEN。
+        from core.config import settings
+        mtok = {"Authorization": f"Bearer {settings.METRICS_TOKEN}"}
+        eq("SD 未带 token 401", (await c.get("/sd/targets")).status_code, 401)
+        eq("SD 传 JWT 也不行（抓取入口只认固定 Token）",
+           (await c.get("/sd/targets", headers=h)).status_code, 401)
+        r = await c.get("/sd/targets", headers=mtok)
+        eq("SD 200", r.status_code, 200)
+        sd = r.json()
+        ids = {g["labels"]["instance_id"] for g in sd}
+        # 实例总数从实例接口取，不写死：写死会让「新注册一个实例」变成「修测试」
+        r_inst = await c.get("/api/v1/instances", params={"page_size": 200}, headers=h)
+        inst_rows = r_inst.json()
+        inst_rows = inst_rows.get("items") if isinstance(inst_rows, dict) else inst_rows
+        eq("SD 覆盖全部实例", len(ids), len(inst_rows))
+        check("SD 每条都有 __metrics_path__",
+              all(g["labels"].get("__metrics_path__", "").startswith("/metrics/") for g in sd))
+        # 标签里必须带 db_type：vmagent 侧要靠它区分协议，缺了就只能全当 mysql 抓
+        check("SD 每条都有 db_type", all("db_type" in g["labels"] for g in sd))
+
+        # 路径式（供 SD 用）与 query 式（历史兼容）必须同源
+        from core.config import settings
+        tok = settings.METRICS_TOKEN
+        r1 = await c.get("/metrics/1", headers={"Authorization": f"Bearer {tok}"})
+        r2 = await c.get("/metrics", params={"target": 1},
+                         headers={"Authorization": f"Bearer {tok}"})
+        eq("path 式指标 200", r1.status_code, 200)
+        # 只比「指标名集合」，不比数值：uptime/questions 这类每次采集都会变，
+        # 逐字比对必然红，而它想证明的只是「两个入口走同一套渲染逻辑」。
+        def _names(s: str) -> set:
+            return {l.split("{")[0].split(" ")[0]
+                    for l in s.splitlines()
+                    if l and not l.startswith("#")}
+        eq("path 式与 query 式指标集合一致", _names(r1.text), _names(r2.text))
+        eq("path 式仍输出实例标签", 'instance_id="1"' in r1.text, True)
+        eq("不存在的实例 404", (await c.get("/metrics/999999",
+              headers={"Authorization": f"Bearer {tok}"})).status_code, 404)
 
 
 # ─────────────────────────────────────────────────────────────

@@ -118,9 +118,11 @@ CANONICAL_METRICS = (
         unit="count",
         kind="gauge",
         help="最大允许连接数",
-        db_types=STATUS_COUNTER_LIKE + ("postgresql", "oracle", "greenplum", "opengauss", "dm8", "redis"),
+        db_types=STATUS_COUNTER_LIKE + ("postgresql", "oracle", "greenplum", "opengauss", "dm8", "redis",
+                                        "doris", "starrocks"),
         cloud_name="最大连接数",
-        note="Redis 取 maxclients（默认 10000）。MongoDB **没有**这一项：它的连接上限由 "
+        note="Redis 取 maxclients（默认 10000）。Doris/StarRocks 取 FE 配置 `qe_max_connection`"
+             "（`ADMIN SHOW FRONTEND CONFIG`，SHOW VARIABLES 里没有）。MongoDB **没有**这一项：它的连接上限由 "
              "ulimit / maxIncomingConnections 动态决定，硬塞一个常量会让「连接使用率」永远算错，"
              "所以 mongodb 不声明本指标，改用 dbm_mongo_connections_used_pct",
     ),
