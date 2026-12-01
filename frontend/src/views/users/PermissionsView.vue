@@ -60,6 +60,9 @@
               <p v-if="p.reason" class="text-text-secondary/70 text-xs mt-1">理由: {{ p.reason }}</p>
               <p class="text-text-secondary/50 text-xs mt-1">{{ formatTime(p.created_at) }}</p>
             </div>
+            <!-- 只看申请单会误判：审批人有权限收紧范围，实际生效的可能更小 -->
+            <button v-if="p.status === 'approved'" @click="openPolicy(p.user_id || auth.user?.id || 0, p)"
+              class="btn-secondary text-xs py-1 px-3 shrink-0">生效策略</button>
           </div>
         </div>
 
@@ -134,6 +137,7 @@
               数据范围: {{ scopeTextOf(a.table_scope) || '整库（全表全列）' }}
             </p>
           </div>
+          <button @click="openPolicy(a.user_id, a)" class="btn-secondary text-xs py-1 px-3">生效策略</button>
           <button @click="revokeAccess(a)" class="btn-danger text-xs py-1 px-3">撤销</button>
         </div>
 
@@ -146,6 +150,14 @@
 
     <!-- 申请权限弹窗 -->
     <ApplyPermissionModal v-if="showApply" @close="showApply = false" @applied="onApplied" />
+
+    <!-- 生效策略弹窗 -->
+    <EffectivePolicyModal v-if="policyTarget"
+      :user-id="policyTarget.userId"
+      :instance-id="policyTarget.instanceId"
+      :instance-name="policyTarget.instanceName"
+      :databases="policyTarget.databases"
+      @close="policyTarget = null" />
     
     <!-- 拒绝弹窗 -->
     <ConfirmModal v-if="rejecting" title="拒绝申请" message="请输入拒绝理由" @confirm="confirmReject" @cancel="rejecting = null">
@@ -160,6 +172,7 @@ import { Shield, Plus, User, CheckCircle, XCircle, Clock, AlertCircle } from 'lu
 import { permissionApi, type Permission, type UserAccess } from '../../api/instance'
 import { useAuthStore } from '../../stores/auth'
 import ApplyPermissionModal from './ApplyPermissionModal.vue'
+import EffectivePolicyModal from './EffectivePolicyModal.vue'
 import ConfirmModal from '../common/ConfirmModal.vue'
 
 const auth = useAuthStore()
@@ -171,6 +184,28 @@ const rejectReason = ref('')
 const myPermissions = ref<Permission[]>([])
 const pendingPermissions = ref<Permission[]>([])
 const allAccess = ref<UserAccess[]>([])
+/** 打开「生效策略」弹窗的目标（用户 + 实例 + 该授权覆盖的库） */
+const policyTarget = ref<{
+  userId: number; instanceId: number; instanceName?: string; databases: string[]
+} | null>(null)
+
+function dbListOf(dbs: string | string[] | undefined): string[] {
+  if (!dbs) return []
+  try {
+    const arr = typeof dbs === 'string' ? JSON.parse(dbs) : dbs
+    return Array.isArray(arr) ? arr.map(String) : []
+  } catch { return [] }
+}
+
+function openPolicy(userId: number, source: { instance_id: number; instance_name?: string; databases: string | string[] }) {
+  if (!userId) return
+  policyTarget.value = {
+    userId,
+    instanceId: source.instance_id,
+    instanceName: source.instance_name,
+    databases: dbListOf(source.databases),
+  }
+}
 
 const isAdmin = computed(() => auth.user?.role === 'admin')
 const pendingCount = computed(() => pendingPermissions.value.length)

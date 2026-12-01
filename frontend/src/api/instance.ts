@@ -193,6 +193,34 @@ export interface UserAccess {
   instance_name?: string
 }
 
+/**
+ * 实际生效的访问策略（后端 `GET /permissions/effective` 返回）。
+ *
+ * 注意它和 `UserAccess` 的区别：`UserAccess` 是**一条授权**，
+ * 这里是多条授权合并 + 脱敏规则之后**真正用于判定**的结果。
+ * 界面上要展示「这个人能看到什么」，只能用它 —— 拿单条授权去推会算错。
+ */
+export interface EffectivePolicy {
+  user_id: number
+  username: string
+  role: string
+  instance_id: number
+  instance_name?: string
+  database: string | null
+  level: 'admin' | 'granted' | 'none'
+  level_label: string
+  can_read: boolean
+  can_write: boolean
+  /** null = 整库（不判表列）；{} = 一张表都不许 */
+  scope: Record<string, string | string[]> | null
+  scope_text: string
+  row_filters: Record<string, string>
+  masked_columns: { table: string; column: string; mask_type: string }[]
+  notes: string[]
+  /** 一句话摘要，与审计日志同一套措辞 */
+  describe: string
+}
+
 export const permissionApi = {
   apply: (data: PermissionApply): AxiosPromise<{message: string; id: number}> => 
     axios.post('/permissions/apply', data),
@@ -211,4 +239,13 @@ export const permissionApi = {
   
   revoke: (id: number): AxiosPromise => 
     axios.delete(`/permissions/access/${id}`),
+
+  /**
+   * 某用户在某实例某库上实际生效的策略。
+   * `user_id` 省略 = 自己；查他人需要管理员。
+   */
+  getEffective: (instanceId: number, database?: string, userId?: number): AxiosPromise<EffectivePolicy> =>
+    axios.get('/permissions/effective', {
+      params: { instance_id: instanceId, database: database || '', user_id: userId || 0 },
+    }),
 }

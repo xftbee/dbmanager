@@ -351,7 +351,7 @@ def extract(sql: str) -> SqlRefs:
 class ScopeDecision:
     allowed: bool
     reason: str = ""
-    #: 命中的受限表，用于审计与前端提示
+    #: 拒绝时=命中的受限表（给前端提示）；允许时=语句涉及的表（给脱敏判定用）
     tables: Set[str] = field(default_factory=set)
     #: 拒绝码，前端据此分派提示（SCOPE_DENIED / ROW_FILTER_BLOCKED）
     code: str = "SCOPE_DENIED"
@@ -444,6 +444,13 @@ def _fmt(scope: Dict[str, object]) -> str:
     for k, v in scope.items():
         parts.append(f"{k}={'全列' if not isinstance(v, list) else '/'.join(map(str, v))}")
     return "、".join(parts)
+
+
+def describe_scope(scope: Optional[Dict[str, object]]) -> str:
+    """范围的人类可读描述。前端与审计共用同一套措辞，避免两处说法不一致。"""
+    if scope is None:
+        return "整库（全表全列）"
+    return _fmt(scope)
 
 
 def _fmt_scope_cols(limited: Dict[str, object]) -> str:

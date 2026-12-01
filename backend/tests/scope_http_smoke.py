@@ -5,9 +5,11 @@
 本轮主线就是「有配置、没效果」。所以这里造真实用户，走真实登录、
 真实 /query/execute 与 /query/export，逐条验预期。
 
-两个阶段：
+三个阶段：
     阶段一  列级授权：授 users(id, username)，验越权列/star/CTE 被拒
     阶段二  行级过滤：授 users(*) + `id = 1`，验结果条数真的被压到 1 行
+    阶段三  统一策略：列权限 + 脱敏 + 生效策略端点，验「同一个对象说了算」
+             （含导出与查询同口径、脱敏对 admin 的明文豁免、越权看他人策略被拒）
 
 用法：后端已在 8000 跑着，然后
     cd backend && source venv/bin/activate && python tests/scope_http_smoke.py
@@ -35,6 +37,7 @@ BASE = "http://127.0.0.1:8000/api/v1"
 INSTANCE_ID = 1          # localmysql / dbmanager
 DBNAME = "dbmanager"
 PASSWORD = "Smoke@123456"
+ADMIN_PASSWORD = "Admin@123456"
 
 SCOPE_USER = "scope_smoke"
 ROWF_USER = "rowf_smoke"
@@ -85,11 +88,11 @@ async def prepare(username: str, table_scope, row_filter) -> int:
         return int(user.id)
 
 
-async def login(c: httpx.AsyncClient, username: str) -> dict:
-    r = await c.post(f"{BASE}/auth/login", data={"username": username, "password": PASSWORD})
+async def login(c: httpx.AsyncClient, username: str, password: str = PASSWORD) -> dict:
+    r = await c.post(f"{BASE}/auth/login", data={"username": username, "password": password})
     if r.status_code != 200:
         r = await c.post(f"{BASE}/auth/login",
-                         json={"username": username, "password": PASSWORD})
+                         json={"username": username, "password": password})
     if r.status_code != 200:
         raise AssertionError(f"{username} 登录失败 {r.status_code} {r.text[:200]}")
     return {"Authorization": f"Bearer {r.json()['access_token']}"}
@@ -216,12 +219,119 @@ async def phase_row_filter(c: httpx.AsyncClient) -> None:
         await _purge(ROWF_USER)
 
 
+
+# ── 阶段三：统一数据访问策略（列权限 + 脱敏 + 策略端点）─────────
+
+MASK_USER = "mask_smoke"
+MASK_COLUMN = "email"
+MASK_TYPE = "EMAIL"
+
+
+async def _upsert_mask_rule() -> None:
+    """给 users.email 建一条脱敏规则（幂等）。"""
+    from models.masking_rule import MaskingRule
+    async with AsyncSessionLocal() as db:
+        await db.execute(text(
+            "DELETE FROM masking_rules WHERE instance_id = :i AND table_name = 'users' "
+            "AND column_name = :c"), {"i": INSTANCE_ID, "c": MASK_COLUMN})
+        db.add(MaskingRule(
+            name="smoke: users.email", instance_id=INSTANCE_ID,
+            database_name=DBNAME, table_name="users", column_name=MASK_COLUMN,
+            mask_type=MASK_TYPE, plaintext_roles="admin", enabled=1,
+        ))
+        await db.commit()
+
+
+async def _drop_mask_rule() -> None:
+    async with AsyncSessionLocal() as db:
+        await db.execute(text(
+            "DELETE FROM masking_rules WHERE instance_id = :i AND table_name = 'users' "
+            "AND column_name = :c"), {"i": INSTANCE_ID, "c": MASK_COLUMN})
+        await db.commit()
+
+
+async def phase_policy(c: httpx.AsyncClient) -> None:
+    print("\n── 阶段三：统一策略（users(id, email) + 脱敏 email）──")
+    await _upsert_mask_rule()
+    uid = await prepare(MASK_USER, {"users": ["id", MASK_COLUMN]}, None)
+    try:
+        h = await login(c, MASK_USER)
+
+        # 1) 授权列被脱敏
+        resp = await _query(c, h, "SELECT id, email FROM users LIMIT 1")
+        check("[200] 授权列可查", resp.status_code == 200, resp.text[:120])
+        row = (resp.json().get("rows") or [[]])[0] if resp.status_code == 200 else []
+        email = str(row[1]) if len(row) > 1 else ""
+        check("email 已脱敏（形如 a***@x）", "***@" in email, email)
+        check("响应报出被脱敏列",
+              (resp.json().get("masked_columns") or []) == [MASK_COLUMN],
+              str(resp.json().get("masked_columns")))
+
+        # 2) 未授权列仍然被拒 —— 脱敏不能用来掩盖越权
+        resp = await _query(c, h, "SELECT id, username FROM users LIMIT 1")
+        detail = resp.json().get("detail")
+        check("[403] 未授权列被拒（不靠脱敏掩盖）",
+              resp.status_code == 403 and isinstance(detail, dict)
+              and detail.get("code") == "SCOPE_DENIED",
+              f"{resp.status_code} {resp.text[:120]}")
+
+        # 3) 导出与查询同口径：CSV 里不能出现明文邮箱
+        resp = await c.post(f"{BASE}/query/export", headers=h,
+                            json={"connection_id": INSTANCE_ID, "database": DBNAME,
+                                  "sql": "SELECT id, email FROM users"})
+        body = resp.text if resp.status_code == 200 else ""
+        check("导出同样被脱敏", resp.status_code == 200 and "***@" in body, body[:160])
+        check("导出里没有明文 @ 地址（除脱敏形式）",
+              all("***@" in ln or "@" not in ln for ln in body.splitlines() if ln.strip()),
+              body[:160])
+
+        # 4) 生效策略端点：一个对象说清「能看到什么」
+        resp = await c.get(f"{BASE}/permissions/effective", headers=h,
+                           params={"instance_id": INSTANCE_ID, "database": DBNAME})
+        pol = resp.json() if resp.status_code == 200 else {}
+        check("[200] 生效策略可查", resp.status_code == 200, resp.text[:160])
+        check("级别为已授权", pol.get("level") == "granted", str(pol.get("level")))
+        check("范围文本含 users 与 email",
+              "users" in str(pol.get("scope_text")) and MASK_COLUMN in str(pol.get("scope_text")),
+              str(pol.get("scope_text")))
+        check("策略里列出被脱敏列",
+              any(m.get("column") == MASK_COLUMN for m in pol.get("masked_columns") or []),
+              str(pol.get("masked_columns")))
+        check("只读不可写", pol.get("can_read") is True and pol.get("can_write") is False,
+              f"{pol.get('can_read')}/{pol.get('can_write')}")
+
+        # 5) 普通用户不能看别人的策略
+        resp = await c.get(f"{BASE}/permissions/effective", headers=h,
+                           params={"instance_id": INSTANCE_ID, "user_id": uid + 100000})
+        check("[403] 不能查看他人策略", resp.status_code == 403, str(resp.status_code))
+
+        # 6) 管理员看明文：同一条规则对 admin 不生效
+        ha = await login(c, "admin", ADMIN_PASSWORD)
+        resp = await _query(c, ha, "SELECT id, email FROM users LIMIT 1")
+        row = (resp.json().get("rows") or [[]])[0] if resp.status_code == 200 else []
+        admin_email = str(row[1]) if len(row) > 1 else ""
+        check("管理员看明文（角色白名单）", resp.status_code == 200 and "***@" not in admin_email,
+              f"{resp.status_code} {admin_email}")
+
+        # 7) 管理员的生效策略认得出自己是管理员
+        resp = await c.get(f"{BASE}/permissions/effective", headers=ha,
+                           params={"instance_id": INSTANCE_ID, "database": DBNAME})
+        pol = resp.json() if resp.status_code == 200 else {}
+        check("管理员策略 level=admin", pol.get("level") == "admin", str(pol.get("level")))
+        check("管理员不受表列限制", pol.get("scope") is None, str(pol.get("scope")))
+    finally:
+        await _purge(MASK_USER)
+        await _drop_mask_rule()
+
+
+
 async def run() -> int:
     """prepare / HTTP / cleanup 必须在同一个事件循环里：
     AsyncSessionLocal 的连接池绑定 loop，跨 asyncio.run 复用会报「attached to a different loop」。"""
     async with httpx.AsyncClient(timeout=30) as c:
         await phase_scope(c)
         await phase_row_filter(c)
+        await phase_policy(c)
 
     print("\n" + "-" * 78)
     if failures:

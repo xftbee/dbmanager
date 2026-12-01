@@ -1,6 +1,7 @@
 import io
 import csv
 import json
+import logging
 import re
 import time
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, BackgroundTasks, Request
@@ -22,7 +23,7 @@ from services.audit_service import AuditService
 from services.favorite_service import FavoriteService
 from services.workflow_service import WorkflowService, approval_detail
 from services.sql_rule_service import bump_hits
-from services.masking_service import MaskingService
+from services import data_access_policy as dap
 from core.security import get_current_user
 from core.sql_safety import (
     ensure_readonly_sql, strip_sql_comments, validate_identifier, SqlSafetyError,
@@ -30,6 +31,8 @@ from core.sql_safety import (
 from models.user import User
 from models.connection import DbConnection
 from models.instance import DbInstance
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/query", tags=["查询执行"])
 
@@ -78,18 +81,42 @@ def _is_write_sql(sql: str) -> bool:
     return not text.lower().startswith(_READONLY_FIRST)
 
 
-async def _scope_guard(db, user_id: int, instance_id: int, database: str, sql: str):
-    """表/列授权 + 行过滤的统一入口。不允许时直接抛 403，允许时返回改写后的 SQL。
+# ── 统一数据访问策略的接入点 ──────────────────────────────────────
+# 查询、导出、生效策略查询都从这里拿策略对象，避免三处各自拼判定。
+# 一个对象同时回答：能不能读、能写吗、能碰哪些表列、哪些行、哪些列要打码。
 
-    单独抽出来是为了让查询与导出**走同一个判定**：两处各写一遍迟早会分叉，
-    而分叉的表现是「查询看得见被拦、导出那条路悄悄漏了」。
-    """
+def _deny(exc: "dap.AccessDenied") -> HTTPException:
+    return HTTPException(
+        status_code=403,
+        detail={"code": exc.code, "message": exc.reason,
+                "tables": exc.tables},
+    )
+
+
+async def _resolve_policy(db, current_user: User, instance, database: str):
+    """解析策略（一次查库）。配置写坏时 403 而不是 500 —— 这是权限问题。"""
     from services import sql_scope
     try:
-        decision = await PermissionService.check_and_rewrite(
-            db, user_id, instance_id, database, sql
+        return await dap.resolve(
+            db, instance.id, database,
+            user_id=current_user.id, role=current_user.role,
+            username=current_user.username,
         )
     except sql_scope.RowFilterError as e:
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "ROW_FILTER_CONFIG",
+                    "message": f"该授权上的行过滤配置不可用：{e}"},
+        )
+
+
+def _check_sql(policy, sql: str) -> "dap.sql_scope.ScopeDecision":
+    """按策略判定并返回应执行的 SQL；不允许 → 403。"""
+    try:
+        decision = policy.check(sql)
+    except dap.AccessDenied as e:
+        raise _deny(e)
+    except dap.sql_scope.RowFilterError as e:
         raise HTTPException(
             status_code=403,
             detail={"code": "ROW_FILTER_CONFIG",
@@ -98,13 +125,22 @@ async def _scope_guard(db, user_id: int, instance_id: int, database: str, sql: s
     if not decision.allowed:
         raise HTTPException(
             status_code=403,
-            detail={
-                "code": decision.code,
-                "message": decision.reason,
-                "tables": sorted(decision.tables),
-            },
+            detail={"code": decision.code, "message": decision.reason,
+                    "tables": sorted(decision.tables)},
         )
     return decision
+
+
+def _apply_masking(policy, result, tables):
+    """脱敏。失败必须整次失败 —— 降级成明文比不脱敏更危险。"""
+    try:
+        return policy.mask(result, tables=tables)
+    except dap.MaskingUnavailable as e:
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "MASKING_UNAVAILABLE",
+                    "message": f"脱敏未能生效，已阻止返回结果：{e}"},
+        )
 
 
 def _is_write_command(sql: str, db_type: str) -> bool:
@@ -116,22 +152,25 @@ def _is_write_command(sql: str, db_type: str) -> bool:
 
 
 async def _guard_write_permission(
-    db, current_user: User, conn, instance, database: str,
+    db, current_user: User, conn, instance, database: str, policy=None,
 ):
     """
     写操作统一防护：
     - readonly 角色一律拒绝
-    - 实例路径：非管理员需要 write 类型权限
+    - 实例路径：按统一策略判可写（管理员 / write / admin 类型授权）
     - 旧连接路径：仅创建者或管理员（旧连接无权限体系）
     """
     if current_user.role == "readonly":
         raise HTTPException(status_code=403, detail="只读角色不允许执行写操作")
-    if current_user.role == "admin":
-        return
     if instance is not None:
-        if not await PermissionService.check_user_write_access(db, current_user.id, instance.id, database):
+        if policy is not None:
+            try:
+                policy.require_write()
+            except dap.AccessDenied as e:
+                raise _deny(e)
+        elif not await PermissionService.check_user_write_access(db, current_user.id, instance.id, database):
             raise HTTPException(status_code=403, detail="您对该数据库只有只读权限，写操作需申请 write 权限")
-    else:
+    elif current_user.role != "admin":
         if getattr(conn, "created_by", None) != current_user.id:
             raise HTTPException(status_code=403, detail="您没有权限对此连接执行写操作")
 
@@ -168,25 +207,22 @@ async def execute_query(
     conn = None
     exec_sql = body.sql
     applied_filters: list = []
+    policy = None
+    scope_tables: set = set()
 
     if instance:
-        # 新版：基于实例的查询，需要检查权限
-        if current_user.role != "admin":
-            if not await PermissionService.check_user_access(db, current_user.id, instance.id, body.database or instance.database):
-                raise HTTPException(status_code=403, detail="您没有权限访问此数据库")
-            # 表级/列级授权 + 行级过滤。库级授权且无行过滤时整条链路零改写。
-            #
-            # 注意：执行必须用 decision.sql —— 行过滤是把 WHERE 谓词注进去的，
-            # 用 body.sql 跑等于把过滤当摆设，而且不会报错、只会静默漏数据。
-            decision = await _scope_guard(
-                db, current_user.id, instance.id,
-                body.database or instance.database, body.sql,
-            )
-            exec_sql = decision.sql or body.sql
-            if decision.applied:
-                applied_filters = [{"table": t, "expr": e} for t, e in decision.applied]
-        else:
-            exec_sql = body.sql
+        # 统一访问策略：库访问 / 读写 / 表列范围 / 行过滤 / 脱敏，一个对象答完。
+        # 管理员也走这条路（策略里 level=admin，判定成本近乎为零），
+        # 少一个 if 就少一条「管理员这条分支忘了改」的路。
+        policy = await _resolve_policy(
+            db, current_user, instance, body.database or instance.database)
+        # 执行必须用 decision.sql —— 行过滤是把 WHERE 谓词注进去的，
+        # 用 body.sql 跑等于把过滤当摆设，而且不会报错、只会静默漏数据。
+        decision = _check_sql(policy, body.sql)
+        exec_sql = decision.sql or body.sql
+        scope_tables = decision.tables
+        if decision.applied:
+            applied_filters = [{"table": t, "expr": e} for t, e in decision.applied]
         password = InstanceService.get_decrypted_password(instance)
         conn = instance
         conn_type = "instance"
@@ -203,7 +239,8 @@ async def execute_query(
 
     # P0-3：写语句需要 write 权限（readonly 角色全局禁写）
     if _is_write_command(body.sql, getattr(conn, "db_type", "")):
-        await _guard_write_permission(db, current_user, conn, instance, body.database or conn.database)
+        await _guard_write_permission(db, current_user, conn, instance,
+                                      body.database or conn.database, policy)
 
     # ── API Token 的 scope 约束（2026-12-01）─────────────────────────────
     # 只在 token 认证时生效：JWT 请求的写权限已经由 `_guard_write_permission`
@@ -262,17 +299,20 @@ async def execute_query(
     # 那里已经校验过 status == APPROVED，再套一层环境门禁会变成「工单审批
     # 通过了但执行被自己拦住」的死循环。
     if instance is not None:
-        from core import access_policy as policy
+        # 别名不能叫 policy —— 会覆盖上面那个访问策略对象，
+        # 症状是 `policy.mask` 变成「模块没有 mask 属性」，而报错信息
+        # 只说「请检查 SQL 语法」，查起来毫无线索。
+        from core import access_policy as env_policy
         inst_env = getattr(instance, "env", None)
-        if (policy.require_workflow(inst_env)
-                and policy.is_write_sql(sql_analysis.get("sql_type"))):
+        if (env_policy.require_workflow(inst_env)
+                and env_policy.is_write_sql(sql_analysis.get("sql_type"))):
             raise HTTPException(
                 status_code=403,
                 detail={
                     "code": "ENV_REQUIRE_WORKFLOW",
-                    "message": (f"该实例环境为「{policy.ENV_LABELS[policy.normalize_env(inst_env)]}」，"
+                    "message": (f"该实例环境为「{env_policy.ENV_LABELS[env_policy.normalize_env(inst_env)]}」，"
                                 f"写操作必须提交工单审批后执行"),
-                    "env": policy.normalize_env(inst_env),
+                    "env": env_policy.normalize_env(inst_env),
                     "sql_type": sql_analysis.get("sql_type"),
                     "risk_level": sql_analysis.get("risk_level"),
                     "suggestion": "提交 SQL 工单，审批通过后由工单入口执行",
@@ -303,16 +343,11 @@ async def execute_query(
 
         exec_time = result.get("execution_time_ms", (time.time() - start_time) * 1000)
 
-        # ── 查询结果脱敏 ──────────────────────────────────────
-        if result.get("columns") and conn_type == "instance":
-            try:
-                masking_rules = await MaskingService.get_rules(db, conn.id)
-                if masking_rules:
-                    result = MaskingService.apply_masking_to_result(
-                        result, masking_rules, user_role=current_user.role
-                    )
-            except Exception:
-                pass  # 脱敏失败不影响正常返回
+        # ── 查询结果脱敏（统一策略）────────────────────────────
+        # 原来这里 `except Exception: pass`，含义是「脱敏出错就把明文给出去」，
+        # 而调用方看到的是一次成功查询。现在改成失败即整次失败。
+        if result.get("columns") and policy is not None:
+            result = _apply_masking(policy, result, scope_tables)
 
         # ── 行级过滤提示 ──────────────────────────────────────
         # 过滤必须是「看得见」的：静默过滤会让人拿这份结果去做汇总，
@@ -332,10 +367,19 @@ async def execute_query(
             connection_id=conn.id, connection_name=conn.name,
             db_type=conn.db_type, database_name=body.database,
             affected_rows=result.get("affected_rows"),
-            status="success", client_ip=client_ip
+            status="success", client_ip=client_ip,
+            detail=(policy.describe() if policy is not None else None),
         )
         return result
+    except HTTPException:
+        # 脱敏失败等已经是明确的 HTTP 语义，不能再被下面的兜底改写成
+        # 「查询失败，请检查 SQL 语法」—— 那会把人引到完全错误的方向。
+        raise
     except Exception as e:
+        # 只回一句「请检查 SQL 语法」而不留日志时，真正的故障现场就没了 ——
+        # 脱敏、权限、执行器哪一环出错都长成同一句话。日志里必须有原始异常。
+        logger.exception("查询执行失败 user=%s conn=%s sql=%.200s",
+                         current_user.username, getattr(conn, "id", None), body.sql)
         background_tasks.add_task(
             AuditService.log_query, None,
             user_id=current_user.id, username=current_user.username,
@@ -364,9 +408,12 @@ async def explain_sql(
     instance = await InstanceService.get_instance(db, conn_id)
     if not instance:
         raise HTTPException(status_code=404, detail="实例不存在")
-    if current_user.role != "admin":
-        if not await PermissionService.check_user_access(db, current_user.id, instance.id, database):
-            raise HTTPException(status_code=403, detail="无权限")
+
+    # 执行计划也走统一策略：原来只判了「有没有这个库」，任何授权的用户
+    # 都能 EXPLAIN 任意表 —— 计划里的表名、索引、行数估算本身就是信息。
+    # 行过滤一并注入，保证计划与实际执行的是同一个语句。
+    policy = await _resolve_policy(db, current_user, instance, database)
+    sql = _check_sql(policy, sql).sql or sql
 
     password = InstanceService.get_decrypted_password(instance)
     try:
@@ -406,18 +453,16 @@ async def export_data(
     instance = await InstanceService.get_instance(db, body.connection_id)
     conn = None
     exec_sql = body.sql
+    policy = None
+    scope_tables: set = set()
     if instance:
-        # 权限校验
-        if current_user.role != "admin":
-            if not await PermissionService.check_user_access(db, current_user.id, instance.id, body.database or instance.database):
-                raise HTTPException(status_code=403, detail="您没有权限导出此数据库数据")
-            # 导出必须与查询走同一套判定（表/列 + 行过滤），否则
-            # 「查询被拦、导出能拿」就成了绕过通道。
-            decision = await _scope_guard(
-                db, current_user.id, instance.id,
-                body.database or instance.database, body.sql,
-            )
-            exec_sql = decision.sql or body.sql
+        # 导出必须与查询**同一个策略对象**：两处各写一遍迟早分叉，
+        # 而分叉的表现是「查询被拦、导出能拿」。
+        policy = await _resolve_policy(
+            db, current_user, instance, body.database or instance.database)
+        decision = _check_sql(policy, body.sql)
+        exec_sql = decision.sql or body.sql
+        scope_tables = decision.tables
         password = InstanceService.get_decrypted_password(instance)
         conn = instance
     else:
@@ -441,16 +486,9 @@ async def export_data(
         else:
             raise HTTPException(status_code=400, detail="该数据库类型暂不支持导出")
 
-        # P0 修复：导出结果也应用脱敏规则
-        if result.get("columns") and instance:
-            try:
-                masking_rules = await MaskingService.get_rules(db, conn.id)
-                if masking_rules:
-                    result = MaskingService.apply_masking_to_result(
-                        result, masking_rules, user_role=current_user.role
-                    )
-            except Exception:
-                pass  # 脱敏失败不影响导出
+        # 导出结果同样过策略脱敏（失败闭合，不返回明文）
+        if result.get("columns") and policy is not None:
+            result = _apply_masking(policy, result, scope_tables)
 
         columns = result["columns"]
         rows = result["rows"]
@@ -465,7 +503,8 @@ async def export_data(
             db_type=conn.db_type, database_name=body.database or conn.database,
             sql_text=body.sql, rows_exported=row_count, export_format=format,
             client_ip=client_ip,
-            detail=f"导出 {row_count} 行，格式：{format.upper()}"
+            detail=(f"导出 {row_count} 行，格式：{format.upper()}"
+                    + (f"；策略 {policy.describe()}" if policy is not None else ""))
         )
 
         if format == "csv":

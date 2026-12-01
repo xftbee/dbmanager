@@ -1244,6 +1244,226 @@ async def test_row_filter_db() -> None:
     print("✅ 行过滤临时数据已清理")
 
 
+
+# ── G. 统一数据访问策略 ─────────────────────────────────────────
+
+
+def _mk_policy(grants=None, rules=None, level="granted", role="user", db="db1"):
+    from services import data_access_policy as dap
+    return dap.DataAccessPolicy(
+        user_id=1, username="tester", role=role, instance_id=1,
+        database=db, level=level, grants=grants or [], mask_rules=rules or [],
+    )
+
+
+def _mk_grant(scope=None, row_filter=None, ptype="read", dbs=("db1",)):
+    from services import data_access_policy as dap
+    return dap.Grant(databases=set(dbs), permission_type=ptype,
+                     scope=scope, row_filter=row_filter)
+
+
+def _mk_rule(table, column, mask_type="PHONE", roles="admin"):
+    from models.masking_rule import MaskingRule
+    return MaskingRule(name=f"{table}.{column}", table_name=table,
+                       column_name=column, mask_type=mask_type,
+                       plaintext_roles=roles, enabled=1)
+
+
+def test_policy_object() -> None:
+    """G1. 一个对象答完：能不能读/写、能碰哪些表列行、该怎么判。"""
+    from services import data_access_policy as dap
+
+    print("\n── G1. 策略对象 ──")
+    p = _mk_policy([_mk_grant(scope=None)])
+    eq("库级授权 → scope 为 None", p.scope, None)
+    check("库级授权可读", p.can_read)
+    check("read 授权不可写", not p.can_write)
+    eq("库级授权不限行", p.row_filters_for(["orders"]), {})
+
+    p_read = _mk_policy([_mk_grant(scope={"orders": ["id"]})])
+    eq("表级范围原样保留", p_read.scope, {"orders": ["id"]})
+    check("允许取授权列", p_read.check("SELECT id FROM orders").allowed)
+    bad = p_read.check("SELECT amount FROM orders")
+    check("越权列被拒", not bad.allowed and bad.code == "SCOPE_DENIED", bad.reason)
+    # 列级授权下 `SELECT *` 必须拒：无法证明不涉及受限列
+    check("列级授权下 SELECT * 被拒", not p_read.check("SELECT * FROM orders").allowed)
+
+    # `admin` 类型在界面上叫「管理」，旧实现只认 `write`，
+    # 于是选了「管理」的用户反而写不了 —— 这条防止回归。
+    check("write 授权可写", _mk_policy([_mk_grant(ptype="write")]).can_write)
+    check("admin 类型授权可写", _mk_policy([_mk_grant(ptype="admin")]).can_write)
+
+    merged = _mk_policy([
+        _mk_grant(scope={"orders": ["id"]}),
+        _mk_grant(scope={"users": "*"}),
+        _mk_grant(scope={"orders": ["amount"]}),
+    ])
+    eq("多表授权并集", merged.scope, {"orders": ["amount", "id"], "users": "*"})
+    eq("有一条库级 → 整体不限表",
+       _mk_policy([_mk_grant(scope={"orders": ["id"]}), _mk_grant(scope=None)]).scope,
+       None)
+
+    none = _mk_policy([], level="none")
+    check("无授权不可读", not none.can_read)
+    try:
+        none.require_read()
+        check("无授权 require_read 抛 AccessDenied", False, "居然通过了")
+    except dap.AccessDenied as e:
+        check("无授权 require_read 抛 AccessDenied", e.code == "NO_ACCESS", e.code)
+
+    adm = _mk_policy([], level="admin", role="admin")
+    eq("管理员 scope 为 None", adm.scope, None)
+    check("管理员可写", adm.can_write)
+    eq("管理员不改写语句", adm.check("SELECT * FROM anything").sql,
+       "SELECT * FROM anything")
+
+    # 列权限 + 行过滤叠加：先证明能读这两列，再把行卡住
+    both = _mk_policy([_mk_grant(
+        scope={"orders": ["id", "tenant_id"]},
+        row_filter={"orders": "tenant_id = 7"},
+    )])
+    d = both.check("SELECT id FROM orders")
+    check("列权限与行过滤同时生效",
+          d.allowed and d.sql == "SELECT id FROM orders WHERE (tenant_id = 7)",
+          d.sql or d.reason)
+
+    # 有一条授权不限行 → 这张表就不该被过滤（并集，不是交集）
+    open_row = _mk_policy([
+        _mk_grant(scope={"orders": "*"}, row_filter={"orders": "tenant_id = 7"}),
+        _mk_grant(scope={"orders": "*"}, row_filter=None),
+    ])
+    eq("同表存在不限行授权 → 不过滤",
+       open_row.row_filters_for(["orders"]), {})
+
+    desc = both.describe()
+    check("describe 含范围与行过滤",
+          "orders" in desc and "tenant_id = 7" in desc, desc)
+    summ = both.summary()
+    check("summary 字段齐全",
+          {"level", "level_label", "can_read", "can_write", "scope_text",
+           "row_filters", "masked_columns", "describe"} <= set(summ),
+          str(sorted(summ)))
+
+
+def test_policy_masking() -> None:
+    """G2. 脱敏与列权限联动，以及失败必须闭合。"""
+    from services import data_access_policy as dap
+    from services.masking_service import MaskingService
+
+    print("\n── G2. 脱敏联动与失败闭合 ──")
+    rule = _mk_rule("users", "phone", "PHONE")
+
+    # 表感知：users.phone 的规则不该牵连 orders 里的同名列
+    eq("同名列不同表不命中",
+       MaskingService.masking_plan([rule], ["phone"], user_role="user",
+                                   tables={"orders"}), {})
+    check("命中被约束的表",
+          len(MaskingService.masking_plan([rule], ["phone"], user_role="user",
+                                          tables={"users"})) == 1)
+    check("未知表时保守命中（宁多脱敏）",
+          len(MaskingService.masking_plan([rule], ["phone"], user_role="user",
+                                          tables=None)) == 1)
+    eq("角色白名单可看明文",
+       MaskingService.masking_plan([rule], ["phone"], user_role="admin",
+                                   tables={"users"}), {})
+
+    # 列级授权 + 脱敏：先证明这一列能读，再决定打码。
+    # 顺序反了的话「脱敏」会掩盖越权：查询成功、用户以为只是看不到明文。
+    p = _mk_policy([_mk_grant(scope={"users": ["id", "phone"]})], rules=[rule])
+    denied = p.check("SELECT hashed_password FROM users")
+    check("未授权列被拒（不是靠脱敏掩盖）", not denied.allowed, denied.reason)
+
+    res = {"columns": ["id", "phone"], "rows": [[1, "13812345678"]]}
+    out = p.mask(res, tables={"users"})
+    eq("授权列被脱敏", out["rows"][0][1], "138****5678")
+    eq("masked_columns 报出被脱敏列", out["masked_columns"], ["phone"])
+
+    # 失败闭合：行比列短时无法保证覆盖，必须整次失败而不是返回明文
+    ragged = {"columns": ["id", "phone"], "rows": [[1]]}
+    try:
+        p.mask(ragged, tables={"users"})
+        check("脱敏覆盖不全必须抛错", False, "居然返回了明文")
+    except dap.MaskingUnavailable as e:
+        check("脱敏覆盖不全必须抛错", True, str(e)[:60])
+
+    # 管理员在 plaintext_roles 里 → 原样返回，不报错也不算失败
+    adm = _mk_policy([], rules=[rule], level="admin", role="admin")
+    raw = {"columns": ["phone"], "rows": [["13812345678"]]}
+    eq("管理员看明文", adm.mask(raw, tables={"users"})["rows"][0][0], "13812345678")
+    eq("管理员不计入脱敏列", adm.masked_column_summary(), [])
+
+    eq("无权访问时也不谎报脱敏列",
+       _mk_policy([], rules=[rule], level="none").describe(), "无授权")
+
+
+async def test_policy_db() -> None:
+    """G3. resolve 落库：按库过滤、存坏数据的方向、管理员短路。"""
+    from services import data_access_policy as dap
+    from models.permission import UserInstanceAccess
+
+    print("\n── G3. 策略解析落库 ──")
+    async with AsyncSessionLocal() as db:
+        u = User(username=f"{TAG}pol", email=f"{TAG}pol@example.com",
+                 hashed_password="x", role="user")
+        db.add(u)
+        await db.commit()
+        await db.refresh(u)
+        inst_id = (await db.execute(select(DbInstance.id).limit(1))).scalar_one()
+
+        db.add(UserInstanceAccess(
+            user_id=u.id, instance_id=inst_id, databases=json.dumps(["db1"]),
+            permission_type="read", table_scope=json.dumps({"orders": ["id"]}),
+            row_filter=json.dumps({"orders": "tenant_id = 7"}), granted_by=u.id))
+        db.add(UserInstanceAccess(
+            user_id=u.id, instance_id=inst_id, databases=json.dumps(["db2"]),
+            permission_type="read", table_scope=None, row_filter=None, granted_by=u.id))
+        await db.commit()
+
+        p1 = await dap.resolve(db, inst_id, "db1", user_id=u.id, role="user")
+        eq("db1 表级范围", p1.scope, {"orders": ["id"]})
+        eq("db1 行过滤", p1.row_filters_for(["orders"]), {"orders": "tenant_id = 7"})
+
+        p2 = await dap.resolve(db, inst_id, "db2", user_id=u.id, role="user")
+        eq("db2 库级授权 → 不限表列", p2.scope, None)
+        check("db2 可读且不可写", p2.can_read and not p2.can_write)
+
+        p3 = await dap.resolve(db, inst_id, "db3", user_id=u.id, role="user")
+        eq("未授权库 → level none", p3.level, "none")
+        check("未授权库不可读", not p3.can_read)
+
+        p4 = await dap.resolve(db, inst_id, "db1", user_id=u.id, role="admin",
+                               username="admin")
+        eq("管理员不查授权表", p4.level, "admin")
+
+        # 存坏了：scope 收到 {}（表更少），行过滤则抛错（不能当成不过滤）
+        db.add(UserInstanceAccess(
+            user_id=u.id, instance_id=inst_id, databases=json.dumps(["db4"]),
+            permission_type="read", table_scope="{bad json", row_filter=None,
+            granted_by=u.id))
+        db.add(UserInstanceAccess(
+            user_id=u.id, instance_id=inst_id, databases=json.dumps(["db5"]),
+            permission_type="read", table_scope=None, row_filter="{bad json",
+            granted_by=u.id))
+        await db.commit()
+
+        p_bad = await dap.resolve(db, inst_id, "db4", user_id=u.id, role="user")
+        eq("坏 scope 收紧成空表", p_bad.scope, {})
+        check("坏 scope 下查任何表都被拒",
+              not p_bad.check("SELECT id FROM orders").allowed)
+
+        try:
+            await dap.resolve(db, inst_id, "db5", user_id=u.id, role="user")
+            check("坏行过滤必须报错（不能当不过滤）", False, "居然通过了")
+        except dap.sql_scope.RowFilterError:
+            check("坏行过滤必须报错（不能当不过滤）", True)
+
+        await db.execute(delete(UserInstanceAccess).where(
+            UserInstanceAccess.user_id == u.id))
+        await db.execute(delete(User).where(User.id == u.id))
+        await db.commit()
+    print("✅ 策略临时数据已清理")
+
+
 async def main() -> int:
     print("── A. 纯函数 ──")
     test_env_normalize()
@@ -1299,6 +1519,20 @@ async def main() -> int:
         await test_row_filter_db()
     except Exception as e:  # noqa: BLE001
         check("行过滤落库", False, f"{type(e).__name__}: {e}"[:300])
+
+    print("\n── G. 统一数据访问策略 ──")
+    try:
+        test_policy_object()
+    except Exception as e:  # noqa: BLE001
+        check("策略对象", False, f"{type(e).__name__}: {e}"[:300])
+    try:
+        test_policy_masking()
+    except Exception as e:  # noqa: BLE001
+        check("脱敏联动", False, f"{type(e).__name__}: {e}"[:300])
+    try:
+        await test_policy_db()
+    except Exception as e:  # noqa: BLE001
+        check("策略解析落库", False, f"{type(e).__name__}: {e}"[:300])
 
     ok = sum(1 for _, r in results if r)
     try:

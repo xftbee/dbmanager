@@ -6,6 +6,7 @@ from db.database import get_db
 from schemas.permission import PermissionCreate, PermissionUpdate, PermissionResponse, UserAccessResponse
 from services.permission_service import PermissionService
 from services.instance_service import InstanceService
+from services import data_access_policy as dap
 from core.security import get_current_user
 from models.user import User
 from models.instance import DbInstance
@@ -205,3 +206,52 @@ async def revoke_access(
     
     await db.commit()
     return {"message": "已撤销"}
+
+
+@router.get("/effective")
+async def get_effective_policy(
+    instance_id: int,
+    database: str = "",
+    user_id: int = 0,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """某个用户在某实例某库上**实际生效**的访问策略。
+
+    存在的理由：范围、行过滤、脱敏分散在三张表（`user_instance_access`、
+    `instance_permissions`、`masking_rules`），要回答「小王到底能看到什么」
+    得同时读三处并按业务规则脑内合并 —— 每个人的合并结果都可能不一样。
+    这里返回的是判定时真正用的那个对象，不是重新拼一份描述。
+
+    默认查自己；查别人需要管理员。
+    """
+    target_id = int(user_id or current_user.id)
+    if target_id != current_user.id and current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="只有管理员可以查看他人的生效策略")
+
+    target = current_user
+    if target_id != current_user.id:
+        target = (await db.execute(
+            select(User).where(User.id == target_id)
+        )).scalar_one_or_none()
+        if not target:
+            raise HTTPException(status_code=404, detail="用户不存在")
+
+    instance = await InstanceService.get_instance(db, instance_id)
+    if not instance:
+        raise HTTPException(status_code=404, detail="实例不存在")
+
+    try:
+        policy = await dap.resolve(
+            db, instance.id, database or None,
+            user_id=target.id, role=target.role, username=target.username,
+        )
+    except Exception as e:  # noqa: BLE001  配置损坏要说清是哪一条，不是 500
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "POLICY_CONFIG", "message": f"该用户授权配置不可用：{e}"},
+        )
+
+    data = policy.summary()
+    data["instance_name"] = instance.name
+    return data

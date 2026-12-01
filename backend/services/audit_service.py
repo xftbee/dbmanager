@@ -153,8 +153,13 @@ class AuditService:
         status: str = "success",
         error_message: Optional[str] = None,
         client_ip: Optional[str] = None,
+        detail: Optional[str] = None,
     ):
-        """SQL 查询日志记录（BackgroundTask 专用：db 传 None 自动开新 session）"""
+        """SQL 查询日志记录（BackgroundTask 专用：db 传 None 自动开新 session）
+
+        `detail` 存这一次生效的访问策略（范围/行过滤/脱敏列）。事后追查
+        「他当时到底能看到什么」不能靠现在的配置推 —— 权限是会变的。
+        """
         await AuditService.log_action(
             db=db,
             user_id=user_id,
@@ -170,6 +175,7 @@ class AuditService:
             affected_rows=affected_rows,
             error_message=error_message,
             client_ip=client_ip,
+            detail=detail,
         )
 
     @staticmethod

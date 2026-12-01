@@ -226,59 +226,102 @@ class MaskingService:
         return hit
 
     @staticmethod
+    def masking_plan(
+        rules: List[MaskingRule],
+        columns: List[str],
+        table_name: Optional[str] = None,
+        user_role: str = "user",
+        tables: Optional[Any] = None,
+    ) -> Dict[int, MaskingRule]:
+        """算出「这次结果里哪几个列位要被哪条规则脱敏」。
+
+        单独抽出来是因为**计划要先算、再执行、再核对**：只执行不核对时，
+        行比列短、列名大小写不一致这类问题会表现为「静默没脱敏」，
+        而调用方看到的是「已应用脱敏规则」，比不脱敏更危险。
+
+        `tables` 给定时只对命中表生效；规则没写表名（历史数据）一律生效。
+        没有 `tables` 就只能按列名全局匹配 —— 那是过度脱敏，不是漏脱敏。
+        """
+        if not rules or not columns:
+            return {}
+
+        scope_tables = {str(t).lower() for t in tables} if tables else None
+        by_col: Dict[str, MaskingRule] = {}
+        for rule in rules:
+            col_lower = (rule.column_name or "").lower()
+            if not col_lower:
+                continue
+            if table_name:
+                if (rule.table_name or "").lower() != table_name.lower():
+                    continue
+            elif scope_tables is not None and rule.table_name:
+                if rule.table_name.lower() not in scope_tables:
+                    continue      # 规则约束的是别的表，同名列不该被牵连
+            allowed_roles = [
+                r.strip() for r in (rule.plaintext_roles or "admin").split(",")
+            ]
+            if user_role in allowed_roles:
+                continue          # 该角色可看明文，不脱敏
+            # 同名列被多条规则覆盖时取第一条：脱敏结果本身安全，
+            # 但反复覆盖会让「这列为什么变成这样」说不清。
+            by_col.setdefault(col_lower, rule)
+
+        plan: Dict[int, MaskingRule] = {}
+        for idx, col in enumerate(columns):
+            rule = by_col.get(str(col).lower())
+            if rule is not None:
+                plan[idx] = rule
+        return plan
+
+    @staticmethod
+    def apply_plan(query_result: Dict[str, Any], plan: Dict[int, MaskingRule]) -> Dict[str, Any]:
+        """按计划改写行数据。行比列短直接报错 —— 宁可整次失败，不可静默漏脱敏。"""
+        if not plan:
+            return query_result
+
+        columns = query_result.get("columns") or []
+        rows = query_result.get("rows") or []
+        need = max(plan) + 1
+        masked_rows = []
+        for row in rows:
+            if len(row) < need:
+                raise ValueError(
+                    f"结果行长度 {len(row)} 小于待脱敏列位 {need}"
+                    f"（列数 {len(columns)}），无法保证脱敏覆盖"
+                )
+            row_list = list(row)
+            for idx, rule in plan.items():
+                if row_list[idx] is not None:
+                    row_list[idx] = apply_mask(str(row_list[idx]), rule)
+            masked_rows.append(row_list)
+
+        return {
+            **query_result,
+            "rows": masked_rows,
+            "masked_columns": [columns[i] for i in sorted(plan)],
+        }
+
+    @staticmethod
     def apply_masking_to_result(
         query_result: Dict[str, Any],
         rules: List[MaskingRule],
         table_name: Optional[str] = None,
         user_role: str = "user",
+        tables: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """对查询结果应用脱敏规则
-        
+
         Args:
             query_result: 查询结果 {"columns": [...], "rows": [[...]]}
             rules: 脱敏规则列表
-            table_name: 当前查询的表名（可选，用于精确匹配）
+            table_name: 当前查询的表名（精确单表时用）
             user_role: 当前用户角色（admin 可看明文）
+            tables: 本次语句涉及的表集合（统一策略传入）
         """
         if not rules or not query_result.get("columns"):
             return query_result
-
-        columns = query_result.get("columns", [])
-        rows = query_result.get("rows", [])
-
-        # 构建列名 → 规则的映射
-        col_rule_map: Dict[str, MaskingRule] = {}
-        for rule in rules:
-            col_lower = rule.column_name.lower()
-            # 精确表匹配优先；若无 table_name 则全量匹配
-            if table_name and rule.table_name.lower() != table_name.lower():
-                continue
-            # 检查当前用户是否允许查看明文
-            allowed_roles = [r.strip() for r in (rule.plaintext_roles or "admin").split(",")]
-            if user_role in allowed_roles:
-                continue  # 该角色可看明文，不脱敏
-            col_rule_map[col_lower] = rule
-
-        if not col_rule_map:
-            return query_result
-
-        # 找到需要脱敏的列索引
-        col_indices: List[tuple] = []
-        for idx, col in enumerate(columns):
-            rule = col_rule_map.get(col.lower())
-            if rule:
-                col_indices.append((idx, rule))
-
-        if not col_indices:
-            return query_result
-
-        # 对行数据应用脱敏
-        masked_rows = []
-        for row in rows:
-            row_list = list(row)
-            for idx, rule in col_indices:
-                if idx < len(row_list) and row_list[idx] is not None:
-                    row_list[idx] = apply_mask(str(row_list[idx]), rule)
-            masked_rows.append(row_list)
-
-        return {**query_result, "rows": masked_rows, "masked_columns": [c[1].column_name for c in col_indices]}
+        plan = MaskingService.masking_plan(
+            rules, query_result.get("columns") or [],
+            table_name=table_name, user_role=user_role, tables=tables,
+        )
+        return MaskingService.apply_plan(query_result, plan)
