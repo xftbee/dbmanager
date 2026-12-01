@@ -12,13 +12,15 @@
 | 技术栈 | Vue 3 + TypeScript + Tailwind CSS v4 / FastAPI + SQLAlchemy 2.0 (async) + MySQL |
 | Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
 | Node | 22.x |
-| 后端 API 路由 | 224 条 /api/v1（31 个 endpoint 模块）+ /metrics + /api/health |
-| Service 服务 | 58 个顶层文件 + metrics/ 指标框架 31 个（共 89 个 .py） |
-| ORM 模型 | 37 张表（21 个模型文件） |
-| Pydantic Schema | 15 个文件 |
-| 前端页面 | 44 个页面（49 个 .vue：views 44 + components 4 + App.vue） |
-| 前端 API 层 | 20 个 TypeScript 文件 |
+| 后端 API 路由 | 265 条 /api/v1（35 个 endpoint 模块）+ /metrics + /api/health |
+| Service 服务 | 67 个顶层文件（`services/` 含 metrics 子目录共 99 个 .py） |
+| ORM 模型 | 43 张表（24 个模型文件） |
+| Pydantic Schema | 23 个文件 |
+| 前端页面 | 41 条页面路由（63 个 .vue：views 58 + components 4 + App.vue） |
+| 前端 API 层 | 26 个 TypeScript 文件 |
 | Pinia Store | 4 个 |
+| 采集指标 | 167 个 `dbm_*`（通用 + 各库专属 + 主机） |
+| 回归套件 | 24 套（`tests/run_all.py`）+ 3 个 HTTP 冒烟脚本 |
 | 支持数据库类型 | 13 种（M5 新增 Oracle，thin 模式无需 Instant Client） |
 | 知识库文档 | 75 篇（14 种数据库） |
 | 外部依赖进程 | 1 个（VictoriaMetrics:8428，本地二进制）；Docker 仅用于生产容器化 |
@@ -130,13 +132,52 @@ curl http://localhost:8000/api/health
 
 ## 架构总览
 
+```mermaid
+flowchart TB
+    subgraph FE["前端 Vue 3 + TS（41 条页面路由）"]
+        direction LR
+        LAYOUT["WorkspaceLayout<br/>主框架 + 导航"]
+        VIEWS["views 58 个 .vue<br/>41 条路由"]
+        STORES["stores 4 Pinia"]
+        APIC["api 26 模块<br/>http.ts 已解包 data"]
+    end
+
+    subgraph BE["后端 FastAPI :8000"]
+        direction TB
+        MAIN["main.py<br/>lifespan: init_db → admin → knowledge → scheduler<br/>middleware: GZip / CORS / Security Headers"]
+        ROUTER["api/v1/router.py<br/>35 模块 · 265 路由"]
+        SVC["services 67 个<br/>+ metrics/ 13 库适配"]
+        MODEL["models 23 文件 · 43 表<br/>schemas 23 文件"]
+        DB["db/database.py<br/>SQLAlchemy 2.0 async"]
+        CORE["core: config / security / encryption / logger"]
+    end
+
+    subgraph DATA["存储与外部"]
+        META[("元数据库 MySQL")]
+        BIZ[("业务库 13 种")]
+        VM[("VictoriaMetrics :8428")]
+        LLM["Ollama / OpenAI 兼容"]
+    end
+
+    FE -->|"HTTP Bearer"| MAIN
+    MAIN --> ROUTER --> SVC --> MODEL --> DB --> META
+    SVC -.->|"db_executor 直连"| BIZ
+    SVC -.->|"PromQL 回查"| VM
+    SVC -.->|"可选，失败降级"| LLM
+```
+
+> 更细的分层职责、一次查询的六道关、AIOps 闭环、部署拓扑、43 表分组见
+> [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)。
+
+ASCII 版（含启动流程与横切关注点）：
+
 ```
 ┌──────────────────────────────────────────────────────────┐
 │                    前端 (Vue 3 + TS)                      │
 │                                                           │
 │  WorkspaceLayout (主框架 + 导航栏)                         │
 │      │                                                    │
-│  views/ (44 页面)  ←→  stores/ (4 Pinia)  ←→  api/ (14)   │
+│  views/ (38 页面)  ←→  stores/ (4 Pinia)  ←→  api/ (26)   │
 │      │                          │                  │      │
 │  components/ (4 组件)   auth.ts (JWT)     http.ts (Axios) │
 └──────────────────────────┬───────────────────────────────┘
@@ -153,11 +194,11 @@ curl http://localhost:8000/api/health
 │                                                           │
 │  api/v1/router.py (prefix=/api/v1)                        │
 │      │                                                    │
-│  api/v1/endpoints/ (31 模块, 224 路由)                    │
+│  api/v1/endpoints/ (35 模块, 265 路由)                    │
 │      │                                                    │
-│  services/ (58 服务 + metrics/ 指标框架)                        │
+│  services/ (67 服务 + metrics/ 指标框架)                  │
 │      │                                                    │
-│  models/ (16 文件, 32 张 ORM 表)                          │
+│  models/ (23 文件, 43 张 ORM 表)                          │
 │      │                                                    │
 │  db/database.py (SQLAlchemy 2.0 async, aiomysql)          │
 │                                                           │
@@ -167,7 +208,7 @@ curl http://localhost:8000/api/health
 │  ├── core/encryption.py   Fernet 对称加密（数据库密码）     │
 │  └── core/logger.py       Loguru 日志                      │
 │                                                           │
-│  schemas/ (14 Pydantic 请求/响应模型)                     │
+│  schemas/ (23 Pydantic 请求/响应模型)                     │
 └──────────────────────────────────────────────────────────┘
 ```
 
@@ -199,7 +240,7 @@ HTTP Request
 
 ```
 【采集层】
-  metrics_exporter（23 个 dbm_* 指标：12 业务 + 3 采集状态 + 8 宿主机，multi-target）
+  metrics_exporter（167 个 dbm_* 指标：通用 + 各库专属 + 采集状态 + 宿主机，multi-target）
     └─ dbm_host_* 只对「与 exporter 同机」的实例输出（psutil 采本机，远程不采不伪造）
         │  GET /metrics?target=<instance_id>   ← METRICS_TOKEN + IP 白名单
         ▼
@@ -295,7 +336,7 @@ dbmanager/
 │   ├── main.py                  # ★ FastAPI 入口（sys.path 注入 + lifespan + 中间件）
 │   ├── mcp_server.py            # ★ MCP Server（stdio JSON-RPC，复用只读工具集）
 │   ├── requirements.txt         # Python 依赖（版本已锁定）
-│   ├── init_db.sql              # 完整建表脚本（36 张表）
+│   ├── init_db.sql              # 完整建表脚本（43 张表）
 │   ├── start_prod.sh            # 生产启动脚本（多 Worker）
 │   ├── Dockerfile               # 后端 Docker
 │   ├── .env                     # 环境变量（不提交 git）
@@ -374,7 +415,7 @@ dbmanager/
 │   │   ├── favorite_service.py # 收藏夹
 │   │   ├── mysql_diagnostics.py # MySQL 诊断
 │   │   ├── alert_service.py    # 告警服务
-│   │   ├── metrics_exporter.py # ★ 15 个 dbm_* 指标导出（multi-target）
+│   │   ├── metrics_exporter.py # ★ 167 个 dbm_* 指标导出（multi-target）
 │   │   ├── vm_client.py        # ★ VictoriaMetrics 查询客户端（TREND_METRICS 语义映射）
 │   │   ├── health_score.py     # ★ 5 维健康分（批量查询避免 N+1）
 │   │   ├── rule_evaluator.py   # 告警规则评估（30s，for_seconds 状态机）
@@ -395,7 +436,7 @@ dbmanager/
 │   │   ├── chatops_service.py  # ChatOps 指令处理
 │   │   └── ...
 │   │
-│   ├── models/                  # SQLAlchemy ORM（20 文件, 36 张表）
+│   ├── models/                  # SQLAlchemy ORM（24 文件, 43 张表）
 │   │   ├── user.py             # User
 │   │   ├── instance.py         # DbInstance, InstanceDatabase, InstanceTable
 │   │   ├── connection.py       # DbConnection
@@ -772,7 +813,7 @@ monitor_service / metrics_exporter  →  GET /metrics?target=N  →  VictoriaMet
 
 | 组件 | 位置 | 说明 |
 |------|------|------|
-| 指标导出器 | `services/metrics_exporter.py` | multi-target 模式，输出 12 业务 + 3 采集状态（`dbm_up`/`dbm_scrape_duration_seconds`/`dbm_exporter_errors_total`）+ 同机实例的 8 个 `dbm_host_*`；采集失败只输出 `dbm_up 0` 不抛 500 |
+| 指标导出器 | `services/metrics_exporter.py` | multi-target 模式，167 个指标按 `services/metrics/specs/` 的规格输出（通用 + 各库专属 + 采集状态 `dbm_up`/`dbm_scrape_duration_seconds`/`dbm_exporter_errors_total` + 同机实例的 `dbm_host_*`）；采集失败只输出 `dbm_up 0` 不抛 500 |
 | 宿主机采集 | `services/host_metrics.py` | psutil 采本机，`_HostSampler` 单例带基线算差值；`is_local_host()` 判同机；`HOST_METRICS_ENABLED` 可整层关闭；psutil 缺失静默降级 |
 | 采集端点 | `api/v1/endpoints/metrics.py` | `GET /metrics`（**注册在 `main.py`，不走 `/api/v1` 前缀**），IP 白名单 + `METRICS_TOKEN` |
 | 时序查询 | `services/vm_client.py` | `TREND_METRICS` 语义名→PromQL 映射（15 个：9 数据库 + 6 宿主机），`RANGE_PRESETS` 1h/24h/7d |
@@ -856,13 +897,23 @@ monitor_service / metrics_exporter  →  GET /metrics?target=N  →  VictoriaMet
 | SQL Server | 4 篇 | |
 | ClickHouse/TiDB/OceanBase/openGauss/StarRocks/Doris/Greenplum/DM8 | 各 4 篇 | |
 
-### 14. 权限管理
+### 14. 数据权限（四层）
 
-路由：`/permissions`
+路由：`/permissions`，判定入口 `services/data_access_policy.py`
 
-- 用户申请（选择实例 + 多选数据库）
-- 管理员审批（禁止自审批）
-- 权限撤销
+| 层 | 存哪 | 语义 | 边界 |
+|---|---|---|---|
+| 库 / 表 | `user_instance_access.databases` + `table_scope` 键 | 能碰哪些表 | 列级授权下 `SELECT *` 直接拒（无法证明不涉受限列） |
+| 列 | `table_scope` 的列清单 | 投影列 **和** `WHERE`/`ORDER BY`/`GROUP BY`/`HAVING`/`ON`/`SET` 右值 | 别名：ORDER BY 可引别名，WHERE 不能（按真实列算） |
+| 行 | `row_filter` | 服务端把谓词注入 `WHERE (原条件) AND (过滤)` | 多表 / 派生表 / 同名表子查询 / INSERT 直接拒 |
+| 脱敏 | `masking_rules` | 按表 + 列匹配，同名不同表不牵连 | 必须在列判定**之后**；覆盖不全整次失败 |
+
+- `resolve()` 一次查库得到 `DataAccessPolicy`，之后同请求内纯内存判定（原实现查四次）
+- 查询 / 导出 / EXPLAIN 三个通道共用同一策略；审计 `detail` 写策略摘要
+- `GET /permissions/effective` 一次答完：级别、表列范围、行过滤、待脱敏列、能否写
+- 多条授权取**并集**（范围并、行过滤 OR）；任一条对某表不限行则该表不过滤
+- 坏配置的方向是反的：`table_scope` 坏 → 收紧成空表；`row_filter` 坏 → 抛错（不返回 `{}`，那等于不过滤）
+- 文档：`COLUMN-PERMISSION` / `IMPLICIT-COLUMN` / `ROW-LEVEL-FILTER` / `DATA-ACCESS-POLICY`
 
 ### 15. 审计日志
 
@@ -958,9 +1009,85 @@ MCP 对接（Claude Desktop / Cursor）：
 
 ---
 
-## 数据库表结构
+### 19. 环境分级 · 多级审批 · SSO · API Token
 
-共 **36 张表**，元数据库 MySQL。详细建表语句见 `backend/init_db.sql`。
+路由：`/approval` `/sso` `/users/tokens`，实例字段 `db_instances.env`
+
+| 能力 | 要点 |
+|---|---|
+| 环境分级 | `env ∈ prod/staging/dev/test`；`prod` 的写操作必须走工单（`require_workflow`），未知环境按 prod 处理 |
+| 多级审批 | 按环境 + 权限级别算级数（1/2/3 级），支持会签；模板存 `approval_templates` |
+| 计划快照 | 审批通过时把「要执行的 SQL / 参数」整体快照进工单，防「批的和跑的不一样」 |
+| SSO | LDAP / OIDC，`sso_providers` 存加密凭据；组 → 角色映射，`external_id` 复用账号 |
+| API Token | `api_tokens` 存哈希，可限库与有效期；撤销即失效 |
+| 审计补齐 | 审批、权限变更、Token 签发与撤销全部落 `audit_logs` |
+
+文档：`ACCESS-CONTROL-2026-12-01.md`。已知缺口：OIDC 未对接真实 IdP 联调、无 MFA、无变更窗口。
+
+### 20. 表结构对比与数据字典
+
+路由：`/schema/diff` `/schema/dictionary`，前端 `/schema-diff` `/data-dictionary`
+
+| 能力 | 要点 |
+|---|---|
+| 快照 | 源 / 目标各自采集表、列、索引，归一化成统一结构（跨库类型映射） |
+| 差异分级 | 兼容（可直接执行）/ 需人工（可能要锁表）/ 破坏性（丢列丢数据） |
+| DDL 生成 | 目标端方言，PK 与索引一并生成 |
+| 数据字典 | 全库表/列/索引/注释，导出 Markdown 或 CSV |
+
+坑：Doris/StarRocks 内存紧张时 `information_schema.TABLES` 抛 `MEM_ALLOC_FAILED`，需 SHOW 降级并显式声明缺失维度。
+
+### 21. SQL 审核规则
+
+路由：`/sql-rules`，前端 `/sql-rules`
+
+- **语句分类留在代码**（`classify()`），**处置动作全交规则表**（`sql_audit_rules`）
+- 动作：`allow` / `warn` / `reject` / `require_workflow`，命中多条时**取最严**
+- 因「取最严」，必须用 `applies_to_type` 限定作用对象，否则一条 SELECT 规则会误伤 DDL
+- 正则类规则防 ReDoS（长度上限 + 超时）
+
+文档：`SQL-RULE-2026-11-28.md`。
+
+### 22. 切换编排
+
+路由：`/switchover`，前端 `/switchover`，表 `switchover_tasks`
+
+| 库 | 动作 | 关键点 |
+|---|---|---|
+| MySQL 主从 | `switchover` | 先校验延迟与 GTID 位点，再降主 → 等 relay 追平 → 提升 → 重定向 |
+| MGR | `primary transfer` | 用 `group_replication_set_as_primary`，不手工改 `read_only` |
+| Oracle DG | `switchover` | 校验 `v$dataguard_stats` 传输/应用延迟 |
+
+- 前置校验不过直接拒，不进入执行态；每步留痕，失败保留「回滚门禁」信息
+- 方向（谁升谁降）由位点决定，不按用户输入猜
+
+文档：`SWITCHOVER-2026-11-30.md`。
+
+### 23. 变更时间轴与实例拓扑
+
+| 能力 | 路由 | 要点 |
+|---|---|---|
+| 变更时间轴 | `/changes` | 记录 DDL / 切换 / 备份 / 配置变更；RCA 的**事实源**（「故障前 30 分钟改了什么」） |
+| 实例拓扑 | `/topology` | 轻量 CMDB，边类型 = 主从 / 集群 / 依赖；用于告警收敛（子节点告警合并到根） |
+
+拓扑注意：父节点要按实例 ID 而非坐标推断，否则风暴合并会把集群根算错实例。
+
+### 24. 巡检专项（Doris / StarRocks / MGR）
+
+| 对象 | 采集口径 | 坑 |
+|---|---|---|
+| Doris / StarRocks | `SHOW PROC '/statistic'`、`SHOW BACKENDS`、FE 配置 | 尾部有 `DbId='Total'` 汇总行，无条件求和会**翻倍**；`TotalCapacity=0` 的 BE 不能参与倾斜比较 |
+| MGR | `replication_group_members` + 性能库 | 普通 MySQL 查该视图返 0 行；游离 MGR 节点返 1 行全 NULL —— 用这个区分「不是 MGR」和「MGR 但脱组」 |
+
+文档：`PATROL-DORIS-SR-2026-11-28.md`、`PATROL-MGR-2026-11-29.md`。
+
+---
+
+## 数据库表结构
+共 **43 张表**，元数据库 MySQL。详细建表语句见 `backend/init_db.sql`。
+按用途分组：身份与权限 6 · 资产与元数据 5 · 查询与审计 4 · 工单 2 · 数据安全 1 ·
+运维任务 6 · 告警与 SLO 5 · AIOps 诊断 7 · 知识库 4 · 指标 2 · ChatOps 1
+（分组视图见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) 第八节）。
 
 | 表名 | ORM 模型 | 说明 |
 |------|---------|------|
@@ -1000,26 +1127,34 @@ MCP 对接（Claude Desktop / Cursor）：
 | `incident_cases` | IncidentCase | 故障案例库（签名指纹 + 现象/根因/处置 + 验证计数） |
 | `alert_triage_reports` | AlertTriageReport | 告警自动初诊（event_id 唯一 + 五态 + 证据快照） |
 | `ai_action_verifications` | ActionVerification | 处置后验证（action_id 唯一 + 基线/回采/判定 + 案例回写） |
+| `api_tokens` | ApiToken | API Token（存哈希 + 限定库 + 有效期 + 撤销） |
+| `sso_providers` | SsoProvider | SSO 配置（LDAP / OIDC，凭据加密，组→角色映射） |
+| `approval_templates` | ApprovalTemplate | 多级审批模板（按环境/权限级别算级数，支持会签） |
+| `workflow_approvals` | WorkflowApproval | 工单各级审批记录 + 计划快照 |
+| `sql_audit_rules` | SqlAuditRule | SQL 审核规则（动作 + 作用对象 + 正则/长度上限） |
+| `alert_rule_templates` | AlertRuleTemplate | 按库类型的默认告警规则集（幂等 seed / apply） |
+| `switchover_tasks` | SwitchoverTask | 切换编排任务（MySQL 主从 / MGR / Oracle DG，含回滚门禁） |
 
 ---
 
 ## API 端点列表
 
-后端共 **214 条 `/api/v1` 路由**（28 个模块），另有 `/api/health`、`/metrics` 两个根级端点。
+后端共 **265 条 `/api/v1` 路由**（220 个不同路径，35 个模块），另有 `/api/health`、`/metrics` 两个根级端点。
+下表路由数按 `@router.*` 装饰器统计，含根级端点，与 265 的差额来自同路径多方法合并。
 
 | 模块 | 前缀 | 路由数 | 说明 |
 |------|------|--------|------|
 | auth | `/auth` | 3 | 登录 / 登出 / 刷新 Token |
-| users | `/users` | 7 | 用户 CRUD + 角色管理 |
+| users | `/users` | 10 | 用户 CRUD + 角色管理 + Token 签发/撤销 |
 | instances | `/instances` | 12 | 实例 CRUD / 测试连接 / 加载元数据 / 健康分 |
 | connections | `/connections` | 10 | 连接管理（旧版兼容） |
 | query | `/query` | 8 | 执行 SQL / 历史 / 收藏 / 导入导出 |
 | audit | `/audit` | 3 | 日志列表 / 统计 |
-| permissions | `/permissions` | 6 | 申请 / 审批 / 撤销 |
+| permissions | `/permissions` | 7 | 申请 / 审批 / 撤销 / **effective 生效策略** |
 | monitor | `/monitor` | 10 | 概览 / 进程 / 会话 / 慢查询 / 事务 / 锁 / 死锁 / 诊断 / **trend** / **vm-status** |
 | dashboard | `/dashboard` | 3 | 监控大盘聚合数据 |
 | ops | `/ops` | 19 | DDL / 归档 / Binlog / 复制 / 诊断 |
-| workflow | `/workflow` | 6 | 工单提交 / 审批 / 执行 |
+| workflow | `/workflow` | 8 | 工单提交 / 多级审批 / 执行 / 详情 |
 | masking | `/masking` | 5 | 规则管理 + 应用脱敏 |
 | tablespace | `/tablespace` | 2 | 表空间分析 |
 | lock | `/lock` | 2 | 锁等待链 / 死锁 |
@@ -1039,6 +1174,11 @@ MCP 对接（Claude Desktop / Cursor）：
 | **verifications** | `/aiops/verifications` | **6** | **处置验证：列表/统计/详情/补排/重采/案例回写** |
 | **metric_catalog** | `/metrics/*` | **6** | **指标目录：catalog/coverage/categories/unsupported/trends/live** |
 | **alert_templates** | `/alerts/templates` | **4** | **规则模板：列表/实例状态/seed/apply** |
+| **schema_diff** | `/schema` | **5** | **表结构对比：快照 / 差异 / 目标端 DDL / 数据字典** |
+| **sql_rules** | `/sql-rules` | **8** | **SQL 审核规则 CRUD / 预览 / 命中统计 / 动作枚举** |
+| **switchover** | `/switchover` | **7** | **切换编排：预检 / 执行 / 任务列表 / 回滚门禁** |
+| **approval** | `/approval` | **6** | **审批策略模板 CRUD / 路由预览** |
+| **sso** | `/sso` | **8** | **SSO 提供商 CRUD / 测试连接 / LDAP·OIDC 登录** |
 | **health** | `/api/health` | **1** | **健康检查（根级）** |
 | **metrics** | `/metrics` | **1** | **Prometheus 抓取端点（根级，Token + IP 白名单）** |
 
@@ -1046,7 +1186,7 @@ MCP 对接（Claude Desktop / Cursor）：
 
 ## 前端页面路由
 
-共 **30 条业务路由**，默认首页 `/query`。
+共 **41 条页面路由**（38 个业务页 + 登录页 + 2 条兼容旧链接 `/connections` `/import-export`），默认首页 `/query`。
 
 | 路径 | 页面 | 说明 |
 |------|------|------|
@@ -1079,6 +1219,18 @@ MCP 对接（Claude Desktop / Cursor）：
 | `/aiops/inspection` | InspectionView | AI 巡检报告（Markdown 渲染 + 下载） |
 | `/aiops/slo` | SloView | SLO 错误预算（目标 CRUD + 实时状态 + 多窗口燃烧率） |
 | `/aiops/metric-catalog` | MetricCatalogView | 指标目录（按库类型/类别/层级查看已采集与待接入，含云厂商对齐率） |
+| `/aiops/cases` | CaseView | 故障案例库（指纹召回 + 相似度/置信度 + 投票） |
+| `/aiops/triage` | TriageView | 告警自动初诊（最可疑项 / 证据计数 / 建议动作） |
+| `/aiops/verifications` | VerificationView | 处置后验证（有效/无效/恶化 + 回滚提示） |
+| `/changes` | ChangeTimelineView | 变更时间轴（RCA 事实源） |
+| `/switchover` | SwitchoverView | 切换编排（预检 → 执行 → 回滚门禁） |
+| `/schema-diff` | SchemaDiffView | 表结构对比（差异分级 + 目标端 DDL） |
+| `/data-dictionary` | DataDictionaryView | 数据字典（导出 Markdown / CSV） |
+| `/sql-rules` | SqlRuleView | SQL 审核规则（动作 + 作用对象 + 命中统计） |
+| `/approval-policy` | ApprovalPolicyView | 多级审批模板与路由预览 |
+| `/sso` | SsoView | SSO 提供商（LDAP / OIDC） |
+| `/tokens` | TokensView | API Token 管理 |
+| `/import-export` | ImportExportView | 导入导出（兼容旧链接） |
 
 路由守卫：
 - 未登录访问需认证页面 → 重定向 `/login`
@@ -1833,6 +1985,46 @@ TiDB 8.5 的 `SHOW GLOBAL STATUS LIKE 'Questions'` 返回**空集**而不是报�
 判据不是值本身，而是「查询是否成功 + 语义上该字段是否被这个版本填充」
 （OB 的判法是「有表却算出 0 字节」）。
 
+### 46. 局部导入遮蔽同名变量：策略失效，报错却是「请检查 SQL 语法」
+
+`query.py` 里已经有 `policy = await _resolve_policy(...)`，函数内又写了
+`from core import access_policy as policy` —— 后者把**策略对象**换成了**模块**，
+下一行 `policy.check(sql)` 直接 `AttributeError: module has no attribute 'check'`，
+被兜底 `except` 转成「请检查 SQL 语法和数据库连接」。
+
+- 局部导入用带前缀的别名（`env_policy`），别撞已有变量名；
+- 兜底 `except` 必须 `logger.exception`，否则真实异常永远藏在 400 后面；
+- 这个 bug 是新加的日志才暴露的 —— **异常被吞是排查成本的放大器**。
+
+### 47. 验收用例泄漏状态，会让不相关套件连环红
+
+`p1_p4_e2e_acceptance` 的拓扑段失败后留下一条 (2→1) 关系，第二次跑时拓扑已存在、
+断言按「新建」预期写，于是**次次失败**；残留关系还让告警风暴合并把集群根算成实例 2，
+另外两个套件跟着红。
+
+- 用例自己造的数据，开跑前先清一遍（幂等起点），结束 `try/finally` 收尾；
+- 只删自己造的那部分（按两点之间的边删），别 `TRUNCATE` 整表；
+- 「一次失败 → 永远失败」是测试最坏的形态，比不稳定更误导人。
+
+### 48. `except: pass` 会把「脱敏失败」变成「返回明文」
+
+`apply_masking_to_result` 原来对列位越界 `continue`，外层再 `except Exception: pass`，
+结果是：规则命中、明文返回、接口 200、审计记「已脱敏」。**这比不脱敏更危险**，
+因为没人会去查。
+
+规矩：安全相关处理失败必须**整次失败**（抛 `MaskingUnavailable` → 403），
+不允许降级成「原样返回」。
+
+### 49. VictoriaMetrics 会被系统悄悄回收（brew services 没有 KeepAlive）
+
+`brew services` 生成的 plist 没有 `KeepAlive`，进程被回收后不会自愈；而每次
+`brew services start/restart` 都会**重写 plist**，手加的 `KeepAlive` 会被冲掉。
+
+改成独立 LaunchAgent（`~/Library/LaunchAgents/local.dbm.victoriametrics.plist`，
+`KeepAlive=true` + `ThrottleInterval=10`），先 `brew services stop victoriametrics`
+再 bootstrap。验证方式：`kill -9` 后 10s 内新 PID 起来且 `/health` 200。
+**以后不要再用 brew services 管 VM。**
+
 ---
 
-*最后更新：2026-11-28（M7.5 真机验证：6 个库核对，修 6 个离线测不出的缺陷）*
+*最后更新：2026-12-01（数据权限四层 + 条件列判定 + docs/ARCHITECTURE.md）*

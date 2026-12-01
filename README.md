@@ -1,7 +1,8 @@
 # DBManager — 企业级数据库管理平台
 
-> 类似阿里云 DMS / 华为云 DAS：SQL 开发、数据浏览、工单审批、监控告警、AI 运维诊断一体化。
-> 支持 **12 种数据库**，内置 **AIOps 智能运维**（异常检测 · 根因分析 · 自动处置 · 巡检报告）。
+> 类似阿里云 DMS / 华为云 DAS：SQL 开发、数据治理、工单审批、监控告警、AIOps 一体化。
+> 支持 **13 种数据库**，**265 条 API**、**41 条页面路由**，内置数据权限（表 / 列 / 行 / 脱敏）与
+> 智能运维闭环（采集 · 告警 · 初诊 · 诊断 · 处置 · 验证 · 沉淀）。
 
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![Backend](https://img.shields.io/badge/backend-FastAPI%20%2B%20SQLAlchemy%202.0-009688)
@@ -10,98 +11,149 @@
 
 ---
 
+## 规模（实测）
+
+| 维度 | 数值 |
+|---|---|
+| 后端 API | 265 条（220 个路径 / 35 个模块） |
+| ORM 表 | 43 张 |
+| Service | 67 个 |
+| 采集指标 | 167 个 `dbm_*` |
+| 支持数据库 | 13 种 |
+| 前端 | 41 条页面路由（38 业务页 + 登录 + 2 条兼容旧链接） |
+| 外部进程依赖 | 1 个（VictoriaMetrics） |
+
+---
+
 ## 核心亮点
 
 | 亮点 | 说明 |
 |---|---|
-| **12 种数据库统一纳管** | MySQL / PostgreSQL / MongoDB / Redis / TiDB / OceanBase / openGauss / ClickHouse / StarRocks / Doris / Greenplum / 达梦 DM8 |
-| **AIOps 全链路** | 指标采集 → 时序库 → 规则 + 动态基线告警 → 健康分 → 容量预测 → AI 根因诊断 → 处置审批 → 巡检报告 |
-| **不依赖重型组件** | 只要一个 VictoriaMetrics 二进制；告警引擎与基线检测自研，向量检索走进程内余弦，**无需 Docker / vmalert / Milvus** |
-| **LLM 可选可降级** | 本地 Ollama 或任意 OpenAI 兼容 API；模型不可用时诊断/巡检自动回退纯规则路径 |
-| **安全内建** | SSRF 防护、IDOR 校验、高危 SQL 拦截、工单自审批禁止、数据脱敏、审计留痕 |
+| **13 种数据库统一纳管** | MySQL / PostgreSQL / MongoDB / Redis / TiDB / OceanBase / openGauss / ClickHouse / StarRocks / Doris / Greenplum / 达梦 DM8 / Oracle |
+| **数据权限四层** | 表 → 列（含 WHERE/ORDER BY 条件列）→ 行（服务端改写 SQL）→ 脱敏，收在一个 `DataAccessPolicy` 对象里，一次查库后纯内存判定 |
+| **AIOps 全链路** | 167 指标采集 → 时序库 → 阈值 + 动态基线 → 健康分 → 容量预测 → 自动初诊 → 根因 → 处置审批 → 处置后验证 → 案例沉淀 |
+| **不依赖重型组件** | 只要一个 VictoriaMetrics 二进制；告警引擎、基线检测、向量检索自研，**无需 Docker / vmalert / Milvus** |
+| **LLM 可选可降级** | 本地 Ollama 或任意 OpenAI 兼容 API；模型不可用时告警/初诊/巡检照常走纯规则路径 |
+| **安全内建** | SSRF 防护、IDOR 校验、高危 SQL 拦截、工单自审批禁止、环境分级门禁、审计留痕 |
 
 ---
 
-## 功能特性
+## 功能全景
 
-### 一、数据库开发与运维
+### 一、数据开发
 
 | 功能 | 说明 |
 |---|---|
-| 实例管理 | 12 种数据库接入，密码 Fernet 加密存储，一键加载元数据 |
-| SQL 查询编辑器 | Monaco Editor，语法高亮补全，多标签页，F5 执行 |
-| 数据可视化浏览 | 树形 DB/表导航，数据/结构/索引三视图，行级 INSERT/UPDATE/DELETE |
-| 导入导出 | CSV / JSON 双向导入导出 |
-| 执行计划可视化 | EXPLAIN 树形节点，全表扫描高亮标注 |
-| SQL 优化器 | EXPLAIN + AI 联合分析，输出索引建议与 SQL 改写 |
-| 表空间 / 锁分析 | Top-N 大表、碎片率、InnoDB 锁等待链、死锁检测、KILL 会话 |
-| Binlog / 复制 / 归档 | Binlog 解析、主从延迟监控、条件归档 |
-| 备份恢复 | 全库/单库备份 + 定时备份 + 恢复，路径遍历与命令注入防护 |
-| 任务调度 | APScheduler Cron 定时 SQL，执行历史可追溯 |
+| 实例纳管 | 13 种数据库，密码 Fernet 加密，一键加载元数据（库/表/列） |
+| SQL 编辑器 | Monaco，语法高亮补全，多标签页，F5 执行，SQL 收藏夹 |
+| 数据浏览 | 树形 DB/表导航，数据 / 结构 / 索引三视图，行级 INSERT/UPDATE/DELETE |
+| 导入导出 | CSV / JSON 双向，导出走与查询同一套权限与脱敏 |
+| 执行计划 | EXPLAIN 树形节点，全表扫描高亮；`EXPLAIN` 也过权限判定 |
+| SQL 优化器 | EXPLAIN + AI 联合分析，输出索引建议与改写 |
+| 表结构对比 | 两侧快照归一化、差异分级（兼容 / 需人工 / 破坏性）、目标端 DDL 生成 |
+| 数据字典 | 全库表/列/索引/注释导出 Markdown / CSV |
+| 表空间 · 锁 | Top-N 大表、碎片率、InnoDB 锁等待链、死锁检测、KILL 会话 |
+| Binlog · 复制 | Binlog 解析、主从延迟、条件归档、MGR 组复制状态 |
+| 备份恢复 | 全库/单库 + 定时备份 + 恢复，路径遍历与命令注入防护 |
+| 任务调度 | APScheduler Cron SQL，执行历史可追溯 |
+| 切换编排 | MySQL 主从 switchover / MGR primary transfer / Oracle DG，含前置校验、位点方向、回滚门禁 |
 
-### 二、智能运维（AIOps）
+### 二、数据安全与治理
+
+| 功能 | 说明 |
+|---|---|
+| 表级 / 列级授权 | `table_scope` 收窄到表或列；列级下 `SELECT *` 直接拒（无法证明不涉受限列） |
+| 条件列同权 | `WHERE` / `ORDER BY` / `GROUP BY` / `HAVING` / `SET` 右值里的列也要授权——否则能靠筛选结果反推取值 |
+| 行级过滤 | 服务端把谓词注入 `WHERE (原条件) AND (过滤)`，用户写 `1=1 OR 1=1` 也绕不过 |
+| 统一策略对象 | `GET /permissions/effective` 一次答完：级别、表列范围、行过滤、待脱敏列、能否写 |
+| 动态脱敏 | 手机 / 邮箱 / 身份证 / 银行卡 / 自定义正则，按表+列匹配；失败闭合（不降级明文） |
+| 敏感数据发现 | 全库扫描敏感字段并给分类建议，结果可一键生成脱敏规则 |
+| SQL 审核规则 | 语句分类留代码、处置动作全交规则表；动作取最严，可用 `applies_to_type` 限作用对象 |
+| 高危拦截 | DROP / TRUNCATE / 全表 DELETE / ALTER，或 EXPLAIN 预估行数超阈值 → 强制工单 |
+| 环境分级 | `prod` 写操作必须走工单，`staging` / `dev` 直执行但仍留痕 |
+| 审计 | 全量 SQL 留痕 + 策略摘要 + 统计卡片 + 慢查询分析 |
+
+### 三、身份与协作
+
+| 功能 | 说明 |
+|---|---|
+| 认证 | JWT（access + refresh），admin / user 角色 |
+| 权限申请 | 按实例 + 库申请，可同时申请表列范围与行过滤条件，管理员审批时可再收紧 |
+| 多级审批 | 按环境与权限级别算级数，支持会签，**计划快照**固定审批时的执行内容 |
+| SSO | LDAP / OIDC，组→角色映射，凭据加密存储 |
+| API Token | 脚本 / CI 调用，可限库与有效期，撤销即失效 |
+| 工单 | 提交 → 审批 → 执行，禁止自审批，计划快照防「批的和跑的不一样」 |
+| ChatOps | 飞书 / 企微 / 钉钉回调，`open_id` 白名单，指令：状态 / 告警 / 诊断 / 查 SQL |
+| MCP Server | stdio JSON-RPC 2.0，9 个只读工具，可接 Claude Desktop / Cursor |
+
+### 四、AIOps
 
 | 层级 | 功能 | 实现要点 |
 |---|---|---|
-| 采集 | 指标导出 | 15 个 `dbm_*` 指标（12 业务 + 3 采集状态），multi-target 模式，`GET /metrics?target=N`（Token + IP 白名单） |
-| 存储 | 时序库 | VictoriaMetrics `:8428`，PromQL 回查（1h / 24h / 7d） |
+| 采集 | 指标导出 | 167 个 `dbm_*`（通用 + 各库专属 + 主机），multi-target `GET /metrics?target=N`（Token + IP 白名单） |
+| 存储 | 时序库 | VictoriaMetrics `:8428`，PromQL 回查 1h / 24h / 7d |
 | 分析 | 阈值告警 | 每 30s 评估，支持 `for_seconds` 持续时长语义 |
-| 分析 | 动态基线 | 每 5min，对比 7 天同时段 μ/σ，EWMA 平滑，>3σ 判定异常 |
-| 分析 | 健康分 | 连接 25 / 慢查询 20 / 锁等待 20 / 磁盘 20 / 复制 15，5 维雷达图 |
+| 分析 | 动态基线 | 每 5min，对比 7 天同时段 μ/σ，EWMA 平滑，>3σ 判异常 |
+| 分析 | 健康分 | 连接 25 / 慢查询 20 / 锁等待 20 / 磁盘 20 / 复制 15；缺失维度标「未覆盖」，**不补 0** |
 | 分析 | 容量预测 | 日聚合线性回归，预测增长速率与耗尽日期 |
-| 诊断 | 自然语言诊断 | 多步工具调用 Agent（最多 6 轮），答案必须引用工具证据 |
-| 诊断 | 根因分析 | 当前窗口 vs 历史基线的 z-score 偏离排序 |
-| 诊断 | 慢 SQL 归因 | 按 digest 聚合，定位具体 SQL 指纹 |
-| 诊断 | 变更风险预判 | 解析 DDL 判断 INSTANT / INPLACE / 重建表，评估锁表风险 |
-| 处置 | 动作状态机 | 建议 → 审批 → 执行 → 审计；高危动作强制工单，低危可直执行但仍留痕 |
-| 巡检 | AI 巡检报告 | 每日 9 点 + 手动触发，Markdown 落库可下载，纯指标部分不依赖 LLM |
-| 接入 | ChatOps | 飞书 / 企微 / 钉钉回调，`open_id` 绑定白名单，指令：状态 / 告警 / 诊断 / 查 SQL |
-| 接入 | MCP Server | stdio JSON-RPC 2.0，暴露 9 个只读工具，可接 Claude Desktop / Cursor |
+| 分析 | SLO | 错误预算、多窗口燃烧率、告警闭环 |
+| 告警 | 去重与收敛 | 指纹去重、风暴合并、按拓扑收敛到根因实例 |
+| 初诊 | 自动初诊 | firing 后自动跑 RCA，冷却期内不重复；失败留痕 |
+| 诊断 | 自然语言诊断 | 多步工具调用 Agent（≤6 轮），答案必须引用工具证据 |
+| 诊断 | 根因分析 | 当前窗口 vs 历史基线 z-score 偏离排序 |
+| 诊断 | 慢 SQL 归因 | 按 digest 聚合定位 SQL 指纹 |
+| 诊断 | 变更风险预判 | 解析 DDL 判断 INSTANT / INPLACE / 重建表与锁表风险 |
+| 处置 | 动作状态机 | 建议 → 审批 → 执行 → 审计；高危强制工单 |
+| 验证 | 处置后验证 | 执行后回采同一指标，判有效 / 无效 / 待观察 |
+| 沉淀 | 案例库 | 指纹 = 库类型 + 指标 + 偏离方向，相似故障召回 |
+| 巡检 | 报告 | 每日 9 点 + 手动，Markdown 落库可下载，纯指标部分不依赖 LLM |
+| 治理 | 指标目录 | 分类、覆盖度、云厂商口径对齐 |
+| 治理 | 告警模板 | 按库类型下发默认规则集，幂等 |
 
-**RAG 知识增强**：75 篇知识库文档 → 372 分块 → `bge-m3` 1024 维向量，进程内余弦检索，
-诊断时自动召回相关运维文档作为上下文。
-
-### 三、安全与协作
-
-| 功能 | 说明 |
-|---|---|
-| 认证授权 | JWT（access + refresh），管理员 / 普通用户 / 只读用户三级角色 |
-| 权限申请 | 按实例 + 库粒度申请，管理员审批，支持撤销 |
-| SQL 工单审批 | 高危 SQL 自动识别（DROP / TRUNCATE / 全表 DELETE / ALTER），提交 → 审批 → 执行 |
-| 高危拦截 | EXPLAIN 预估影响行数超阈值时强制走工单 |
-| 数据脱敏 | 手机 / 邮箱 / 身份证 / 银行卡 / 自定义正则，查询结果自动脱敏 |
-| 敏感数据发现 | 全库扫描敏感字段并给出分类建议 |
-| SQL 审计 | 全量 SQL 留痕 + 统计卡片 + 慢查询分析 |
-| 数据库知识库 | 14 种数据库 × 4 分类（安装/管理/SQL/监控），共 75 篇内置文档 |
+**AI 能力**：NL2SQL 助手、SQL 优化、RAG 知识增强（75 篇文档 → 372 分块 → `bge-m3` 1024 维，
+进程内余弦检索，诊断时自动召回运维文档）。
 
 ---
 
 ## 架构
 
-```
-┌──────────────┐   HTTP/JWT   ┌──────────────────────────────┐
-│ Vue 3 + TS   │ ───────────► │ FastAPI (180 条 /api/v1)      │
-│ 44 页面       │ ◄─────────── │ SQLAlchemy 2.0 async         │
-└──────────────┘              └───────┬──────────────┬────────┘
-                                      │              │
-                          ┌───────────▼──┐    ┌──────▼─────────┐
-                          │ 元数据库 MySQL│    │ 业务库 12 种类型 │
-                          └──────────────┘    └──────┬─────────┘
-                                                     │ /metrics
-                              ┌──────────────────────▼────────────┐
-                              │  VictoriaMetrics :8428（时序）      │
-                              └──────────────────┬────────────────┘
-                                                 │ PromQL
-                              ┌──────────────────▼────────────────┐
-                              │ 告警 / 基线 / 健康分 / 容量预测      │
-                              │        ↓                          │
-                              │ AI 诊断 Agent ⇄ 9 个只读工具        │
-                              │        ↓                          │
-                              │ 处置审批 · 巡检报告 · ChatOps · MCP │
-                              └───────────────────────────────────┘
+```mermaid
+flowchart LR
+    subgraph IN["接入"]
+        direction TB
+        SPA["Vue 3 SPA<br/>41 条路由"]
+        MCP["MCP / ChatOps<br/>Token 调用"]
+    end
+
+    subgraph API["FastAPI :8000 · 265 路由"]
+        direction TB
+        A["数据开发"]
+        B["数据治理<br/>权限 / 脱敏 / 审计"]
+        C["运维<br/>备份 / 调度 / 切换"]
+        D["AIOps"]
+    end
+
+    subgraph SVC["服务层 · 67 service"]
+        direction TB
+        P["DataAccessPolicy"]
+        X["db_executor<br/>13 种库"]
+        M["指标采集 167"]
+        L["Agent / RCA / RAG"]
+    end
+
+    subgraph ST["存储"]
+        direction TB
+        META[("MySQL<br/>43 表")]
+        BIZ[("业务库 13 种")]
+        VM[("VictoriaMetrics")]
+    end
+
+    IN --> API --> SVC --> ST
+    SVC -.->|PromQL| VM
 ```
 
-细节见 [`AGENTS.md`](./AGENTS.md)（完整项目上下文、180 条 API 清单、30 张表结构、踩坑记录）。
+分层职责、一次查询要过的六道关、AIOps 闭环、部署拓扑与 43 表分组见
+**[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)**。
 
 ---
 
@@ -114,8 +166,8 @@
 | MySQL 5.7+ | 必需 | 元数据库 |
 | Python 3.9+ | 必需 | 后端运行时 |
 | Node.js 18+ | 必需 | 前端构建 |
-| VictoriaMetrics | **AIOps 必需** | 不启动则趋势图/告警/健康分/容量预测为空，核心功能不受影响 |
-| Ollama（或 OpenAI 兼容 API） | 可选 | 不配置则诊断/巡检走纯规则路径 |
+| VictoriaMetrics | **AIOps 必需** | 不启动则趋势图/告警/健康分/容量预测为空，核心查询不受影响 |
+| Ollama（或 OpenAI 兼容 API） | 可选 | 不配置则诊断/巡检/初诊走纯规则路径 |
 
 ### 1. 元数据库与配置
 
@@ -126,6 +178,9 @@ mysql -u root -p dbmanager < backend/init_db.sql
 cp backend/.env.example backend/.env
 # 必填：SECRET_KEY、ENCRYPTION_KEY（Fernet），否则每次重启已存密码无法解密
 ```
+
+> 后端启动时 `init_db` 会补建缺失的表与列（含权限表的 `table_scope` / `row_filter`），
+> 老库不必手工 ALTER。
 
 ### 2. 后端（:8000）
 
@@ -148,11 +203,22 @@ npm run dev -- --port 5173
 
 ```bash
 ./scripts/start-vm.sh                 # VictoriaMetrics :8428，数据落 .data/
-ollama serve && ollama pull qwen3.5:latest && ollama pull bge-m3:latest
+ollama serve && ollama pull bge-m3:latest
 curl -X POST localhost:8000/api/v1/ai/rag/reindex -H "Authorization: Bearer <token>"
 ```
 
 > 除 VictoriaMetrics 外不需要任何 Docker / vmalert / Milvus。
+
+### 自测
+
+```bash
+cd backend && source venv/bin/activate
+python tests/run_all.py              # 24 套件，全量回归
+python tests/run_all.py --offline    # 不连外部实例（CI / 无实验环境）
+python tests/scope_http_smoke.py     # 权限链路真实 HTTP 冒烟（需后端已启动）
+```
+
+改后端必跑 `run_all.py`；pre-push 钩子会强制执行。
 
 ### Docker 部署（生产）
 
@@ -178,11 +244,12 @@ docker-compose logs -f
 
 ## 技术栈
 
-**后端**：Python 3.9 · FastAPI · SQLAlchemy 2.0（async）· aiomysql / asyncpg / motor / redis-py · APScheduler · Fernet · Loguru
+**后端**：Python 3.9 · FastAPI · SQLAlchemy 2.0（async）· aiomysql / asyncpg / motor / redis-py /
+python-oracledb / dmPython · APScheduler · Fernet · Loguru
 
 **前端**：Vue 3 · TypeScript · Vite 5 · Tailwind CSS v4 · Pinia · ECharts · Monaco Editor · lucide-vue-next
 
-**AIOps**：VictoriaMetrics · Prometheus 指标协议 · Ollama（bge-m3 / qwen3.5）· 进程内向量检索 · MCP（JSON-RPC 2.0）
+**AIOps**：VictoriaMetrics · Prometheus 指标协议 · Ollama（bge-m3 / qwen）· 进程内向量检索 · MCP（JSON-RPC 2.0）
 
 ---
 
@@ -190,17 +257,38 @@ docker-compose logs -f
 
 ```
 dbmanager/
-├── backend/            # FastAPI 后端（22 模块 / 180 路由 / 30 表）
-│   ├── api/v1/         # 路由层
-│   ├── services/       # 业务逻辑（50 个，含 AIOps 全链路）
-│   ├── models/         # ORM 模型
-│   ├── mcp_server.py   # MCP Server（stdio）
-│   └── init_db.sql     # 完整建表脚本
-├── frontend/           # Vue 3 前端（44 页面）
-├── scripts/            # start-vm.sh / stop-vm.sh
-├── docs/               # AIOPS-DEV-PLAN.md / AIOPS-ROADMAP.md
+├── backend/                 # FastAPI（35 路由模块 / 265 路由 / 43 表 / 67 service）
+│   ├── api/v1/              # 路由层
+│   ├── services/            # 业务逻辑（含 metrics/ 指标适配 13 种库）
+│   ├── models/ schemas/     # ORM（23 文件）与序列化契约（23 文件）
+│   ├── tests/               # 24 套回归 + HTTP 冒烟
+│   ├── mcp_server.py        # MCP Server（stdio）
+│   └── init_db.sql
+├── frontend/                # Vue 3（41 条路由 / 26 个 API 模块 / 4 store）
+├── scripts/                 # start-vm.sh / stop-vm.sh
+├── docs/                    # 架构与各专题（见下）
 └── docker-compose.yml
 ```
+
+---
+
+## 文档
+
+| 想了解 | 看这篇 |
+|---|---|
+| **系统架构（分层 / 请求链路 / 拓扑 / 43 表分组）** | [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) |
+| 完整项目上下文（API 清单 / 表结构 / 踩坑） | [AGENTS.md](./AGENTS.md) |
+| 环境分级 · 多级审批 · SSO · API Token | [ACCESS-CONTROL](./docs/ACCESS-CONTROL-2026-12-01.md) |
+| 表级 / 列级授权 | [COLUMN-PERMISSION](./docs/COLUMN-PERMISSION-2026-12-01.md) |
+| 条件与排序列（侧信道） | [IMPLICIT-COLUMN](./docs/IMPLICIT-COLUMN-2026-12-01.md) |
+| 行级过滤（SQL 改写） | [ROW-LEVEL-FILTER](./docs/ROW-LEVEL-FILTER-2026-12-01.md) |
+| 统一数据访问策略 | [DATA-ACCESS-POLICY](./docs/DATA-ACCESS-POLICY-2026-12-01.md) |
+| 切换编排 | [SWITCHOVER](./docs/SWITCHOVER-2026-11-30.md) |
+| 环境迁移与一键部署 | [ENV-MIGRATION](./docs/ENV-MIGRATION-2026-11-30.md) |
+| 表结构对比 / 数据字典 | [SCHEMA-DIFF](./docs/SCHEMA-DIFF-2026-11-28.md) |
+| SQL 审核规则 | [SQL-RULE](./docs/SQL-RULE-2026-11-28.md) |
+| 巡检（Doris/SR · MGR） | [PATROL-DORIS-SR](./docs/PATROL-DORIS-SR-2026-11-28.md) · [PATROL-MGR](./docs/PATROL-MGR-2026-11-29.md) |
+| AIOps 施工手册 / 演进规划 | [AIOPS-DEV-PLAN](./docs/AIOPS-DEV-PLAN.md) · [AIOPS-ROADMAP](./docs/AIOPS-ROADMAP.md) |
 
 ---
 

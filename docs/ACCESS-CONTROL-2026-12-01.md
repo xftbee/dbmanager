@@ -146,7 +146,9 @@ provider 的 `config`（含 bind 密码、client_secret）整体加密存 `Text`
 ## 八、已知缺口
 
 1. **OIDC 仅单测级验证**：本地无真实 IdP，签名校验用自签密钥对跑通，未对接真实 Azure AD / Keycloak
-2. **无表级/列级权限**：仍停在「实例 + 库 + read/write/admin」，这是下一阶段
+2. **表级/列级/行级权限已补齐**（同一轮后续）：`table_scope` 收到列、`row_filter` 服务端改写 SQL，
+   判定统一收进 `DataAccessPolicy`。见 `COLUMN-PERMISSION-2026-12-01.md`、
+   `IMPLICIT-COLUMN-2026-12-01.md`、`ROW-LEVEL-FILTER-2026-12-01.md`、`DATA-ACCESS-POLICY-2026-12-01.md`
 3. **无 MFA**：SSO 用户的二次验证依赖 IdP，本地账号无
 4. **审批人粒度粗**：按角色（admin）或用户 ID 列表，未接入组织架构
 5. **无变更窗口**：可配禁变更时段，未做

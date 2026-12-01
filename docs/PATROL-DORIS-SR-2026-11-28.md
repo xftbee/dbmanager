@@ -207,7 +207,8 @@ python3 tests/m7_regression.py          # 307 项，1 项跳过（TiDB 未配）
 
 ## 八、仍未覆盖
 
-- 两集群未在 DBManager 注册为实例，监控大盘 / 健康分 / AI 巡检报告尚未对它们跑过
+- 两集群**已注册为实例**（Doris `452` / StarRocks `453`，2026-12-01 核实），
+  监控大盘与健康分可按实例查看；巡检报告尚未对两者单独出过
 - Doris `dbm_slow_queries_total` 仍是已知缺口（`audit_log` 是按时间分区的滚动表，
   不是累计计数器）
 - 容器无数据卷，`docker rm` 即丢数据；如需长期保留应挂载 `fe/meta` 与 `be/storage`
