@@ -94,6 +94,45 @@
             </div>
           </div>
 
+          <!-- 表级/列级范围 -->
+          <div>
+            <label class="block text-[11px] font-semibold text-gray-500 uppercase tracking-wider mb-2">
+              数据范围
+              <span class="text-gray-600 font-normal normal-case">默认整库；可收窄到表或列</span>
+            </label>
+            <div class="flex gap-2 mb-2">
+              <button type="button" @click="scopeMode = 'db'"
+                class="text-xs px-3 py-1.5 rounded-lg transition-colors"
+                :style="scopeMode === 'db'
+                  ? 'background: rgba(30,144,255,0.15); border:1px solid rgba(30,144,255,0.5); color:#4da3ff'
+                  : 'background: rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); color:#888'">
+                整库（全表全列）
+              </button>
+              <button type="button" @click="scopeMode = 'table'"
+                class="text-xs px-3 py-1.5 rounded-lg transition-colors"
+                :style="scopeMode === 'table'
+                  ? 'background: rgba(210,153,34,0.15); border:1px solid rgba(210,153,34,0.5); color:#d29922'
+                  : 'background: rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); color:#888'">
+                指定表 / 列
+              </button>
+            </div>
+
+            <div v-if="scopeMode === 'table'">
+              <textarea v-model="scopeText" rows="4"
+                class="input-field text-sm font-mono resize-none"
+                placeholder="每行一张表：&#10;orders&#10;users: id, name, email"></textarea>
+              <p class="text-[10px] text-gray-500 mt-1.5 leading-relaxed">
+                只写表名 = 该表全列；冒号后写列名 = 只授权这些列。
+                <b class="text-gray-400">收窄后 `SELECT *` 会被拒绝</b>（无法证明不涉及受限列），
+                必须显式列出列名。
+              </p>
+              <p v-if="scopeError" class="text-[10px] text-red-400 mt-1">{{ scopeError }}</p>
+              <p v-else-if="scopePreview" class="text-[10px] text-gray-500 mt-1">
+                将申请：{{ scopePreview }}
+              </p>
+            </div>
+          </div>
+
           <!-- 申请理由 -->
           <div>
             <label class="block text-[11px] font-semibold text-gray-500 uppercase tracking-wider mb-1.5">申请理由</label>
@@ -140,13 +179,57 @@ const form = ref({
   reason: ''
 })
 
+/** 数据范围：整库（不下发 table_scope）或指定表/列 */
+const scopeMode = ref<'db' | 'table'>('db')
+const scopeText = ref('')
+const scopeError = ref('')
+
+/**
+ * 把「每行一张表」的文本解析成后端要的 scope 对象。
+ * 空行忽略；`表` → 全列，`表: 列1, 列2` → 指定列。
+ * 解析失败返回 error 而不是硬塞一个默认值 —— 权限配置写错不能静默
+ * 变成"整库授权"。
+ */
+function parseScope(text: string): { scope: Record<string, string | string[]> | null; error: string } {
+  const out: Record<string, string | string[]> = {}
+  for (const raw of text.split('\n')) {
+    const line = raw.trim()
+    if (!line) continue
+    const [tablePart, colsPart] = line.split(/[:：]/)
+    const table = tablePart.trim()
+    if (!table) return { scope: null, error: `无法识别的行：${line}` }
+    if (colsPart === undefined) {
+      out[table] = '*'
+      continue
+    }
+    const cols = colsPart.split(/[,，]/).map(c => c.trim()).filter(Boolean)
+    if (!cols.length) return { scope: null, error: `表 ${table} 冒号后没有列名` }
+    out[table] = cols
+  }
+  if (!Object.keys(out).length) return { scope: null, error: '至少填一张表' }
+  return { scope: out, error: '' }
+}
+
+const scopePreview = computed(() => {
+  if (scopeMode.value !== 'table') return ''
+  const { scope, error } = parseScope(scopeText.value)
+  if (error || !scope) return ''
+  return Object.entries(scope)
+    .map(([t, c]) => (Array.isArray(c) ? `${t}(${c.join('/')})` : `${t}(全列)`))
+    .join('、')
+})
+
 const selectedInstance = computed(() => 
   instances.value.find(i => i.id === form.value.instance_id)
 )
 
-const canSubmit = computed(() => 
-  form.value.instance_id > 0 && form.value.databases.length > 0
-)
+const canSubmit = computed(() => {
+  if (form.value.instance_id <= 0 || !form.value.databases.length) return false
+  if (scopeMode.value === 'table') {
+    return parseScope(scopeText.value).error === ''
+  }
+  return true
+})
 
 const permissionTypes = [
   { value: 'read', label: '只读', color: '#3B82F6', icon: Eye },
@@ -168,7 +251,18 @@ async function submit() {
   if (!canSubmit.value) return
   submitting.value = true
   try {
-    await permissionApi.apply(form.value)
+    let table_scope: any = null
+    if (scopeMode.value === 'table') {
+      const { scope, error } = parseScope(scopeText.value)
+      if (error || !scope) {
+        scopeError.value = error || '范围解析失败'
+        submitting.value = false
+        return
+      }
+      scopeError.value = ''
+      table_scope = scope
+    }
+    await permissionApi.apply({ ...form.value, table_scope } as any)
     emit('applied')
   } catch (e: any) {
     alert(e?.detail || '申请提交失败')

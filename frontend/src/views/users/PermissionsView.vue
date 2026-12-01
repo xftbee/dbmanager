@@ -51,6 +51,9 @@
               <p class="text-text-secondary text-xs mt-1">
                 申请数据库: {{ formatDatabases(p.databases) }}
               </p>
+              <p v-if="scopeTextOf(p.table_scope)" class="text-xs mt-1" style="color:#d29922">
+                数据范围: {{ scopeTextOf(p.table_scope) }}
+              </p>
               <p v-if="p.reason" class="text-text-secondary/70 text-xs mt-1">理由: {{ p.reason }}</p>
               <p class="text-text-secondary/50 text-xs mt-1">{{ formatTime(p.created_at) }}</p>
             </div>
@@ -81,6 +84,9 @@
               </div>
               <p class="text-text-secondary text-xs mt-1">
                 申请数据库: {{ formatDatabases(p.databases) }}
+              </p>
+              <p v-if="scopeTextOf(p.table_scope)" class="text-xs mt-1" style="color:#d29922">
+                数据范围: {{ scopeTextOf(p.table_scope) }}
               </p>
               <p class="tag mt-2" :class="`type-${p.permission_type}`">{{ p.permission_type }}</p>
               <p v-if="p.reason" class="text-text-secondary/70 text-xs mt-2">理由: {{ p.reason }}</p>
@@ -117,6 +123,9 @@
             </div>
             <p class="text-text-secondary text-xs mt-1">
               数据库: {{ formatDatabases(a.databases) }}
+            </p>
+            <p class="text-xs mt-1" :style="scopeTextOf(a.table_scope) ? 'color:#d29922' : 'color:#5b6472'">
+              数据范围: {{ scopeTextOf(a.table_scope) || '整库（全表全列）' }}
             </p>
           </div>
           <button @click="revokeAccess(a)" class="btn-danger text-xs py-1 px-3">撤销</button>
@@ -181,6 +190,25 @@ function formatDatabases(dbs: string | string[]) {
     const arr = typeof dbs === 'string' ? JSON.parse(dbs) : dbs
     return arr.join(', ') || '全部'
   } catch { return String(dbs) }
+}
+
+/**
+ * 把 table_scope 渲染成人能读的一句话。
+ * 后端存 JSON 字符串，NULL 表示库级授权 —— 这个差别必须在界面上看得见，
+ * 否则「整库」和「只有 orders.id」会显示成一样。
+ */
+function scopeTextOf(raw?: string | null) {
+  if (!raw) return ''
+  try {
+    const obj = JSON.parse(raw)
+    if (!obj || typeof obj !== 'object') return ''
+    const parts = Object.entries(obj).map(([t, c]) =>
+      Array.isArray(c) ? `${t}(${c.join('/')})` : `${t}(全列)`
+    )
+    return parts.length ? parts.join('、') : ''
+  } catch {
+    return ''
+  }
 }
 
 function formatTime(t: string) {

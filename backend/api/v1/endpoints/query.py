@@ -143,6 +143,21 @@ async def execute_query(
         if current_user.role != "admin":
             if not await PermissionService.check_user_access(db, current_user.id, instance.id, body.database or instance.database):
                 raise HTTPException(status_code=403, detail="您没有权限访问此数据库")
+            # 表级/列级授权。库级授权（table_scope 为 NULL）直接放行，
+            # 不解析 SQL —— 老权限模型下这一步零开销。
+            decision = await PermissionService.check_sql_scope(
+                db, current_user.id, instance.id,
+                body.database or instance.database, body.sql,
+            )
+            if not decision.allowed:
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "code": "SCOPE_DENIED",
+                        "message": decision.reason,
+                        "tables": sorted(decision.tables),
+                    },
+                )
         password = InstanceService.get_decrypted_password(instance)
         conn = instance
         conn_type = "instance"
@@ -345,6 +360,22 @@ async def export_data(
         if current_user.role != "admin":
             if not await PermissionService.check_user_access(db, current_user.id, instance.id, body.database or instance.database):
                 raise HTTPException(status_code=403, detail="您没有权限导出此数据库数据")
+            # 导出必须与查询走同一套表/列判定，否则「查询被拦、导出能拿」
+            # 就成了绕过通道 —— 列级授权的意义就是把数据限制在授权列上。
+            # 注意放在 ensure_readonly_sql 之前也无所谓：这里判的是范围不是语义。
+            decision = await PermissionService.check_sql_scope(
+                db, current_user.id, instance.id,
+                body.database or instance.database, body.sql,
+            )
+            if not decision.allowed:
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "code": "SCOPE_DENIED",
+                        "message": decision.reason,
+                        "tables": sorted(decision.tables),
+                    },
+                )
         password = InstanceService.get_decrypted_password(instance)
         conn = instance
     else:

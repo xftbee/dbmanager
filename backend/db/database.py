@@ -65,6 +65,10 @@ _ADD_COLUMNS = [
     ("sql_workflows", "total_levels", "INT DEFAULT 0"),
     ("sql_workflows", "template_id", "INT NULL"),
     ("sql_workflows", "env", "VARCHAR(20) NULL"),
+    # 表级 / 列级授权范围（JSON）。NULL = 库级授权（全表全列），
+    # 老数据全是 NULL，语义正好等价于「改造前就有的库级权限」，无需回填。
+    ("instance_permissions", "table_scope", "TEXT NULL"),
+    ("user_instance_access", "table_scope", "TEXT NULL"),
 ]
 
 # 放宽可空：SSO 用户没有本地密码

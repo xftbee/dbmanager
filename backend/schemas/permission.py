@@ -1,5 +1,5 @@
 from pydantic import BaseModel
-from typing import Optional, List
+from typing import Any, Optional, List
 from datetime import datetime
 
 
@@ -9,12 +9,24 @@ class PermissionCreate(BaseModel):
     databases: List[str]  # 申请的数据库列表
     permission_type: str = "read"  # read, write, admin
     reason: Optional[str] = None
+    # 表级/列级范围。三种写法：
+    #   None                       库级（全表全列）
+    #   ["orders", "users"]        这些表全列
+    #   {"orders": ["id","amt"]}   逐表列清单
+    # 用 Any 而不是 Union：Pydantic v2 的 Union 会按顺序尝试，
+    # 数组写法可能被误判成 dict 派生的类型，报错信息也难读。
+    table_scope: Optional[Any] = None
 
 
 class PermissionUpdate(BaseModel):
-    """权限审批"""
+    """权限审批
+
+    `table_scope` 可选：审批人可以借这一步把范围收紧（例如申请人要了整库、
+    只批两张表）。不传则沿用申请单。
+    """
     status: str  # approved, rejected
     reject_reason: Optional[str] = None
+    table_scope: Optional[Any] = None
 
 
 class PermissionResponse(BaseModel):
@@ -24,6 +36,9 @@ class PermissionResponse(BaseModel):
     instance_id: int
     databases: str  # JSON string
     permission_type: str
+    # 表级/列级范围（JSON 字符串）。前端自行解析：保持原样透出，
+    # 免得接口层替调用方决定"空对象算不算授权"这种语义。
+    table_scope: Optional[str] = None
     reason: Optional[str] = None
     status: str
     approved_by: Optional[int] = None
@@ -47,6 +62,7 @@ class UserAccessResponse(BaseModel):
     instance_id: int
     databases: str  # JSON string
     permission_type: str
+    table_scope: Optional[str] = None
     granted_by: int
     granted_at: datetime
     expires_at: Optional[datetime] = None

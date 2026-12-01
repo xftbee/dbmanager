@@ -1,11 +1,12 @@
-"""访问控制回归（Step 31）：环境分级 / 多级审批 / API Token / SSO
+"""访问控制回归（Step 31）：环境分级 / 多级审批 / API Token / SSO / 表列权限
 
-分四层：
+分五层：
 
     A. 纯函数     环境归一化、审批级数矩阵、计划构造、读写判定
     B. 审批引擎   模板匹配、施工单、会签/或签推进、驳回终止、快照隔离
     C. Token      哈希存储、校验、吊销、过期、scope 约束
     D. SSO        LDAP 空密码拒绝与 bind 流程、OIDC id_token 验签与各类拒绝
+    E. 表/列权限  SQL 引用提取、范围判定、归一化、授权合并与审批收紧
 
 D 层的 LDAP 用 monkeypatch 替换 `ldap3.Connection` —— 测的是「我们的判定逻辑」
 （空密码必须拒、匹配到多条要报错），不是 ldap3 自身的协议实现。
@@ -809,6 +810,214 @@ async def test_env_gate() -> None:
 
 
 # ══ 主入口 ═════════════════════════════════════════════════════════════
+# ══ E. 表级 / 列级权限 ═════════════════════════════════════════════════
+
+def test_scope_extract() -> None:
+    """SQL 引用提取：认不出来的必须明说认不出来，不能假装没问题。"""
+    from services import sql_scope as q
+
+    print("\n── E1. 引用提取 ──")
+
+    r = q.extract("SELECT id, name FROM orders WHERE id=1")
+    eq("普通查询抽出表", r.tables, {"orders"})
+    eq("普通查询抽出列", r.columns, {"id", "name"})
+    check("普通查询不算 star", not r.has_star)
+    check("普通查询可解析", not r.unparsed, r.reason)
+
+    r = q.extract("SELECT * FROM orders")
+    check("星号被标记", r.has_star)
+
+    r = q.extract("SELECT count(*) FROM orders")
+    check("count(*) 记 star", r.has_star)
+    eq("count 不被当列名", r.columns, set())
+
+    r = q.extract("SELECT count(id) FROM orders")
+    eq("count(id) 抽出 id", r.columns, {"id"})
+    check("count(id) 不记 star", not r.has_star)
+
+    r = q.extract("SELECT upper(name) AS n FROM users")
+    eq("函数内列被抽出、别名不算列", r.columns, {"name"})
+
+    r = q.extract("SELECT o.id, o.amount FROM orders o JOIN users u ON u.id=o.uid")
+    eq("JOIN 两表都被抽出", r.tables, {"orders", "users"})
+
+    r = q.extract("SELECT id, name FROM orders, users")
+    eq("逗号连表被抽出", r.tables, {"orders", "users"})
+
+    r = q.extract("INSERT INTO orders (id, amount) VALUES (1,2)")
+    eq("INSERT 抽出表", r.tables, {"orders"})
+    eq("INSERT 抽出列", r.columns, {"id", "amount"})
+
+    r = q.extract("INSERT INTO orders VALUES (1,2)")
+    check("INSERT 无列清单记 star（影响所有列）", r.has_star)
+
+    r = q.extract("UPDATE orders SET amount=1 WHERE id=2")
+    eq("UPDATE 抽出 SET 列", r.columns, {"amount"})
+
+    r = q.extract("DELETE FROM orders WHERE id=1")
+    eq("DELETE 抽出表", r.tables, {"orders"})
+
+    # 注释与字面量：最容易造出"幽灵表"的地方
+    r = q.extract("SELECT id FROM orders WHERE note = 'from secret'")
+    eq("字符串里的 from 不算表", r.tables, {"orders"})
+    r = q.extract("-- from ghost\nSELECT id FROM orders")
+    eq("行注释里的 from 不算表", r.tables, {"orders"})
+    r = q.extract("/* from ghost */ SELECT id FROM orders")
+    eq("块注释里的 from 不算表", r.tables, {"orders"})
+
+    # 认不出来的：必须 unparsed，调用方据此拒绝
+    r = q.extract("WITH t AS (SELECT 1) SELECT * FROM t")
+    check("CTE 标为不可解析", r.unparsed, r.reason)
+    r = q.extract("SELECT 1 UNION SELECT 2")
+    check("UNION 标为不可解析", r.unparsed, r.reason)
+
+    r = q.extract("SELECT db.orders.id FROM db.orders")
+    check("三段式列名标为不可解析（宁严不松）", r.unparsed, r.reason)
+
+
+def test_scope_decision() -> None:
+    from services import sql_scope as q
+
+    print("\n── E2. 范围判定 ──")
+
+    scope = {"orders": ["id", "amount"], "users": "*"}
+
+    def allows(sql: str, sc=scope) -> bool:
+        return q.check_scope(sc, q.extract(sql)).allowed
+
+    check("库级授权（None）全放行", q.check_scope(None, q.extract("SELECT * FROM any")).allowed)
+    check("空授权拒绝一切表", not q.check_scope({}, q.extract("SELECT id FROM orders")).allowed)
+    check("授权列内放行", allows("SELECT id FROM orders"))
+    check("授权列内多列放行", allows("SELECT id, amount FROM orders"))
+    check("越权列拒绝", not allows("SELECT id, secret FROM orders"))
+    check("`SELECT *` 在列级授权下拒绝", not allows("SELECT * FROM orders"))
+    check("全列表授权时 star 放行",
+          allows("SELECT * FROM users"),
+          q.check_scope(scope, q.extract("SELECT * FROM users")).reason)
+    check("未授权表拒绝", not allows("SELECT id FROM payments"))
+    check("多表联查遇列级限制时拒绝", not allows("SELECT o.id FROM orders o JOIN users u ON u.id=o.uid"))
+    check("UPDATE 越权列拒绝", not allows("UPDATE orders SET secret=1"))
+    check("DDL 在表级授权下拒绝", not allows("DROP TABLE orders"))
+    check("CTE 在表级授权下拒绝", not allows("WITH t AS (SELECT 1) SELECT * FROM t"))
+    check("不碰表的语句放行", allows("SELECT 1"))
+
+    # 提示语要指明差哪一列，否则用户只能靠猜
+    d = q.check_scope(scope, q.extract("SELECT id, secret FROM orders"))
+    check("拒绝原因点名越权列", "secret" in d.reason, d.reason)
+    d = q.check_scope(scope, q.extract("SELECT * FROM orders"))
+    check("星号拒绝原因说明为什么", "SELECT *" in d.reason or "*" in d.reason, d.reason)
+
+
+def test_scope_normalize() -> None:
+    from services import sql_scope as q
+
+    print("\n── E3. 范围归一化 ──")
+
+    eq("数组写法 → 全列", q.normalize_scope(["Orders", "users"]),
+       {"orders": "*", "users": "*"})
+    eq("对象写法 → 逐表列清单", q.normalize_scope({"t": ["A", "b"]}), {"t": ["a", "b"]})
+    eq("列给 * → 全列", q.normalize_scope({"t": "*"}), {"t": "*"})
+    eq("None → None（库级）", q.normalize_scope(None), None)
+
+    for bad, label in [
+        ({"t": 123}, "列清单类型非法"),
+        ({"t": []}, "列清单为空"),
+        ({"": ["a"]}, "表名为空"),
+        ("orders", "scope 是个字符串"),
+    ]:
+        try:
+            q.normalize_scope(bad)
+            check(f"{label} 应报错", False, repr(bad))
+        except ValueError:
+            check(f"{label} 报错而不是静默放行", True)
+
+
+async def test_scope_db() -> None:
+    """DB 层：授权合并、坏数据兜底、审批复制范围。"""
+    from services import permission_service as ps
+    from models.permission import UserInstanceAccess, InstancePermission
+
+    print("\n── E4. 授权落库与合并 ──")
+
+    async with AsyncSessionLocal() as db:
+        u = User(username=f"{TAG}scope", email=f"{TAG}scope@example.com",
+                 hashed_password="x", role="user")
+        db.add(u)
+        await db.commit()
+        await db.refresh(u)
+        # instance_id 有外键，必须用真实实例；数据隔离靠新建用户，
+        # 清理时按 user_id 删，不会碰到别人的授权
+        inst_id = (await db.execute(select(DbInstance.id).limit(1))).scalar_one()
+
+        eq("无授权 → 空范围（拒绝一切表）",
+           await ps.PermissionService.get_effective_scope(db, u.id, inst_id, "db1"), {})
+
+        db.add(UserInstanceAccess(
+            user_id=u.id, instance_id=inst_id, databases=json.dumps(["db1"]),
+            permission_type="read", table_scope=json.dumps({"orders": ["id"]}),
+            granted_by=u.id))
+        await db.commit()
+        eq("单条表级授权",
+           await ps.PermissionService.get_effective_scope(db, u.id, inst_id, "db1"),
+           {"orders": ["id"]})
+
+        # 另一条授权 → 取并集（权限是累加的）
+        db.add(UserInstanceAccess(
+            user_id=u.id, instance_id=inst_id, databases=json.dumps(["db1"]),
+            permission_type="read", table_scope=json.dumps({"orders": ["amount"], "users": "*"}),
+            granted_by=u.id))
+        await db.commit()
+        merged = await ps.PermissionService.get_effective_scope(db, u.id, inst_id, "db1")
+        eq("多条授权取并集（列合并）", merged["orders"], ["amount", "id"])
+        eq("多条授权取并集（新增表）", merged["users"], "*")
+
+        # 补一条库级授权 → 整体退化为"不限"
+        db.add(UserInstanceAccess(
+            user_id=u.id, instance_id=inst_id, databases=json.dumps(["db1"]),
+            permission_type="read", table_scope=None, granted_by=u.id))
+        await db.commit()
+        eq("存在库级授权即视为不限",
+           await ps.PermissionService.get_effective_scope(db, u.id, inst_id, "db1"), None)
+
+        # 坏数据不能变成"全放行"
+        eq("scope 存坏 → 空范围（收紧而非放开）",
+           ps.PermissionService.parse_scope("{not json"), {})
+
+        # 审批时把范围收紧
+        perm = InstancePermission(
+            user_id=u.id, instance_id=inst_id, databases=json.dumps(["db2"]),
+            permission_type="read", reason="t", status="pending",
+            table_scope=json.dumps({"orders": "*"}))
+        db.add(perm)
+        await db.commit()
+        await db.refresh(perm)
+
+        from schemas.permission import PermissionUpdate
+        await ps.PermissionService.approve_permission(
+            db, perm.id, u.id,
+            PermissionUpdate(status="approved", table_scope={"orders": ["id"]}))
+        await db.commit()
+
+        access = (await db.execute(
+            select(UserInstanceAccess).where(
+                UserInstanceAccess.from_permission_id == perm.id)
+        )).scalar_one()
+        eq("审批人可把范围收紧", json.loads(access.table_scope), {"orders": ["id"]})
+
+        # 端到端：走 service 判定
+        d = await ps.PermissionService.check_sql_scope(db, u.id, inst_id, "db2", "SELECT id FROM orders")
+        check("service 层：授权列可跑", d.allowed, d.reason)
+        d = await ps.PermissionService.check_sql_scope(db, u.id, inst_id, "db2", "SELECT secret FROM orders")
+        check("service 层：越权列被拒", not d.allowed, d.reason)
+
+        # 清理
+        await db.execute(delete(UserInstanceAccess).where(UserInstanceAccess.user_id == u.id))
+        await db.execute(delete(InstancePermission).where(InstancePermission.user_id == u.id))
+        await db.execute(delete(User).where(User.id == u.id))
+        await db.commit()
+        check("临时数据已清理", True)
+
+
 async def main() -> int:
     print("── A. 纯函数 ──")
     test_env_normalize()
@@ -841,6 +1050,18 @@ async def main() -> int:
         await test_env_gate()
     except Exception as e:  # noqa: BLE001
         check("环境门禁", False, f"{type(e).__name__}: {e}"[:300])
+
+    print("\n── E. 表级 / 列级权限 ──")
+    try:
+        test_scope_extract()
+        test_scope_decision()
+        test_scope_normalize()
+    except Exception as e:  # noqa: BLE001
+        check("范围纯函数", False, f"{type(e).__name__}: {e}"[:300])
+    try:
+        await test_scope_db()
+    except Exception as e:  # noqa: BLE001
+        check("范围落库", False, f"{type(e).__name__}: {e}"[:300])
 
     ok = sum(1 for _, r in results if r)
     try:

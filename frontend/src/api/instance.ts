@@ -142,6 +142,12 @@ export interface PermissionApply {
   databases: string[]
   permission_type: 'read' | 'write' | 'admin'
   reason?: string
+  /**
+   * 表级/列级范围。不传 = 整库（全表全列）。
+   *   { orders: '*' }                 仅 orders 全列
+   *   { orders: ['id', 'amount'] }    仅这两列
+   */
+  table_scope?: Record<string, string | string[]> | null
 }
 
 export interface Permission {
@@ -150,6 +156,8 @@ export interface Permission {
   instance_id: number
   databases: string
   permission_type: string
+  /** 表级/列级范围（JSON 字符串，null = 整库） */
+  table_scope?: string | null
   reason?: string
   status: 'pending' | 'approved' | 'rejected'
   approved_by?: number
@@ -167,6 +175,8 @@ export interface UserAccess {
   instance_id: number
   databases: string
   permission_type: string
+  /** 表级/列级范围（JSON 字符串，null = 整库） */
+  table_scope?: string | null
   granted_by: number
   granted_at: string
   expires_at?: string
