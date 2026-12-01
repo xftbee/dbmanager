@@ -34,6 +34,11 @@ const router = createRouter({
         { path: 'knowledge', name: 'Knowledge', component: () => import('../views/knowledge/KnowledgeView.vue') },
         // 第一阶段：安全管控
         { path: 'workflow', name: 'Workflow', component: () => import('../views/workflow/WorkflowView.vue') },
+        // 审批策略（多级审批模板与路由预览）
+        { path: 'approval-policy', name: 'ApprovalPolicy', component: () => import('../views/approval/ApprovalPolicyView.vue') },
+        // SSO 与 API Token
+        { path: 'sso', name: 'Sso', component: () => import('../views/users/SsoView.vue') },
+        { path: 'tokens', name: 'Tokens', component: () => import('../views/users/TokensView.vue') },
         { path: 'changes', name: 'Changes', component: () => import('../views/ops/ChangeTimelineView.vue') },
         { path: 'masking', name: 'Masking', component: () => import('../views/masking/MaskingRulesView.vue') },
         { path: 'sensitive-data', name: 'SensitiveData', component: () => import('../views/masking/SensitiveDataDiscoveryView.vue') },

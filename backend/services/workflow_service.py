@@ -96,12 +96,16 @@ class WorkflowService:
         查询拿 db_type —— 提工单不是热路径，多一次查询换判定准确是值得的。
         """
         db_type = None
+        env = None
         try:
             from models.instance import DbInstance
             inst = (await db.execute(
                 select(DbInstance).where(DbInstance.id == body.instance_id)
             )).scalar_one_or_none()
             db_type = getattr(inst, "db_type", None)
+            # 环境是审批级数的判据之一，必须在施工单时一起取到并快照进工单。
+            # 取不到时留 None，approval_service 会按 prod 处理（见 access_policy）。
+            env = getattr(inst, "env", None)
         except Exception:  # pragma: no cover - 取不到就退化为不限库类型
             db_type = None
 
@@ -117,9 +121,22 @@ class WorkflowService:
             estimated_affected_rows=estimated_rows,
             status="PENDING",
             applicant_id=applicant_id,
+            env=env,
         )
         db.add(wf)
         await db.flush()
+
+        # 施工单这一刻生成审批链（级数 = max(风险级数, 环境最低级数)）。
+        # 失败不阻断建单：宁可让工单落在「无审批链」状态由管理员手工补，
+        # 也不能因为审批模板配错就让人无法提交变更 —— 那会直接把变更逼到系统外。
+        try:
+            from services import approval_service
+            await approval_service.build_approval_plan(
+                db, wf, env=env, risk=analysis["risk_level"])
+        except Exception as e:  # pragma: no cover
+            from core.logger import logger
+            logger.warning(f"工单 #{wf.id} 审批链生成失败，需人工介入：{e}")
+
         return wf
 
     @staticmethod
@@ -135,10 +152,34 @@ class WorkflowService:
         status: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
+        only_pending_mine: bool = False,
     ) -> Dict[str, Any]:
+        """工单列表。
+
+        非管理员的可见范围从「只看自己提的」放宽为「自己提的 + 需要我签的」。
+        多级审批上线后，审批人可能不是管理员，若仍按申请人过滤，他会**看不到
+        自己该签的工单** —— 工单停在 PENDING 而审批人说「我这儿没有待办」，
+        这类现象极难归因（当年单级审批只让 admin 签，所以没暴露）。
+        """
+        from models.access import WorkflowApproval
+
         q = select(SqlWorkflow)
         if not is_admin:
-            q = q.where(SqlWorkflow.applicant_id == user_id)
+            mine = select(WorkflowApproval.workflow_id).where(
+                WorkflowApproval.approver_id == user_id,
+                WorkflowApproval.status == "pending",
+            )
+            q = q.where(
+                (SqlWorkflow.applicant_id == user_id)
+                | (SqlWorkflow.id.in_(mine))
+            )
+        if only_pending_mine:
+            mine = select(WorkflowApproval.workflow_id).where(
+                WorkflowApproval.approver_id == user_id,
+                WorkflowApproval.status == "pending",
+            )
+            q = q.where(SqlWorkflow.id.in_(mine),
+                        SqlWorkflow.status.in_(["PENDING", "APPROVED"]))
         if status:
             q = q.where(SqlWorkflow.status == status)
         q = q.order_by(SqlWorkflow.created_at.desc())
@@ -160,10 +201,30 @@ class WorkflowService:
         action: str,  # "approve" | "reject"
         comment: Optional[str] = None,
     ) -> SqlWorkflow:
-        """审批工单"""
+        """审批工单。
+
+        按 `total_levels` 分流：>0 走多级引擎（会签/或签/逐级推进），
+        =0 是 2026-12-01 之前建的工单，保持单级逻辑不动 ——
+        回填历史工单的审批链需要人工判断「当年谁该签」，程序猜不出来。
+        """
         wf = await WorkflowService.get_workflow(db, workflow_id)
         if not wf:
             raise ValueError("工单不存在")
+
+        if wf.total_levels:
+            from models.user import User
+            from services import approval_service
+            user = (await db.execute(
+                select(User).where(User.id == approver_id)
+            )).scalar_one_or_none()
+            if user is None:
+                raise ValueError("审批人不存在")
+            if wf.status not in ("PENDING", "APPROVED"):
+                raise ValueError(f"工单状态为 {wf.status}，无法审批")
+            await approval_service.decide(db, wf, user, action, comment)
+            await db.flush()
+            return wf
+
         if wf.status != "PENDING":
             raise ValueError(f"工单状态为 {wf.status}，无法审批")
         wf.approver_id = approver_id

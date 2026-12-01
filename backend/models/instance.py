@@ -20,6 +20,12 @@ class DbInstance(Base):
     group_name = Column(String(50), nullable=True)
     limit = Column(Integer, default=200)  # 默认返回记录数
     is_favorite = Column(Boolean, default=False)
+
+    # 环境分级：dev / test / staging / prod
+    # 定位是「变更管控的判据」而不是展示标签 —— 同一个 DROP，在 dev 上一条命令就过，
+    # 在 prod 上必须先走工单且审批级数更高。默认 dev 而不是 prod：新注册的实例
+    # 多半是试验库，误判成 prod 会让所有人以为系统在拦他，反而诱发绕过。
+    env = Column(String(20), default="dev", nullable=False, index=True)
     
     # 元数据状态
     metadata_loaded = Column(Boolean, default=False)

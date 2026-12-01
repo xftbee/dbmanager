@@ -184,7 +184,7 @@ import { useRoute, useRouter } from 'vue-router'
 import {
   Database, Terminal, Table2, Download, Upload, ClipboardList, Users, Server, Shield,
   ChevronDown, LogOut, UserCog, Activity, BookOpen, Wrench, ClipboardCheck, EyeOff, Clock, GitFork,
-  Sparkles, Lightbulb, ScanSearch, HardDrive, MoreHorizontal, Stethoscope, ShieldCheck, FileText, Gauge, BookMarked, Siren, CheckCircle2, ListTree, GitCompare, FileSpreadsheet, ShieldAlert, History, ArrowLeftRight
+  Sparkles, Lightbulb, ScanSearch, HardDrive, MoreHorizontal, Stethoscope, ShieldCheck, FileText, Gauge, BookMarked, Siren, CheckCircle2, ListTree, GitCompare, FileSpreadsheet, ShieldAlert, History, ArrowLeftRight, KeyRound, KeySquare
 } from 'lucide-vue-next'
 import { useAuthStore } from '../../stores/auth'
 import { useConnectionStore } from '../../stores/connections'
@@ -220,6 +220,9 @@ const moreNavItemsGroup1 = computed(() => [
   { path: '/schema-diff', label: '表结构对比', icon: GitCompare },
   { path: '/data-dictionary', label: '数据字典', icon: FileSpreadsheet },
   { path: '/sql-rules', label: 'SQL 审核规则', icon: ShieldAlert },
+  { path: '/approval-policy', label: '审批策略', icon: ShieldCheck },
+  { path: '/sso', label: '单点登录', icon: KeyRound },
+  { path: '/tokens', label: 'API Token', icon: KeySquare },
 ])
 
 // 更多菜单 - 智能与优化

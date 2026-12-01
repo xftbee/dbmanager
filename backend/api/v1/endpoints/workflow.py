@@ -5,6 +5,7 @@ from typing import Optional
 from db.database import get_db
 from schemas.workflow import WorkflowCreate, WorkflowApprove, WorkflowResponse, WorkflowListResponse
 from services.workflow_service import WorkflowService
+from services.audit_service import AuditService
 from core.security import get_current_user
 from models.user import User
 
@@ -75,6 +76,57 @@ async def list_workflows(
     return {"total": result["total"], "items": items}
 
 
+@router.get("/pending")
+async def my_pending(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """我的待办工单。
+
+    单独一个端点而不是复用列表的 `status=PENDING` 过滤：管理员看列表时
+    「PENDING」是全部在途工单，而这里只该有「轮到我签」的 —— 两者语义不同，
+    混在一个参数里会让管理员以为有一堆待办，逐个点进去发现不归他签。
+    """
+    result = await WorkflowService.list_workflows(
+        db, current_user.id, False, None, page, page_size, only_pending_mine=True
+    )
+    items = [await _build_response(db, wf) for wf in result["items"]]
+    return {"total": result["total"], "items": items}
+
+
+@router.get("/{workflow_id}/chain")
+async def get_chain(
+    workflow_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """工单审批链：按级聚合的审批人与结论。"""
+    wf = await WorkflowService.get_workflow(db, workflow_id)
+    if not wf:
+        raise HTTPException(status_code=404, detail="工单不存在")
+
+    from services import approval_service
+    can_view = current_user.role == "admin" or wf.applicant_id == current_user.id
+    if not can_view:
+        # 待办人也要能看，否则点进详情看不到自己该签哪一级
+        mine = await approval_service.pending_for_user(db, current_user.id)
+        if workflow_id not in mine:
+            raise HTTPException(status_code=403, detail="无权查看此工单")
+
+    return {
+        "workflow_id": wf.id,
+        "status": wf.status,
+        "current_level": wf.current_level or 1,
+        "total_levels": wf.total_levels or 0,
+        "env": wf.env,
+        "template_id": wf.template_id,
+        "approval_plan": approval_service._loads(wf.approval_plan, []),
+        "levels": await approval_service.chain_of(db, workflow_id),
+    }
+
+
 @router.get("/{workflow_id}", response_model=WorkflowResponse)
 async def get_workflow(
     workflow_id: int,
@@ -85,9 +137,12 @@ async def get_workflow(
     wf = await WorkflowService.get_workflow(db, workflow_id)
     if not wf:
         raise HTTPException(status_code=404, detail="工单不存在")
-    # 非管理员只能看自己的工单
+    # 管理员 / 申请人 / 待办人可看
     if current_user.role != "admin" and wf.applicant_id != current_user.id:
-        raise HTTPException(status_code=403, detail="无权查看此工单")
+        from services import approval_service
+        mine = await approval_service.pending_for_user(db, current_user.id)
+        if workflow_id not in mine:
+            raise HTTPException(status_code=403, detail="无权查看此工单")
     return await _build_response(db, wf)
 
 
@@ -98,25 +153,44 @@ async def approve_workflow(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """审批工单（仅管理员，P1 修复：禁止自审批）"""
-    if current_user.role != "admin":
-        raise HTTPException(status_code=403, detail="需要管理员权限")
+    """审批工单。
+
+    权限口径按工单类型分流：
+
+    - **多级工单**（`total_levels > 0`）：不要求 admin。审批人是模板指定的，
+      可能是一个业务负责人而不是管理员 —— 硬性要求 admin 会让「按业务线指定
+      审批人」这件事根本无法落地。取而代之的是引擎侧的强校验：只有出现在
+      **当前级待办名单**里的人才能表态，且必须还有 pending 待办。
+    - **老单级工单**：维持仅管理员，且禁止自审批（历史行为不变）。
+    """
     if body.action not in ("approve", "reject"):
         raise HTTPException(status_code=400, detail="action 必须是 approve 或 reject")
 
-    # P1 修复：检查是否审批自己的工单
     wf = await WorkflowService.get_workflow(db, workflow_id)
     if not wf:
         raise HTTPException(status_code=404, detail="工单不存在")
-    if wf.applicant_id == current_user.id:
-        raise HTTPException(status_code=400, detail="不能审批自己提交的工单")
+
+    if not wf.total_levels:
+        if current_user.role != "admin":
+            raise HTTPException(status_code=403, detail="需要管理员权限")
+        if wf.applicant_id == current_user.id:
+            raise HTTPException(status_code=400, detail="不能审批自己提交的工单")
 
     try:
         wf = await WorkflowService.approve_workflow(
             db, workflow_id, current_user.id, body.action, body.comment
         )
         await db.commit()
-        return {"message": "操作成功", "status": wf.status}
+        await AuditService.log_action(
+            db=db,
+            user_id=current_user.id, username=current_user.username,
+            action_type="workflow_approve" if body.action == "approve" else "workflow_reject",
+            status="success",
+            detail=f"工单 #{workflow_id} {body.action}，"
+                   f"当前状态 {wf.status}，级次 {wf.current_level}/{wf.total_levels or 1}",
+        )
+        return {"message": "操作成功", "status": wf.status,
+                "current_level": wf.current_level, "total_levels": wf.total_levels}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -184,6 +258,10 @@ async def _build_response(db: AsyncSession, wf: any) -> WorkflowResponse:
         approve_comment=wf.approve_comment,
         executed_at=wf.executed_at,
         execution_result=wf.execution_result,
+        env=getattr(wf, "env", None),
+        current_level=getattr(wf, "current_level", None),
+        total_levels=getattr(wf, "total_levels", None),
+        template_id=getattr(wf, "template_id", None),
         created_at=wf.created_at,
         updated_at=wf.updated_at,
     )

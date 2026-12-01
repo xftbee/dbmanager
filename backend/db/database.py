@@ -40,6 +40,85 @@ async def get_db():
 async def init_db():
     from models import (user, connection, instance, permission, audit_log, query_favorite,
                         slow_query, knowledge, workflow, masking_rule, alert, ai, change,
-                        topology, slo, case, triage, verification, sql_rule, switchover)
+                        topology, slo, case, triage, verification, sql_rule, switchover,
+                        access)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await _apply_light_migrations(conn)
+
+
+# ── 轻量迁移 ────────────────────────────────────────────────────────────
+# `create_all` 只建**缺失的表**，不会给已有表补列。模型加了字段而库里没有，
+# 启动不报错、第一次查询才炸 `Unknown column` —— 这是最难定位的一类事故
+# （服务看着起来了，一用就 500）。所以这里显式对老库做 ADD/MODIFY。
+#
+# 口径：只做「加列」与「放宽可空」，不做删列改名 —— 后者需要人工判断数据去留，
+# 交给 alembic 或 DBA，不能由启动流程擅自决定。
+_ADD_COLUMNS = [
+    # (表, 列, 列定义)
+    ("db_instances", "env", "VARCHAR(20) NOT NULL DEFAULT 'dev'"),
+    ("users", "auth_source", "VARCHAR(20) NOT NULL DEFAULT 'local'"),
+    ("users", "external_id", "VARCHAR(200) NULL"),
+    ("users", "sso_provider_id", "INT NULL"),
+    ("sql_workflows", "approval_plan", "TEXT NULL"),
+    ("sql_workflows", "current_level", "INT DEFAULT 1"),
+    ("sql_workflows", "total_levels", "INT DEFAULT 0"),
+    ("sql_workflows", "template_id", "INT NULL"),
+    ("sql_workflows", "env", "VARCHAR(20) NULL"),
+]
+
+# 放宽可空：SSO 用户没有本地密码
+_LOOSEN_NULLABLE = [
+    ("users", "hashed_password", "VARCHAR(200) NULL"),
+]
+
+_ADD_INDEXES = [
+    ("db_instances", "ix_db_instances_env", "env"),
+    ("users", "ix_users_external_id", "external_id"),
+]
+
+
+async def _apply_light_migrations(conn):
+    from sqlalchemy import inspect, text
+    from core.logger import logger
+
+    def _run(sync_conn):
+        insp = inspect(sync_conn)
+        tables = set(insp.get_table_names())
+
+        for table, column, ddl in _ADD_COLUMNS:
+            if table not in tables:
+                continue
+            cols = {c["name"] for c in insp.get_columns(table)}
+            if column in cols:
+                continue
+            sync_conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
+            logger.info(f"🔧 迁移：{table}.{column} 已补列")
+
+        for table, column, ddl in _LOOSEN_NULLABLE:
+            if table not in tables:
+                continue
+            cols = {c["name"]: c for c in insp.get_columns(table)}
+            info = cols.get(column)
+            if info is None or info.get("nullable", True):
+                continue
+            # SQLite 不支持 MODIFY COLUMN，且测试库不会跑到这里，直接跳过即可
+            if sync_conn.dialect.name != "mysql":
+                continue
+            sync_conn.execute(text(f"ALTER TABLE {table} MODIFY COLUMN {column} {ddl}"))
+            logger.info(f"🔧 迁移：{table}.{column} 已放宽为可空")
+
+        for table, index_name, column in _ADD_INDEXES:
+            if table not in tables:
+                continue
+            existing = {i["name"] for i in insp.get_indexes(table)}
+            if index_name in existing:
+                continue
+            cols = {c["name"] for c in insp.get_columns(table)}
+            if column not in cols:
+                continue
+            sync_conn.execute(text(
+                f"CREATE INDEX {index_name} ON {table} ({column})"))
+            logger.info(f"🔧 迁移：{table} 已补索引 {index_name}")
+
+    await conn.run_sync(_run)

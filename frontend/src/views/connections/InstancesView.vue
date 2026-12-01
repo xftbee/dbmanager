@@ -111,6 +111,11 @@
             <div class="flex items-center gap-2">
               <span class="text-text-primary font-semibold">{{ inst.name }}</span>
               <span class="tag text-xs" :class="`db-badge-${inst.db_type}`">{{ inst.db_type }}</span>
+              <!-- 环境徽章：生产用红色，是因为它意味着"写操作要走工单 + 多级审批"，
+                   不是普通标签。灰色化会让最该被注意到的信息变得最不显眼。 -->
+              <span class="px-2 py-0.5 rounded text-xs font-medium" :style="envBadgeStyle(inst.env)">
+                {{ envLabel(inst.env) }}
+              </span>
               <span v-if="inst.group_name" class="px-2 py-0.5 rounded text-xs bg-gray-700/50 text-gray-400">{{ inst.group_name }}</span>
               <span v-if="inst.metadata_loaded" class="px-2 py-0.5 rounded text-xs bg-emerald-500/20 text-emerald-400">已加载</span>
               <!-- 健康分徽章 -->
@@ -208,6 +213,26 @@ const instances = ref<Instance[]>([])
 const showAdd = ref(false)
 const editInst = ref<Instance | null>(null)
 const loadingMeta = ref<Record<number, boolean>>({})
+/**
+ * 环境徽章的配色。生产红、预发黄，是因为选中它们意味着"这个实例上的写操作
+ * 必须走工单且要更多人签字"，属于风险提示而不是分类标签。
+ */
+const ENV_META: Record<string, { label: string; color: string; bg: string; border: string }> = {
+  dev:     { label: '开发', color: '#8b949e', bg: 'rgba(139,148,158,0.15)', border: 'rgba(139,148,158,0.3)' },
+  test:    { label: '测试', color: '#39c5cf', bg: 'rgba(57,197,207,0.15)',  border: 'rgba(57,197,207,0.3)' },
+  staging: { label: '预发', color: '#d29922', bg: 'rgba(210,153,34,0.15)',  border: 'rgba(210,153,34,0.3)' },
+  prod:    { label: '生产', color: '#f85149', bg: 'rgba(248,81,73,0.15)',   border: 'rgba(248,81,73,0.3)' },
+}
+
+function envLabel(env?: string) {
+  return ENV_META[env || 'dev']?.label || '开发'
+}
+
+function envBadgeStyle(env?: string) {
+  const m = ENV_META[env || 'dev'] || ENV_META.dev
+  return `color:${m.color}; background:${m.bg}; border:1px solid ${m.border}`
+}
+
 const healthMap = ref<Record<number, InstanceHealth>>({})
 
 // ── 拓扑视图 ──────────────────────────────────────────────

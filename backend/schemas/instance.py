@@ -15,6 +15,7 @@ class InstanceCreate(BaseModel):
     color: str = "#1E90FF"
     group_name: Optional[str] = None
     limit: int = 200
+    env: str = "dev"          # dev / test / staging / prod，决定审批级数与是否必须走工单
     extra_options: Optional[Dict[str, Any]] = None
 
 
@@ -30,6 +31,7 @@ class InstanceUpdate(BaseModel):
     group_name: Optional[str] = None
     limit: Optional[int] = None
     is_favorite: Optional[bool] = None
+    env: Optional[str] = None
     extra_options: Optional[Dict[str, Any]] = None
 
 
@@ -46,6 +48,7 @@ class InstanceResponse(BaseModel):
     group_name: Optional[str] = None
     limit: int = 200
     is_favorite: bool
+    env: str = "dev"
     metadata_loaded: bool = False
     metadata_loaded_at: Optional[datetime] = None
     created_by: int

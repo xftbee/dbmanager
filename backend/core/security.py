@@ -90,7 +90,21 @@ async def get_current_user(
     db: AsyncSession = Depends(get_db)
 ):
     from services.user_service import UserService
+    from services import token_service
     token = credentials.credentials
+
+    # ── API Token 分支 ────────────────────────────────────────────────
+    # 走这里的是 CI/脚本/监控系统，没有会话概念，也就谈不上黑名单与刷新。
+    # 必须在 JWT 解析**之前**分流：token 不是 JWT，交给 decode_token 会抛
+    # `Not enough segments`，报出来的错误误导排查方向。
+    if token_service.looks_like_token(token):
+        user = await token_service.authenticate(db, token)
+        if user is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="API Token 无效、已过期或已吊销",
+            )
+        return user
 
     # P1 修复：检查 token 黑名单
     if is_token_blacklisted(token):

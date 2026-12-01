@@ -33,6 +33,11 @@ class WorkflowResponse(BaseModel):
     approve_comment: Optional[str]
     executed_at: Optional[datetime]
     execution_result: Optional[str]
+    # 多级审批（2026-12-01）：total_levels=0 表示 2026-12-01 之前的单级老工单
+    env: Optional[str] = None
+    current_level: Optional[int] = None
+    total_levels: Optional[int] = None
+    template_id: Optional[int] = None
     created_at: Optional[datetime]
     updated_at: Optional[datetime]
 

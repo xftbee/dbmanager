@@ -110,6 +110,22 @@
               class="input-field text-sm" />
           </div>
 
+          <!-- 环境（决定审批门槛，和分组放一起） -->
+          <div>
+            <label class="block text-[11px] font-semibold text-gray-500 uppercase tracking-wider mb-1.5">
+              环境
+              <span class="normal-case font-normal text-gray-600 ml-1">决定审批门槛</span>
+            </label>
+            <select v-model="form.env" class="input-field text-sm">
+              <option v-for="e in envOptions" :key="e.value" :value="e.value">
+                {{ e.label }}（{{ e.value }}）
+              </option>
+            </select>
+            <p class="text-[10px] text-gray-500 mt-1">
+              {{ envOptions.find(e => e.value === form.env)?.hint }}
+            </p>
+          </div>
+
           <!-- Group + Limit + Desc -->
           <div class="grid grid-cols-3 gap-2.5">
             <div>
@@ -184,7 +200,7 @@
 <script setup lang="ts">
 import { ref, computed, reactive, watch } from 'vue'
 import { X, Zap, Loader2, CheckCircle, AlertCircle } from 'lucide-vue-next'
-import { instanceApi, type Instance, type InstanceForm } from '../../api/instance'
+import { instanceApi, type Instance, type InstanceForm, type InstanceEnv } from '../../api/instance'
 
 const props = defineProps<{ instance?: Instance | null }>()
 const emit = defineEmits<{ close: []; saved: [] }>()
@@ -238,7 +254,19 @@ const form = reactive<InstanceForm>({
   color: props.instance?.color || '#1E90FF',
   group_name: props.instance?.group_name || '',
   limit: props.instance?.limit || 200,
+  env: (props.instance?.env || 'dev') as InstanceEnv,
 })
+
+/**
+ * 环境选项。文案刻意写清后果 —— 只写「生产」的话，用户不知道选它意味着
+ * 所有写操作都得走 3 级审批，最后会有人把生产标成开发来绕。
+ */
+const envOptions: { value: InstanceEnv; label: string; hint: string }[] = [
+  { value: 'dev',     label: '开发',  hint: '写操作可直接执行' },
+  { value: 'test',    label: '测试',  hint: '写操作可直接执行' },
+  { value: 'staging', label: '预发',  hint: '写操作必须走工单，最低 2 级审批' },
+  { value: 'prod',    label: '生产',  hint: '写操作必须走工单，最低 2 级审批' },
+]
 
 watch(() => form.db_type, (type) => {
   form.port = defaultPortMap[type] || 3306

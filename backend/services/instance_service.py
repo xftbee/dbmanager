@@ -20,6 +20,16 @@ class InstanceService:
         if data.extra_options:
             extra_opts = json.dumps(data.extra_options)
 
+        # 非法的环境值直接报错，不静默纠正。
+        # `access_policy.normalize_env` 会把未知值当作 prod 用于**判定**，
+        # 那是为了「拿不准就从严」；但写入时若也这么做，用户填了个 `prd` 会被
+        # 悄悄改成 prod，他以为自己标的是预发，实际每次变更都要三级审批 ——
+        # 这类「静默改写」比报错难查得多。
+        env = (getattr(data, "env", None) or "dev").strip().lower()
+        from core import access_policy as policy
+        if env not in policy.ENVS:
+            raise ValueError(f"env 必须是 {list(policy.ENVS)} 之一，收到 {env!r}")
+
         instance = DbInstance(
             name=data.name,
             db_type=data.db_type,
@@ -32,6 +42,7 @@ class InstanceService:
             color=data.color,
             group_name=data.group_name,
             limit=data.limit or 200,
+            env=env,
             created_by=user_id,
             extra_options=extra_opts,
         )
@@ -69,6 +80,12 @@ class InstanceService:
             update_data["password_encrypted"] = encrypt_password(update_data.pop("password"))
         if "extra_options" in update_data:
             update_data["extra_options"] = json.dumps(update_data["extra_options"])
+        if "env" in update_data:
+            env = str(update_data["env"]).strip().lower()
+            from core import access_policy as policy
+            if env not in policy.ENVS:
+                raise ValueError(f"env 必须是 {list(policy.ENVS)} 之一，收到 {env!r}")
+            update_data["env"] = env
         
         for key, value in update_data.items():
             setattr(instance, key, value)

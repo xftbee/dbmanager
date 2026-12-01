@@ -160,6 +160,26 @@ async def execute_query(
     if _is_write_command(body.sql, getattr(conn, "db_type", "")):
         await _guard_write_permission(db, current_user, conn, instance, body.database or conn.database)
 
+    # ── API Token 的 scope 约束（2026-12-01）─────────────────────────────
+    # 只在 token 认证时生效：JWT 请求的写权限已经由 `_guard_write_permission`
+    # 那套角色/实例授权管住了，这里再判一次会出现第三种结果，没人能解释清楚。
+    from services import token_service
+    if token_service.get_context(db) is not None:
+        if _is_write_command(body.sql, getattr(conn, "db_type", "")):
+            if not token_service.allows_write(db):
+                raise HTTPException(
+                    status_code=403,
+                    detail={"code": "TOKEN_READONLY",
+                            "message": "该 API Token 仅有读取范围，不能执行写操作"},
+                )
+        target_iid = getattr(instance, "id", None) if instance is not None else None
+        if not token_service.allowed_instance(db, target_iid):
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "TOKEN_INSTANCE_SCOPE",
+                        "message": "该 API Token 未被授权访问此实例"},
+            )
+
     client_ip = request.client.host if request.client else None
 
     # ── 高危SQL检测（规则可配，见 services/sql_rule_service.py）──────────
@@ -184,6 +204,35 @@ async def execute_query(
     # 命中但仍放行（warn / pass）的规则也计数：没有命中统计的规则库没人敢清理
     if sql_analysis.get("hits"):
         await bump_hits(db, sql_analysis["hits"])
+
+    # ── 环境门禁（2026-12-01）──────────────────────────────────────────
+    # staging / prod 上一切写操作必须走工单，不接受「我就在这儿执行一下」。
+    #
+    # 为什么连管理员也拦：留一个「管理员可以直连」的口子，实际使用中会退化成
+    # 所有紧急变更都走这个口子，而紧急时刻恰恰是最该有人复核的时刻。
+    # 真需要临时放开，把实例环境改成 dev —— 这个动作本身会进变更时间轴，
+    # 事后查得到是谁改的、什么时候改的。有痕的降级 > 无痕的例外。
+    #
+    # 工单执行路径（workflow_service.execute_workflow）不经过本端点是刻意的：
+    # 那里已经校验过 status == APPROVED，再套一层环境门禁会变成「工单审批
+    # 通过了但执行被自己拦住」的死循环。
+    if instance is not None:
+        from core import access_policy as policy
+        inst_env = getattr(instance, "env", None)
+        if (policy.require_workflow(inst_env)
+                and policy.is_write_sql(sql_analysis.get("sql_type"))):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "ENV_REQUIRE_WORKFLOW",
+                    "message": (f"该实例环境为「{policy.ENV_LABELS[policy.normalize_env(inst_env)]}」，"
+                                f"写操作必须提交工单审批后执行"),
+                    "env": policy.normalize_env(inst_env),
+                    "sql_type": sql_analysis.get("sql_type"),
+                    "risk_level": sql_analysis.get("risk_level"),
+                    "suggestion": "提交 SQL 工单，审批通过后由工单入口执行",
+                },
+            )
 
     try:
         start_time = time.time()

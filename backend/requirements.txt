@@ -34,5 +34,9 @@ psutil==6.1.1
 # Oracle 采集与查询（thin 模式，不需要 Instant Client；2.5.x 是最后支持 py3.8 的线）
 oracledb==2.5.1
 
+# SSO：LDAP 目录认证（OIDC 侧复用上面的 httpx + PyJWT，无额外依赖）
+# 在 sso_service 里是函数内惰性导入 —— 没配 LDAP provider 的部署即使装不上也能正常启动
+ldap3==2.9.1
+
 # 安全基线（2026-11-03 审计）：starlette>=0.49 / python-multipart>=0.0.18 / aiohttp>=3.10.11
 # 由 fastapi 传递安装，勿降级；pip install -r requirements.txt 后请核对 pip list

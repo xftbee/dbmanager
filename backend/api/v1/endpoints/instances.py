@@ -54,7 +54,10 @@ async def create_instance(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    return await InstanceService.create_instance(db, body, current_user.id)
+    try:
+        return await InstanceService.create_instance(db, body, current_user.id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.get("/with-databases", response_model=List[InstanceWithDatabases])
@@ -149,11 +152,16 @@ async def update_instance(
         raise HTTPException(status_code=404, detail="实例不存在")
     _check_instance_ownership(instance, current_user)
     # 变更前快照，用于 diff（密码不参与比较，也不进时间轴）
+    # env 必须在观测字段里：把 prod 改成 dev 等于把该实例的审批门槛从 3 级降到 1 级，
+    # 是治理里最典型的「降级绕过」路径，不留痕就查不出来是谁改的。
     _WATCH_FIELDS = ("name", "db_type", "host", "port", "database", "username",
-                     "group_name", "limit", "description")
+                     "group_name", "limit", "description", "env")
     before = {f: getattr(instance, f, None) for f in _WATCH_FIELDS}
 
-    updated = await InstanceService.update_instance(db, instance_id, body)
+    try:
+        updated = await InstanceService.update_instance(db, instance_id, body)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     # 必须先提交：change_events 有指向 db_instances 的外键，埋点用独立 session 写入时
     # 会对该实例行加共享锁，若本事务仍持有排他锁就会等锁直到超时
     await db.commit()

@@ -18,7 +18,11 @@ export interface InstanceForm {
   color: string
   group_name?: string
   limit?: number
+  /** 环境分级：决定审批级数与是否必须走工单 */
+  env?: InstanceEnv
 }
+
+export type InstanceEnv = 'dev' | 'test' | 'staging' | 'prod'
 
 export interface Instance {
   id: number
@@ -33,6 +37,7 @@ export interface Instance {
   color: string
   group_name?: string
   limit: number
+  env: InstanceEnv
   is_favorite: boolean
   metadata_loaded: boolean
   metadata_loaded_at?: string

@@ -36,6 +36,48 @@
             </div>
           </div>
 
+          <!-- 审批链（多级审批） -->
+          <div v-if="chain && chain.levels && chain.levels.length">
+            <div class="flex items-center gap-2 mb-2">
+              <p class="text-xs text-gray-400 font-medium">审批链</p>
+              <span class="text-[10px] px-1.5 rounded"
+                style="color:#39c5cf; background:rgba(57,197,207,0.12); border:1px solid rgba(57,197,207,0.25)">
+                第 {{ chain.current_level }} / {{ chain.total_levels }} 级
+              </span>
+              <span v-if="chain.env" class="text-[10px] px-1.5 rounded" :style="envBadge(chain.env)">
+                {{ envLabel(chain.env) }}
+              </span>
+              <span v-if="!chain.template_id" class="text-[10px] text-yellow-600">未匹配模板，按管理员兜底</span>
+            </div>
+            <div class="space-y-1.5">
+              <div v-for="lv in chain.levels" :key="lv.level"
+                class="rounded-lg px-3 py-2"
+                style="background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.06)">
+                <div class="flex items-center gap-2 flex-wrap">
+                  <span class="text-[11px] font-medium" :style="levelColor(lv)">第 {{ lv.level }} 级</span>
+                  <span class="text-[10px] px-1.5 rounded"
+                    :style="lv.mode === 'all'
+                      ? 'color:#a371f7; background:rgba(163,113,247,0.12)'
+                      : 'color:#39c5cf; background:rgba(57,197,207,0.12)'">
+                    {{ lv.mode === 'all' ? '会签（全员）' : '或签（任一）' }}
+                  </span>
+                  <span class="flex-1"></span>
+                  <span class="text-[10px]" :style="levelColor(lv)">
+                    {{ lv.status === 'approved' ? '已通过' : lv.status === 'rejected' ? '已驳回' : '待审批' }}
+                  </span>
+                </div>
+                <div class="mt-1 flex flex-wrap gap-x-3 gap-y-1">
+                  <span v-for="a in lv.approvers" :key="a.id" class="text-[11px] flex items-center gap-1">
+                    <span :style="approverDot(a.status)">●</span>
+                    <span class="text-gray-400">{{ a.approver_name }}</span>
+                    <span class="text-[10px] text-gray-600">{{ statusWord(a.status) }}</span>
+                    <span v-if="a.comment" class="text-[10px] text-gray-500">「{{ a.comment }}」</span>
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <!-- SQL Content -->
           <div>
             <p class="text-xs text-gray-400 mb-2 font-medium">SQL 内容</p>
@@ -129,6 +171,52 @@ const approveComment = ref('')
 const approving = ref(false)
 const executing = ref(false)
 
+const chain = ref<any>(null)
+
+/**
+ * 审批链按需加载：没有多级计划的工单（2026-12-01 之前建的）不会返回级别，
+ * 此时整块不渲染，保持原有单级展示。
+ */
+async function loadChain() {
+  if (!props.workflow?.total_levels) return
+  try {
+    chain.value = await workflowApi.chain(props.workflow.id) as any
+  } catch {
+    chain.value = null
+  }
+}
+loadChain()
+
+const ENV_META: Record<string, { label: string; color: string; bg: string }> = {
+  dev:     { label: '开发', color: '#8b949e', bg: 'rgba(139,148,158,0.15)' },
+  test:    { label: '测试', color: '#39c5cf', bg: 'rgba(57,197,207,0.15)' },
+  staging: { label: '预发', color: '#d29922', bg: 'rgba(210,153,34,0.15)' },
+  prod:    { label: '生产', color: '#f85149', bg: 'rgba(248,81,73,0.15)' },
+}
+
+function envLabel(env: string) { return ENV_META[env]?.label || env }
+function envBadge(env: string) {
+  const m = ENV_META[env] || ENV_META.dev
+  return `color:${m.color}; background:${m.bg}; border:1px solid ${m.color}55`
+}
+
+function levelColor(lv: any) {
+  if (lv.status === 'rejected') return 'color:#f85149'
+  if (lv.status === 'approved') return 'color:#3fb950'
+  return 'color:#d29922'
+}
+
+function approverDot(status: string) {
+  const c = status === 'approved' ? '#3fb950'
+    : status === 'rejected' ? '#f85149'
+    : status === 'skipped' ? '#484f58' : '#d29922'
+  return `color:${c}`
+}
+
+function statusWord(status: string) {
+  return { approved: '已同意', rejected: '已驳回', skipped: '已跳过', pending: '待处理' }[status] || status
+}
+
 const metaItems = computed(() => [
   { label: 'SQL 类型', value: props.workflow.sql_type || '-' },
   { label: '目标实例', value: `实例 #${props.workflow.instance_id}` },
@@ -136,6 +224,10 @@ const metaItems = computed(() => [
   { label: '预估影响行', value: props.workflow.estimated_affected_rows ?? '-' },
   { label: '申请人', value: props.workflow.applicant_name || props.workflow.applicant_id },
   { label: '审批人', value: props.workflow.approver_name || '-' },
+  { label: '环境', value: props.workflow.env ? envLabel(props.workflow.env) : '—' },
+  { label: '审批级次',
+    value: props.workflow.total_levels
+      ? `${props.workflow.current_level ?? 1} / ${props.workflow.total_levels}` : '单级' },
 ])
 
 async function approve(action: 'approve' | 'reject') {

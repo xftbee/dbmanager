@@ -26,6 +26,13 @@ export const workflowApi = {
 
   // 执行工单
   execute: (id: number) => http.post(`/workflow/${id}/execute`),
+
+  /** 审批链（按级聚合的审批人与结论） */
+  chain: (id: number) => http.get(`/workflow/${id}/chain`),
+
+  /** 我的待办 */
+  pending: (params?: { page?: number; page_size?: number }) =>
+    http.get('/workflow/pending', { params }),
 }
 
 export const maskingApi = {
