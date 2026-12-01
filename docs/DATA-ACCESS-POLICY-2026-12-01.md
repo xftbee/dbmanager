@@ -179,8 +179,8 @@ if missing: raise MaskingUnavailable(...)     # 该打的没打 → 整次失败
 
 ## 八、仍然没有的
 
-- **`WHERE` / `ORDER BY` 列不参与列判定**：`WHERE secret LIKE 'a%'` 仍是侧信道。
-  列控只约束「被读取并返回」的列。
+- **`WHERE` / `ORDER BY` 列已纳入列判定**（`IMPLICIT-COLUMN-2026-12-01.md`）：
+  `WHERE secret LIKE 'a%'` 这条侧信道已堵。剩余盲区是子查询与存储过程里的动态 SQL。
 - **多表 JOIN 直接拒绝**，不是逐表注入行过滤 —— 谓词归属在没有 schema 的情况下
   无法静态判定，宁严不松。
 - **脱敏匹配按列名**，不看库名（历史行为）：同名不同库的列会一起被打码。

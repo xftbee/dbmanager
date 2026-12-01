@@ -14,6 +14,8 @@
 - 语句类型：SELECT / INSERT / UPDATE / DELETE / 其他(DDL 等)
 - 表名：`FROM` / `JOIN` / `INTO` / `UPDATE` 之后，含逗号连接的多表
 - 列名：SELECT 列表、INSERT 列清单、UPDATE 的 SET 左侧
+- 隐式读列：`WHERE` / `ORDER BY` / `GROUP BY` / `HAVING` / `ON`、`SET` 右值。
+  这些列不进入结果集，但**能反推取值**，见 `_collect_filter_columns`
 - `*` / `t.*` 单独标记：列级授权下无法证明它没碰受限列
 
 不处理的（一律进 `unparsed`，宁严不松）：
@@ -147,7 +149,14 @@ class SqlRefs:
 
     kind: str = ""                       # select / insert / update / delete / other
     tables: Set[str] = field(default_factory=set)
+    #: 投影 / 写入目标列（结果集里真的会出现，或者会被改写）
     columns: Set[str] = field(default_factory=set)
+    #: 条件与排序里出现的列 → 出处子句（"WHERE" / "ORDER BY" …）。
+    #: 单独放一个字段是为了报错时能说清「是被 WHERE 拦下的」，
+    #: 否则用户看着 `SELECT id` 被拒只会觉得功能坏了。
+    filter_columns: Dict[str, str] = field(default_factory=dict)
+    #: SELECT 列表里定义的别名（ORDER BY 等子句引用别名时不算读列）
+    aliases: Set[str] = field(default_factory=set)
     has_star: bool = False               # 出现 * 或 t.*
     unparsed: bool = False
     reason: str = ""
@@ -160,7 +169,19 @@ class SqlRefs:
 #: 表达式里出现但不代表列的词
 _KEYWORDS = frozenset(
     "as distinct all case when then else end null true false and or not interval "
-    "is in like between desc asc from where cast".split()
+    "is in like between desc asc from where cast "
+    # 条件/排序子句里的常见记号。不排除的话 `WHERE a IS NOT NULL` 会把
+    # not / null 当成未授权列，正常查询被误拒，用户会以为功能是坏的。
+    "exists any some nulls first last regexp rlike div mod binary collate "
+    "escape separator unknown".split()
+)
+
+#: `INTERVAL 7 DAY` 这类时间字面量：单位不是列名，但它也不在 SQL 关键字表里，
+#: 不专门处理就会被当成未授权列（`WHERE t > NOW() - INTERVAL 7 DAY` 直接误拒）。
+_INTERVAL_LITERAL = re.compile(
+    r"\binterval\s+[^()]{0,30}?\b"
+    r"(?:microsecond|second|minute|hour|day|week|month|quarter|year)\b",
+    re.I,
 )
 
 
@@ -172,6 +193,7 @@ def _expr_columns(expr: str) -> Set[str]:
     在列级授权下会被误拒 —— 误拒比误放安全，但会让人觉得功能是坏的。
     """
     cols: Set[str] = set()
+    expr = _INTERVAL_LITERAL.sub(" ", expr)
     for m in re.finditer(_QUALIFIED, expr):
         if re.match(r"\s*\(", expr[m.end():]):
             continue                      # 函数名
@@ -182,6 +204,32 @@ def _expr_columns(expr: str) -> Set[str]:
     for m in re.finditer(rf"\bas\s+({_IDENT})", expr, re.I):
         cols.discard(_norm_ident(m.group(1)))
     return cols
+
+
+#: 裸别名的前一段以这些符号收尾，说明最后那个词是操作数而不是别名
+#: （`SELECT a + b` 里的 b 是列，`SELECT a b` 里的 b 才是别名）
+_BAD_ALIAS_TAIL = set("+-*/%(,<>=!|&^~")
+
+
+def _select_alias(item: str) -> str:
+    """取 SELECT 列表项的别名（`x AS n` / `x n`），没有则返回空串。
+
+    别名要单独记：`ORDER BY` / `GROUP BY` / `HAVING` 允许引用别名，
+    那几列已经在投影里判过了，重复计入就会把合法查询拒掉。
+    """
+    m = re.search(rf"\bas\s+({_IDENT})\s*$", item, re.I)
+    if m:
+        return _norm_ident(m.group(1))
+    m = re.match(rf"^(.+?)\s+({_IDENT})$", item, re.S)
+    if not m:
+        return ""
+    head = m.group(1).rstrip()
+    if not head or head[-1] in _BAD_ALIAS_TAIL or head.endswith("."):
+        return ""
+    # `SELECT DISTINCT a` / `SELECT ALL a` 的最后一段是列而不是别名
+    if _norm_ident(head) in _KEYWORDS:
+        return ""
+    return _norm_ident(m.group(2))
 
 
 def _extract_select(clean: str) -> SqlRefs:
@@ -211,14 +259,22 @@ def _extract_select(clean: str) -> SqlRefs:
         if s == "*" or s.endswith(".*"):
             refs.has_star = True
             continue
+        alias = _select_alias(s)
+        if alias:
+            refs.aliases.add(alias)
         # 函数调用：`count(*)` 记 star；其余从表达式里挑列
         if "(" in s:
             if re.search(r"\(\s*\*\s*\)", s):
                 refs.has_star = True
-            refs.columns |= _expr_columns(s)
+            cols = _expr_columns(s)
+            if alias:
+                cols.discard(alias)       # 裸别名（`upper(name) n`）不是列
+            refs.columns |= cols
             continue
-        # 去掉别名：`a AS x` / `a x`
-        token = re.split(r"\s+as\s+|\s+", s, maxsplit=1, flags=re.I)[0]
+        # 去掉别名：`a AS x` / `a x`；顺带剥掉前导 DISTINCT/ALL，
+        # 否则 `SELECT DISTINCT id` 会把 distinct 当成列名去判定。
+        body = re.sub(r"^(?:distinct|all)\s+", "", s, flags=re.I)
+        token = re.split(r"\s+as\s+|\s+", body, maxsplit=1, flags=re.I)[0]
         if re.fullmatch(_QUALIFIED, token):
             refs.columns.add(_norm_ident(token))
         else:
@@ -245,6 +301,47 @@ def _collect_tables(clean: str, refs: SqlRefs) -> None:
                 token = re.split(r"\s+", part.strip(), maxsplit=1)[0]
                 if re.fullmatch(_QUALIFIED, token):
                     refs.tables.add(_norm_ident(token))
+
+
+#: 条件/排序子句的起点
+_FILTER_CLAUSE = re.compile(r"\b(where|having|order\s+by|group\s+by|on)\b", re.I)
+#: 子句体的终止符：下一个子句或结构关键字
+_CLAUSE_END = re.compile(
+    r"\b(where|having|order\s+by|group\s+by|on|join|left|right|inner|outer"
+    r"|cross|natural|straight_join|using|limit|union|window|for\s+update"
+    r"|lock\s+in|select|from|set|values|into)\b|;",
+    re.I,
+)
+#: 这些子句允许引用 SELECT 别名，别名背后的列已在投影里判过
+_ALIAS_OK_CLAUSES = frozenset({"having", "group by", "order by"})
+
+
+def _collect_filter_columns(clean: str, refs: SqlRefs) -> None:
+    """收集 WHERE / ORDER BY / GROUP BY / HAVING / ON 里引用的列。
+
+    为什么这些列也要判：它们是**侧信道**。`WHERE phone LIKE '138%'` 一行
+    都不返回，也够逐位试出号码；`ORDER BY salary` 能把敏感列按大小排出来。
+    只判 SELECT 列表，等于「结果集里看不到，但你说什么它都答」。
+
+    别名例外是有意为之：MySQL/PG 允许 ORDER BY / GROUP BY / HAVING 引用
+    SELECT 别名，别名对应的列已经在投影里判过了。但 WHERE 不允许引用别名
+    （MySQL 会把它解析成真实列），所以 WHERE 里出现的一律按真实列算 ——
+    否则 `SELECT 1 AS phone FROM users WHERE phone = 'x'` 就绕过去了。
+    """
+    for m in _FILTER_CLAUSE.finditer(clean):
+        clause = " ".join(m.group(1).lower().split())
+        rest = clean[m.end():]
+        end = _CLAUSE_END.search(rest)
+        body = rest[: end.start()] if end else rest
+        if not body.strip():
+            continue
+        # `ON DUPLICATE KEY UPDATE` 是 INSERT 的冲突处理，不是 JOIN 条件
+        if clause == "on" and body.lstrip().lower().startswith("duplicate"):
+            continue
+        for col in _expr_columns(body):
+            if clause in _ALIAS_OK_CLAUSES and col in refs.aliases:
+                continue
+            refs.filter_columns.setdefault(col, clause.upper())
 
 
 def _extract_insert(clean: str) -> SqlRefs:
@@ -283,13 +380,17 @@ def _extract_update(clean: str) -> SqlRefs:
     end = _FROM_END.search(head)
     set_clause = head[: end.start()] if end else head
     for item in _split_top_level(set_clause):
-        left = item.split("=", 1)[0].strip()
+        left, _, right = item.partition("=")
+        left = left.strip()
         if re.fullmatch(_QUALIFIED, left):
             refs.columns.add(_norm_ident(left))
         else:
             refs.unparsed = True
             refs.reason = f"无法识别的 SET 目标：{left[:40]}"
             return refs
+        # `SET a = b` 读了 b：右值是隐式读列，跟 WHERE 同性质
+        for c in _expr_columns(right):
+            refs.filter_columns.setdefault(c, "SET")
     return refs
 
 
@@ -301,8 +402,9 @@ def _extract_delete(clean: str) -> SqlRefs:
         refs.reason = "无法识别的 DELETE 形态（可能是多表删除）"
         return refs
     refs.tables.add(_norm_ident(m.group(1)))
-    # WHERE 里的列不参与列级判定：能删到哪一行由行过滤负责，
-    # 列级授权关心的是「读了/写了哪些列」
+    # WHERE 里的列由 _collect_filter_columns 统一收：删除到哪一行归行过滤管，
+    # 但「用哪一列去挑行」本身是读操作 —— `DELETE ... WHERE phone LIKE '138%'`
+    # 就是拿删除影响的行数当探针。
     return refs
 
 
@@ -341,6 +443,7 @@ def extract(sql: str) -> SqlRefs:
 
     if not refs.unparsed:
         _collect_tables(clean, refs)
+        _collect_filter_columns(clean, refs)
     return refs
 
 
@@ -427,13 +530,20 @@ def check_scope(scope: Optional[Dict[str, object]], refs: SqlRefs) -> ScopeDecis
     table = next(iter(limited))
     allowed_cols = {str(c).lower() for c in limited[table]}
     extra = refs.columns - allowed_cols
-    if extra:
-        return ScopeDecision(
-            False,
-            f"没有列 {', '.join(sorted(extra))} 的授权（{table} 仅授权 "
-            f"{', '.join(sorted(allowed_cols))}）",
-            tables={table},
-        )
+    extra_cond = {c: src for c, src in refs.filter_columns.items()
+                  if c not in allowed_cols}
+    if extra or extra_cond:
+        # 分开点名：「投影里用了 secret」和「WHERE 里用了 phone」是两种错，
+        # 混成一句用户会照着改 SELECT 列表却依然跑不通。
+        names = "、".join(sorted(set(extra) | set(extra_cond)))
+        reason = (f"没有列 {names} 的授权"
+                  f"（{table} 仅授权 {'、'.join(sorted(allowed_cols))}）")
+        if extra_cond:
+            used = "、".join(f"{c} 在 {src}"
+                            for c, src in sorted(extra_cond.items()))
+            reason += (f"；{used}，条件/排序里的列不进入结果集，"
+                       "但能反推取值，与投影列同等校验")
+        return ScopeDecision(False, reason, tables={table})
     return ScopeDecision(True)
 
 

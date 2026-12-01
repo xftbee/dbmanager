@@ -1019,6 +1019,85 @@ async def test_scope_db() -> None:
 
 
 
+# ── E5. 隐式读列（WHERE / ORDER BY / GROUP BY / HAVING / SET）─────
+
+
+def test_scope_implicit() -> None:
+    """E5. 条件与排序里的列也参与列判定。
+
+    判据是「能不能反推取值」，不是「结果集里有没有」：
+    `WHERE phone LIKE '138%'` 一行不返回也够逐位试号码，
+    `ORDER BY salary` 能把敏感列按大小排出来。
+    """
+    from services import sql_scope as q
+
+    print("\n── E5. 隐式读列 ──")
+
+    # 提取：投影列与条件列分开记，报错时才能说清是哪一处越权
+    r = q.extract("SELECT id FROM users WHERE phone LIKE '138%'")
+    eq("WHERE 列进 filter_columns", r.filter_columns, {"phone": "WHERE"})
+    eq("WHERE 列不混进投影列", r.columns, {"id"})
+
+    eq("ORDER BY 列带出处", q.extract("SELECT id FROM users ORDER BY salary DESC").filter_columns,
+       {"salary": "ORDER BY"})
+    eq("GROUP BY 列带出处", q.extract("SELECT id FROM users GROUP BY status").filter_columns,
+       {"status": "GROUP BY"})
+    eq("SET 右值是读列", q.extract("UPDATE users SET mail = phone").filter_columns,
+       {"phone": "SET"})
+    eq("DELETE 的 WHERE 也是读列",
+       q.extract("DELETE FROM users WHERE phone = '1'").filter_columns,
+       {"phone": "WHERE"})
+    eq("别名引用不算读列",
+       q.extract("SELECT upper(name) n FROM users ORDER BY n").filter_columns, {})
+    eq("裸别名不当成列",
+       q.extract("SELECT upper(name) n FROM users").columns, {"name"})
+
+    # 反面：关键词、时间单位、字面量都不能被当成列，否则正常查询会被误拒
+    eq("IS NOT NULL 不产生列",
+       q.extract("SELECT id FROM users WHERE flag IS NOT NULL").filter_columns,
+       {"flag": "WHERE"})
+    eq("INTERVAL 7 DAY 的 DAY 不是列",
+       q.extract("SELECT id FROM users WHERE t > NOW() - INTERVAL 7 DAY").filter_columns,
+       {"t": "WHERE"})
+    eq("WHERE 里字面量中的 phone 不算列",
+       q.extract("SELECT id FROM users WHERE note = 'where phone = 1'").filter_columns,
+       {"note": "WHERE"})
+    eq("函数参数里的列仍要判",
+       q.extract("SELECT id FROM users WHERE json_extract(payload, '$.k') = 'v'")
+       .filter_columns, {"payload": "WHERE"})
+
+    # 判定：条件/排序列越权 → 拒绝
+    scope = {"users": ["id", "email"]}
+
+    def allows(sql: str, sc=scope) -> bool:
+        return q.check_scope(sc, q.extract(sql)).allowed
+
+    check("条件用授权列放行", allows("SELECT id FROM users WHERE id = 1"))
+    check("WHERE 用未授权列拒绝", not allows("SELECT id FROM users WHERE phone LIKE '138%'"))
+    check("ORDER BY 用未授权列拒绝", not allows("SELECT id FROM users ORDER BY phone"))
+    check("GROUP BY 用未授权列拒绝", not allows("SELECT id FROM users GROUP BY phone"))
+    check("SET 右值用未授权列拒绝", not allows("UPDATE users SET email = phone"))
+    check("DELETE 的条件列也要授权", not allows("DELETE FROM users WHERE phone = '1'"))
+
+    # 别名：ORDER BY / HAVING 可以引用别名（那几列已在投影里判过），WHERE 不行
+    check("ORDER BY 别名放行", allows("SELECT email AS m FROM users ORDER BY m"))
+    check("WHERE 里的别名按真实列算",
+          not allows("SELECT email AS m FROM users WHERE m LIKE 'a%'"))
+
+    # 库级 / 全列授权不受影响
+    check("库级授权不看条件列", q.check_scope(None, q.extract(
+        "SELECT id FROM users WHERE phone = '1'")).allowed)
+    check("全列表授权不看条件列", allows("SELECT id FROM users WHERE phone = '1'",
+                                   {"users": "*"}))
+
+    # 拒绝原因要分清「投影越权」和「条件越权」，否则用户改 SELECT 列表也没用
+    d = q.check_scope(scope, q.extract("SELECT id FROM users WHERE phone LIKE '1%'"))
+    check("原因点名列与子句", "phone" in d.reason and "WHERE" in d.reason, d.reason)
+    d = q.check_scope(scope, q.extract("SELECT secret FROM users WHERE phone = '1'"))
+    check("投影与条件越权同时点名",
+          "secret" in d.reason and "phone" in d.reason, d.reason)
+
+
 # ── F. 行级过滤 ────────────────────────────────────────────────
 
 
@@ -1502,6 +1581,7 @@ async def main() -> int:
         test_scope_extract()
         test_scope_decision()
         test_scope_normalize()
+        test_scope_implicit()
     except Exception as e:  # noqa: BLE001
         check("范围纯函数", False, f"{type(e).__name__}: {e}"[:300])
     try:

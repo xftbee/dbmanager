@@ -124,7 +124,9 @@
               <p class="text-[10px] text-gray-500 mt-1.5 leading-relaxed">
                 只写表名 = 该表全列；冒号后写列名 = 只授权这些列。
                 <b class="text-gray-400">收窄后 `SELECT *` 会被拒绝</b>（无法证明不涉及受限列），
-                必须显式列出列名。
+                必须显式列出列名。<br>
+                <b class="text-gray-400">WHERE / ORDER BY / GROUP BY 里用到的列同样要授权</b> ——
+                这些列不返回，但能靠筛选结果和排序反推出取值。
               </p>
               <p v-if="scopeError" class="text-[10px] text-red-400 mt-1">{{ scopeError }}</p>
               <p v-else-if="scopePreview" class="text-[10px] text-gray-500 mt-1">

@@ -6,7 +6,8 @@
 真实 /query/execute 与 /query/export，逐条验预期。
 
 三个阶段：
-    阶段一  列级授权：授 users(id, username)，验越权列/star/CTE 被拒
+    阶段一  列级授权：授 users(id, username)，验越权列/star/CTE 被拒，
+            以及 WHERE / ORDER BY / GROUP BY 里的越权列同样被拒（侧信道）
     阶段二  行级过滤：授 users(*) + `id = 1`，验结果条数真的被压到 1 行
     阶段三  统一策略：列权限 + 脱敏 + 生效策略端点，验「同一个对象说了算」
              （含导出与查询同口径、脱敏对 admin 的明文豁免、越权看他人策略被拒）
@@ -109,6 +110,12 @@ SCOPE_CASES = [
     ("SELECT * FROM users LIMIT 1", 403, "列级授权下 SELECT * 必须拒绝"),
     ("SELECT id, username FROM users LIMIT 1", 200, "授权列可查"),
     ("SELECT id, hashed_password FROM users LIMIT 1", 403, "越权列必须拒绝"),
+    # 条件/排序里的列不进入结果集，但能反推取值，所以同样要授权
+    ("SELECT id, username FROM users WHERE phone LIKE '138%'", 403, "WHERE 用越权列必须拒绝"),
+    ("SELECT username FROM users ORDER BY phone", 403, "ORDER BY 用越权列必须拒绝"),
+    ("SELECT username FROM users GROUP BY phone", 403, "GROUP BY 用越权列必须拒绝"),
+    ("SELECT id, username FROM users WHERE id = 1", 200, "条件用授权列放行"),
+    ("SELECT username AS u FROM users ORDER BY u LIMIT 1", 200, "ORDER BY 别名不算越权"),
     ("SELECT * FROM db_instances LIMIT 1", 403, "未授权表必须拒绝"),
     ("SELECT count(*) FROM users", 403, "count(*) 也算 star"),
     ("WITH t AS (SELECT id FROM users) SELECT * FROM t", 403, "CTE 无法静态判定，拒绝"),
@@ -133,6 +140,12 @@ async def phase_scope(c: httpx.AsyncClient) -> None:
         check("拒绝原因结构化（code=SCOPE_DENIED）",
               isinstance(detail, dict) and detail.get("code") == "SCOPE_DENIED",
               resp.text[:150])
+
+        # 条件越权的提示必须点名「在 WHERE 里」，否则用户改 SELECT 列表也没用
+        resp = await _query(c, h, "SELECT id FROM users WHERE phone LIKE '138%'")
+        msg = str((resp.json().get("detail") or {}).get("message")
+                  if isinstance(resp.json().get("detail"), dict) else resp.text)
+        check("条件越权的原因点名 WHERE", "WHERE" in msg and "phone" in msg, msg[:160])
 
         # 导出通道同样要拦，否则查询被拦、导出能拿
         resp = await c.post(f"{BASE}/query/export", headers=h,
