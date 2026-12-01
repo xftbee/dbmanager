@@ -41,35 +41,46 @@ _UNSUPPORTED_HINTS = re.compile(r"\b(with|union|intersect|except)\b", re.I)
 
 
 def _strip_literals(sql: str) -> str:
-    """去掉注释与字符串字面量，保留长度无关紧要但结构要正确。
+    """去掉注释与字符串字面量。**保持长度不变**（内容换成空格，引号保留）。
 
     必须先去字面量再找表名：`WHERE note = 'from orders'` 里的 from
     会被任何朴素正则当成表引用。
+
+    为什么强调保长度：行级过滤要靠位置切片把谓词插进原 SQL，
+    一旦掩码改变了字符偏移，`sql[:pos]` 切出来的就是错位的半截语句。
+    所以这里不能用「整段替换成一个空格」的写法。
     """
-    out: List[str] = []
+    out: List[str] = list(sql)
     i, n = 0, len(sql)
     while i < n:
         ch = sql[i]
         # 行注释：-- 或 #（MySQL）
         if ch == "-" and sql.startswith("--", i):
             j = sql.find("\n", i)
-            i = n if j < 0 else j + 1
-            out.append(" ")
+            j = n if j < 0 else j
+            for k in range(i, j):
+                out[k] = " "
+            i = j
             continue
         if ch == "#":
             j = sql.find("\n", i)
-            i = n if j < 0 else j + 1
-            out.append(" ")
+            j = n if j < 0 else j
+            for k in range(i, j):
+                out[k] = " "
+            i = j
             continue
         # 块注释
         if ch == "/" and sql.startswith("/*", i):
             j = sql.find("*/", i + 2)
-            i = n if j < 0 else j + 2
-            out.append(" ")
+            j = n if j < 0 else j + 2
+            for k in range(i, j):
+                out[k] = " "
+            i = j
             continue
         # 字符串字面量（'...'，支持 '' 转义与反斜杠转义）
         if ch in ("'", '"'):
             quote = ch
+            start = i
             i += 1
             while i < n:
                 if sql[i] == "\\":
@@ -82,11 +93,16 @@ def _strip_literals(sql: str) -> str:
                     i += 1
                     break
                 i += 1
-            out.append(" '' ")
+            # 保留首尾引号，中间抹平：正则仍能看出"这里是个字面量"
+            for k in range(start + 1, min(i - 1, n)):
+                out[k] = " "
             continue
-        out.append(ch)
         i += 1
     return "".join(out)
+
+
+#: 保长度掩码，供位置切片使用（语义与 `_strip_literals` 相同）
+mask = _strip_literals
 
 
 def _norm_ident(raw: str) -> str:
@@ -337,6 +353,12 @@ class ScopeDecision:
     reason: str = ""
     #: 命中的受限表，用于审计与前端提示
     tables: Set[str] = field(default_factory=set)
+    #: 拒绝码，前端据此分派提示（SCOPE_DENIED / ROW_FILTER_BLOCKED）
+    code: str = "SCOPE_DENIED"
+    #: 允许时实际执行的 SQL（行过滤会把谓词注进去，可能已改写）
+    sql: str = ""
+    #: 已注入的行过滤 [(表, 谓词)]，用于在结果里明说「看到的不是全部」
+    applied: List[tuple] = field(default_factory=list)
 
 
 def check_scope(scope: Optional[Dict[str, object]], refs: SqlRefs) -> ScopeDecision:
@@ -468,3 +490,264 @@ def normalize_scope(raw: object) -> Optional[Dict[str, object]]:
                 raise ValueError(f"表 {name} 的列清单类型不支持：{type(cols).__name__}")
         return out
     raise ValueError(f"scope 类型不支持：{type(raw).__name__}（应为 null / 数组 / 对象）")
+
+
+# ── 行级过滤 ────────────────────────────────────────────────────
+#
+# 与表/列权限的关系：表/列决定「能碰哪张表、哪几列」，行过滤决定
+# 「同一张表里能碰到哪些行」。判定上必须叠在列判定之后 —— 先证明这句
+# 只碰了授权列，再决定要不要加 WHERE 谓词。
+#
+# 为什么不是「要求用户自己带条件」：那是提示不是控制。用户写
+# `WHERE 1=1 OR tenant_id = 2` 就能绕过去，而平台还以为自己防住了。
+# 所以这里做的是**改写**：把谓词强行注入到原语句的 WHERE 上。
+
+
+class RowFilterError(ValueError):
+    """过滤条件本身不合法（配置错误，写不进库）。"""
+
+
+#: 冒号分隔的顶层子句：谓词必须插在它们之前
+_TAIL_KEYWORD = re.compile(
+    r"\b(group\s+by|having|order\s+by|limit|window|for\s+update|lock\s+in"
+    r"|union|returning|into\s+outfile|into\s+dumpfile)\b|;",
+    re.I,
+)
+
+#: 出现在表名后面但其实是子句关键字，不能当别名
+_CLAUSE_WORDS = frozenset(
+    "where group order having limit on using set join left right inner outer "
+    "cross natural straight_join union window for lock values select partition "
+    "force ignore as".split()
+)
+
+
+def _depths(s: str) -> List[int]:
+    """每个字符所处的括号深度（"(" 记外层深度，")" 记收尾后的深度）。"""
+    d: List[int] = []
+    cur = 0
+    for ch in s:
+        if ch == "(":
+            d.append(cur)
+            cur += 1
+        elif ch == ")":
+            cur = max(0, cur - 1)
+            d.append(cur)
+        else:
+            d.append(cur)
+    return d
+
+
+def _at_depth0(pattern: "re.Pattern[str]", masked: str, depths: List[int],
+               start: int = 0):
+    """匹配第一个位于顶层（括号深度 0）的 pattern。"""
+    for m in pattern.finditer(masked, start):
+        if depths[m.start()] == 0:
+            return m
+    return None
+
+
+def validate_filter_expr(expr: object) -> str:
+    """校验并归一化一条行过滤条件（如 `tenant_id = 7`）。
+
+    这个字符串会被拼进 SQL，所以只做「不许逃逸」的硬校验：禁多语句、
+    禁注释符、括号与引号必须配平。它不是防注入的通用方案 —— 条件本身
+    由审批人配置，属于可信输入；这里防的是配置手滑把语句拆坏。
+    """
+    if not isinstance(expr, str):
+        raise RowFilterError(f"过滤条件必须是字符串，收到 {type(expr).__name__}")
+    s = expr.strip()
+    if not s:
+        raise RowFilterError("过滤条件不能为空")
+    if len(s) > 500:
+        raise RowFilterError("过滤条件过长（上限 500 字符）")
+    for bad, why in ((";", "多语句"), ("--", "行注释"), ("/*", "块注释"),
+                     ("*/", "块注释"), ("#", "注释符")):
+        if bad in s:
+            raise RowFilterError(f"过滤条件不能包含 {bad!r}（{why}）")
+
+    # 括号与引号配平：不配平会把外层 SQL 直接改坏，且报错信息离现场很远
+    depth = 0
+    i, n = 0, len(s)
+    while i < n:
+        ch = s[i]
+        if ch in ("'", '"'):
+            q = ch
+            i += 1
+            closed = False
+            while i < n:
+                if s[i] == "\\":
+                    i += 2
+                    continue
+                if s[i] == q:
+                    if i + 1 < n and s[i + 1] == q:
+                        i += 2
+                        continue
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                raise RowFilterError("过滤条件里的引号没有闭合")
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                raise RowFilterError("过滤条件的括号不配平")
+        i += 1
+    if depth != 0:
+        raise RowFilterError("过滤条件的括号不配平")
+    return s
+
+
+def normalize_row_filter(raw: object) -> Optional[Dict[str, str]]:
+    """归一化行过滤配置。
+
+    `None` = 不限制（与 `table_scope` 的 NULL 同义）；
+    `{"orders": "tenant_id = 7"}` = 仅 orders 表加该谓词；
+    `{"*": "tenant_id = 7"}` = 所有被授权的表都加（租户隔离的常用写法）。
+    与列清单一样，**空串是配置错误**而不是「不过滤」——
+    否则少写一个条件就等于把整张表放开。
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise RowFilterError(f"行过滤配置必须是对象，收到 {type(raw).__name__}")
+    out: Dict[str, str] = {}
+    for t, expr in raw.items():
+        if not isinstance(t, str) or not t.strip():
+            raise RowFilterError(f"表名非法：{t!r}")
+        name = "*" if t.strip() == "*" else _norm_ident(t)
+        out[name] = validate_filter_expr(expr)
+    return out
+
+
+@dataclass
+class RowRewrite:
+    """改写结果。`blocked` 非空表示拒绝执行（附带原因）。"""
+
+    sql: str
+    applied: List[tuple] = field(default_factory=list)   # [(表, 谓词)]
+    blocked: str = ""
+
+
+def _find_main_table(masked: str, depths: List[int], table: str):
+    """找表在**顶层** `FROM` / `JOIN` / `UPDATE` 里的位置与别名。
+
+    只认顶层（括号深度 0）：子查询里的同名表不算数，那里的行过滤
+    注不进去，交给调用方按「嵌套引用」直接拒绝。
+    """
+    hits = []
+    for m in re.finditer(rf"\b(?:from|join|update)\s+({_QUALIFIED})", masked, re.I):
+        if depths[m.start()] != 0:
+            continue
+        if _norm_ident(m.group(1)) != table:
+            continue
+        am = re.match(rf"\s+(?:as\s+)?({_IDENT})", masked[m.end():], re.I)
+        alias = ""
+        if am and _norm_ident(am.group(1)) not in _CLAUSE_WORDS:
+            alias = _norm_ident(am.group(1))
+        hits.append((m.start(), m.end(), alias))
+    if len(hits) != 1:
+        return None
+    return hits[0]
+
+
+def apply_row_filters(
+    sql: str, refs: "SqlRefs", filters: Optional[Dict[str, str]]
+) -> RowRewrite:
+    """把行过滤谓词注入到语句的顶层 WHERE 上。
+
+    注入形态固定为 `WHERE (原条件) AND (过滤条件)`，**原条件必须整体加括号**：
+    `WHERE a = 1 OR b = 2` 直接接 `AND` 会因为优先级变成
+    `a = 1 OR (b = 2 AND 过滤)`，过滤对 a=1 的行形同虚设。
+    """
+    if not filters:
+        return RowRewrite(sql)
+
+    if refs.unparsed:
+        return RowRewrite(sql, blocked=(
+            f"无法静态判定语句结构（{refs.reason}），在行级授权下不予执行"
+        ))
+    if refs.kind in ("insert", "replace"):
+        return RowRewrite(sql, blocked=(
+            "INSERT 无法用 WHERE 约束写入的行，行级授权下不允许写入；"
+            "如需写入请申请库级或表级权限"
+        ))
+    if refs.kind == "other":
+        return RowRewrite(sql, blocked=(
+            "该语句（DDL/管理命令）不受行过滤约束，行级授权下不允许执行"
+        ))
+
+    targets = {t: filters.get(t) or filters.get("*")
+               for t in refs.tables if (t in filters or "*" in filters)}
+    targets = {t: e for t, e in targets.items() if e}
+    if not targets:
+        return RowRewrite(sql)
+    if len(targets) > 1:
+        return RowRewrite(sql, blocked=(
+            "多表语句无法逐表注入行过滤（涉及 "
+            + "、".join(sorted(targets)) + "），请拆成单表查询"
+        ))
+
+    # 只要语句里还出现别的表，注入的谓词就归属不明：不限定列的
+    # `tenant_id = 7` 在 JOIN 里会撞上「Column is ambiguous」，
+    # 而限定写法又依赖用户怎么写。这在列级授权下也是同一条规矩。
+    if len({t for t in refs.tables}) > 1:
+        return RowRewrite(sql, blocked=(
+            "语句涉及多张表（"
+            + "、".join(sorted(refs.tables))
+            + "），行过滤谓词无法确定归属，请拆成单表查询"
+        ))
+
+    table, expr = next(iter(targets.items()))
+    masked = mask(sql)
+    if ";" in masked.rstrip().rstrip(";"):
+        return RowRewrite(sql, blocked="不允许多条语句拼接")
+
+    depths = _depths(masked)
+
+    # FROM 后面直接跟括号 = 派生表，谓词注不进去（注在外层会引用不到列）
+    derived = _at_depth0(re.compile(r"\bfrom\s*\(", re.I), masked, depths)
+    if derived:
+        return RowRewrite(sql, blocked="FROM 子句是子查询，无法注入行过滤，请改为直查表")
+
+    # 表在子查询里也出现了：外层注入管不住内层。典型绕过是
+    # `SELECT (SELECT count(*) FROM orders) FROM orders` —— 外层只返回 1 行，
+    # 但那个聚合值统计的是全部租户的行。只在顶层注入等于给了个后门。
+    for m in re.finditer(rf"\b(?:from|join|update)\s+({_QUALIFIED})", masked, re.I):
+        if _norm_ident(m.group(1)) == table and depths[m.start()] != 0:
+            return RowRewrite(sql, blocked=(
+                f"表 {table} 还出现在子查询中，外层注入的行过滤管不住内层，"
+                "请改写为单层查询"
+            ))
+
+    hit = _find_main_table(masked, depths, table)
+    if not hit:
+        return RowRewrite(sql, blocked=(
+            f"无法确定表 {table} 的过滤注入位置（可能出现在子查询或多处），"
+            "行级授权下不予执行"
+        ))
+    _, table_end, alias = hit
+
+    # 过滤器里若写了表名限定（orders.tenant_id），而语句用了别名，
+    # 原样拼进去会报 Unknown column —— 跟着别名改写。
+    bound = expr
+    if alias and alias != table:
+        bound = re.sub(rf"\b{re.escape(table)}\s*\.", f"{alias}.", expr)
+
+    where_m = _at_depth0(re.compile(r"\bwhere\b", re.I), masked, depths, table_end)
+    if where_m:
+        cond_start = where_m.end()
+        tail = _at_depth0(_TAIL_KEYWORD, masked, depths, cond_start)
+        end = tail.start() if tail else len(sql.rstrip().rstrip(";"))
+        cond = sql[cond_start:end].strip()
+        if not cond:
+            return RowRewrite(sql, blocked="WHERE 后面没有条件，无法安全注入行过滤")
+        new_sql = f"{sql[:cond_start]} ({cond}) AND ({bound}) {sql[end:]}".rstrip()
+    else:
+        tail = _at_depth0(_TAIL_KEYWORD, masked, depths, table_end)
+        pos = tail.start() if tail else len(sql.rstrip().rstrip(";"))
+        new_sql = f"{sql[:pos].rstrip()} WHERE ({bound}) {sql[pos:]}".rstrip()
+
+    return RowRewrite(new_sql, applied=[(table, bound)])

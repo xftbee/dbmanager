@@ -69,6 +69,9 @@ _ADD_COLUMNS = [
     # 老数据全是 NULL，语义正好等价于「改造前就有的库级权限」，无需回填。
     ("instance_permissions", "table_scope", "TEXT NULL"),
     ("user_instance_access", "table_scope", "TEXT NULL"),
+    # 行级过滤（JSON）。NULL = 不限行，与改造前语义一致，无需回填。
+    ("instance_permissions", "row_filter", "TEXT NULL"),
+    ("user_instance_access", "row_filter", "TEXT NULL"),
 ]
 
 # 放宽可空：SSO 用户没有本地密码

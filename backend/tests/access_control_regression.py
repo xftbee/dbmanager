@@ -1018,6 +1018,232 @@ async def test_scope_db() -> None:
         check("临时数据已清理", True)
 
 
+
+# ── F. 行级过滤 ────────────────────────────────────────────────
+
+
+def test_row_filter_rewrite() -> None:
+    """F1. 谓词注入：位置、优先级、拒绝面。"""
+    from services import sql_scope as ss
+
+    print("\n── F1. 行过滤谓词注入 ──")
+    F = {"orders": "tenant_id = 7"}
+
+    eq("无 WHERE 时追加 WHERE",
+       ss.apply_row_filters("SELECT id FROM orders", ss.extract("SELECT id FROM orders"), F).sql,
+       "SELECT id FROM orders WHERE (tenant_id = 7)")
+    eq("有 WHERE 时原条件整体加括号",
+       ss.apply_row_filters("SELECT id FROM orders WHERE status = 'paid'",
+                            ss.extract("SELECT id FROM orders WHERE status = 'paid'"), F).sql,
+       "SELECT id FROM orders WHERE (status = 'paid') AND (tenant_id = 7)")
+    # 这条最容易写错：不括号就是 a=1 OR (b=2 AND 过滤)，a=1 的行全漏
+    eq("原条件含 OR 必须整体加括号",
+       ss.apply_row_filters("SELECT id FROM orders WHERE a = 1 OR b = 2",
+                            ss.extract("SELECT id FROM orders WHERE a = 1 OR b = 2"), F).sql,
+       "SELECT id FROM orders WHERE (a = 1 OR b = 2) AND (tenant_id = 7)")
+    eq("注入在 ORDER BY / LIMIT 之前",
+       ss.apply_row_filters("SELECT id FROM orders WHERE id > 0 ORDER BY id LIMIT 10",
+                            ss.extract("SELECT id FROM orders WHERE id > 0 ORDER BY id LIMIT 10"),
+                            F).sql,
+       "SELECT id FROM orders WHERE (id > 0) AND (tenant_id = 7) ORDER BY id LIMIT 10")
+    eq("无 WHERE 但有 GROUP BY 也要插在前面",
+       ss.apply_row_filters("SELECT id FROM orders GROUP BY id",
+                            ss.extract("SELECT id FROM orders GROUP BY id"), F).sql,
+       "SELECT id FROM orders WHERE (tenant_id = 7) GROUP BY id")
+    eq("UPDATE 带 WHERE",
+       ss.apply_row_filters("UPDATE orders SET amt = 1 WHERE id = 3",
+                            ss.extract("UPDATE orders SET amt = 1 WHERE id = 3"), F).sql,
+       "UPDATE orders SET amt = 1 WHERE (id = 3) AND (tenant_id = 7)")
+    eq("UPDATE 无 WHERE（全表更新）",
+       ss.apply_row_filters("UPDATE orders SET amt = 1",
+                            ss.extract("UPDATE orders SET amt = 1"), F).sql,
+       "UPDATE orders SET amt = 1 WHERE (tenant_id = 7)")
+    eq("DELETE 带 LIMIT",
+       ss.apply_row_filters("DELETE FROM orders WHERE id = 3 LIMIT 1",
+                            ss.extract("DELETE FROM orders WHERE id = 3 LIMIT 1"), F).sql,
+       "DELETE FROM orders WHERE (id = 3) AND (tenant_id = 7) LIMIT 1")
+
+    # 语句里给表起了别名，而配置写了表名限定 → 跟着别名改写，
+    # 否则拼进去就是 Unknown column 'orders.tenant_id'
+    eq("过滤器表名限定跟随别名",
+       ss.apply_row_filters("SELECT id FROM orders o WHERE o.id = 1",
+                            ss.extract("SELECT id FROM orders o WHERE o.id = 1"),
+                            {"orders": "orders.tenant_id = 7"}).sql,
+       "SELECT id FROM orders o WHERE (o.id = 1) AND (o.tenant_id = 7)")
+
+    # 拒绝面：都必须是"看不到数据"，不是"看到了不该看的"
+    for sql, name in [
+        ("SELECT * FROM (SELECT * FROM orders) x", "派生表"),
+        ("SELECT id FROM orders o JOIN users u ON o.uid = u.id", "多表 JOIN"),
+        ("SELECT (SELECT count(*) FROM orders) FROM orders", "标量子查询同名表"),
+        ("SELECT id FROM orders WHERE id IN (SELECT id FROM orders)", "IN 子查询同名表"),
+        ("INSERT INTO orders (id) VALUES (1)", "INSERT"),
+        ("TRUNCATE TABLE orders", "DDL"),
+        ("SELECT id FROM orders; SELECT 1", "多语句"),
+        ("SELECT id FROM orders WHERE", "WHERE 空条件"),
+    ]:
+        r = ss.apply_row_filters(sql, ss.extract(sql), F)
+        check(f"拒绝：{name}", bool(r.blocked), r.blocked or "没拒")
+
+    # 不涉及被过滤表 / 不碰表的语句原样放行
+    eq("查询未授权表时不注入",
+       ss.apply_row_filters("SELECT * FROM users", ss.extract("SELECT * FROM users"), F).sql,
+       "SELECT * FROM users")
+    eq("SELECT 1 不注入",
+       ss.apply_row_filters("SELECT 1", ss.extract("SELECT 1"), F).sql, "SELECT 1")
+
+    # 通配符：所有被授权表都加
+    eq("`*` 通配到具体表",
+       ss.apply_row_filters("SELECT id FROM users", ss.extract("SELECT id FROM users"),
+                            {"*": "tenant_id = 7"}).sql,
+       "SELECT id FROM users WHERE (tenant_id = 7)")
+
+    # 掩码必须保持长度，否则位置切片会切出半截语句
+    raw = "SELECT * FROM orders WHERE note = 'from orders'"
+    eq("掩码保持长度（位置切片前提）", len(ss.mask(raw)), len(raw))
+
+
+def test_row_filter_validate() -> None:
+    """F2. 过滤条件本身的校验：配置手滑不能把语句拆坏。"""
+    from services import sql_scope as ss
+
+    print("\n── F2. 过滤条件校验 / 归一化 ──")
+    eq("合法条件直接通过", ss.validate_filter_expr("  tenant_id = 7 "), "tenant_id = 7")
+    eq("函数与方法调用可用", ss.validate_filter_expr("tenant_id IN (1, 2)"),
+       "tenant_id IN (1, 2)")
+    for expr, name in [
+        ("", "空串"),
+        ("   ", "全空白"),
+        ("a = 1; DROP TABLE x", "分号"),
+        ("a = 1 -- x", "行注释"),
+        ("a = 1 /* x */", "块注释"),
+        ("a = 1 # x", "井号注释"),
+        ("(a = 1", "左括号不配平"),
+        ("a = 1)", "右括号多余"),
+        ("a = 'x", "引号未闭合"),
+        (123, "非字符串"),
+    ]:
+        try:
+            ss.validate_filter_expr(expr)
+            check(f"拒绝非法条件：{name}", False, "居然通过了")
+        except ss.RowFilterError:
+            check(f"拒绝非法条件：{name}", True)
+
+    eq("None → None（不限行）", ss.normalize_row_filter(None), None)
+    eq("`*` 保留通配", ss.normalize_row_filter({"*": "a = 1"}), {"*": "a = 1"})
+    eq("表名归一化为小写", ss.normalize_row_filter({"Orders": "a = 1"}), {"orders": "a = 1"})
+    try:
+        ss.normalize_row_filter({"orders": ""})
+        check("空条件报错（不能当不过滤）", False, "居然通过了")
+    except ss.RowFilterError:
+        check("空条件报错（不能当不过滤）", True)
+    try:
+        ss.normalize_row_filter(["a = 1"])
+        check("非对象报错", False, "居然通过了")
+    except ss.RowFilterError:
+        check("非对象报错", True)
+
+
+async def test_row_filter_db() -> None:
+    """F3. 落库、合并（并集）、坏数据、service 端到端。"""
+    from services import permission_service as ps
+    from services import sql_scope as ss
+    from models.permission import UserInstanceAccess
+
+    print("\n── F3. 行过滤落库与合并 ──")
+    async with AsyncSessionLocal() as db:
+        u = User(username=f"{TAG}rowf", email=f"{TAG}rowf@example.com",
+                 hashed_password="x", role="user")
+        db.add(u)
+        await db.commit()
+        await db.refresh(u)
+        inst_id = (await db.execute(select(DbInstance.id).limit(1))).scalar_one()
+
+        db.add(UserInstanceAccess(
+            user_id=u.id, instance_id=inst_id, databases=json.dumps(["db1"]),
+            permission_type="read", table_scope=json.dumps({"orders": "*"}),
+            row_filter=json.dumps({"orders": "tenant_id = 7"}), granted_by=u.id))
+        await db.commit()
+        eq("单条授权 → 该表过滤",
+           await ps.PermissionService.get_effective_row_filters(
+               db, u.id, inst_id, "db1", {"orders"}), {"orders": "tenant_id = 7"})
+        eq("未授权的表不返回过滤",
+           await ps.PermissionService.get_effective_row_filters(
+               db, u.id, inst_id, "db1", {"users"}), {})
+
+        # 再给一条「同表但不过滤」的授权 → 并集语义下该表恢复不限
+        db.add(UserInstanceAccess(
+            user_id=u.id, instance_id=inst_id, databases=json.dumps(["db1"]),
+            permission_type="read", table_scope=json.dumps({"orders": "*"}),
+            row_filter=None, granted_by=u.id))
+        await db.commit()
+        eq("存在同表不限行的授权 → 该表不再过滤",
+           await ps.PermissionService.get_effective_row_filters(
+               db, u.id, inst_id, "db1", {"orders"}), {})
+
+        # 两条都有过滤 → OR 合并（并集），不是 AND
+        async with AsyncSessionLocal() as db2:
+            u2 = User(username=f"{TAG}rowf2", email=f"{TAG}rowf2@example.com",
+                      hashed_password="x", role="user")
+            db2.add(u2)
+            await db2.commit()
+            await db2.refresh(u2)
+            for expr in ("tenant_id = 7", "tenant_id = 9"):
+                db2.add(UserInstanceAccess(
+                    user_id=u2.id, instance_id=inst_id, databases=json.dumps(["db1"]),
+                    permission_type="read", table_scope=json.dumps({"orders": "*"}),
+                    row_filter=json.dumps({"orders": expr}), granted_by=u2.id))
+            await db2.commit()
+            merged = await ps.PermissionService.get_effective_row_filters(
+                db2, u2.id, inst_id, "db1", {"orders"})
+            eq("两条过滤条件取 OR（并集）",
+               merged.get("orders"), "(tenant_id = 7) OR (tenant_id = 9)")
+
+            # 库级范围 + 通配过滤：租户隔离的常见写法，不能被 scope=None 短路
+            db2.add(UserInstanceAccess(
+                user_id=u2.id, instance_id=inst_id, databases=json.dumps(["db9"]),
+                permission_type="read", table_scope=None,
+                row_filter=json.dumps({"*": "tenant_id = 3"}), granted_by=u2.id))
+            await db2.commit()
+            eq("库级范围 + 通配过滤仍生效",
+               (await ps.PermissionService.get_effective_row_filters(
+                   db2, u2.id, inst_id, "db9", {"anything"})).get("anything"),
+               "tenant_id = 3")
+            d = await ps.PermissionService.check_and_rewrite(
+                db2, u2.id, inst_id, "db9", "SELECT id FROM anything")
+            check("check_and_rewrite 返回改写后的 SQL",
+                  d.allowed and "tenant_id = 3" in d.sql, d.sql or d.reason)
+
+            # 坏 JSON 必须抛错（收紧），不能当成「不过滤」
+            try:
+                ps.PermissionService.parse_row_filter("{not json")
+                check("坏 JSON 抛错而不是放行", False, "居然返回了")
+            except ss.RowFilterError:
+                check("坏 JSON 抛错而不是放行", True)
+
+            # service 端到端：SELECT 改写 / INSERT 拒绝
+            db2.add(UserInstanceAccess(
+                user_id=u2.id, instance_id=inst_id, databases=json.dumps(["db2"]),
+                permission_type="read", table_scope=json.dumps({"orders": "*"}),
+                row_filter=json.dumps({"orders": "tenant_id = 7"}), granted_by=u2.id))
+            await db2.commit()
+            ok_sel = await ps.PermissionService.check_and_rewrite(
+                db2, u2.id, inst_id, "db2", "SELECT id FROM orders WHERE id = 1")
+            eq("端到端：SELECT 注入谓词", ok_sel.sql,
+               "SELECT id FROM orders WHERE (id = 1) AND (tenant_id = 7)")
+            bad = await ps.PermissionService.check_and_rewrite(
+                db2, u2.id, inst_id, "db2", "INSERT INTO orders (id) VALUES (1)")
+            check("端到端：INSERT 被拒且带专属拒绝码",
+                  not bad.allowed and bad.code == "ROW_FILTER_BLOCKED",
+                  f"{bad.allowed} {bad.code} {bad.reason}")
+
+            await db2.execute(delete(UserInstanceAccess).where(
+                UserInstanceAccess.user_id.in_([u.id, u2.id])))
+            await db2.execute(delete(User).where(User.id.in_([u.id, u2.id])))
+            await db2.commit()
+    print("✅ 行过滤临时数据已清理")
+
+
 async def main() -> int:
     print("── A. 纯函数 ──")
     test_env_normalize()
@@ -1062,6 +1288,17 @@ async def main() -> int:
         await test_scope_db()
     except Exception as e:  # noqa: BLE001
         check("范围落库", False, f"{type(e).__name__}: {e}"[:300])
+
+    print("\n── F. 行级过滤 ──")
+    try:
+        test_row_filter_rewrite()
+        test_row_filter_validate()
+    except Exception as e:  # noqa: BLE001
+        check("行过滤纯函数", False, f"{type(e).__name__}: {e}"[:300])
+    try:
+        await test_row_filter_db()
+    except Exception as e:  # noqa: BLE001
+        check("行过滤落库", False, f"{type(e).__name__}: {e}"[:300])
 
     ok = sum(1 for _, r in results if r)
     try:

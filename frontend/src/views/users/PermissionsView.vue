@@ -54,6 +54,9 @@
               <p v-if="scopeTextOf(p.table_scope)" class="text-xs mt-1" style="color:#d29922">
                 数据范围: {{ scopeTextOf(p.table_scope) }}
               </p>
+              <p v-if="rowFilterTextOf(p.row_filter)" class="text-xs mt-1" style="color:#3fb950">
+                行过滤: {{ rowFilterTextOf(p.row_filter) }}
+              </p>
               <p v-if="p.reason" class="text-text-secondary/70 text-xs mt-1">理由: {{ p.reason }}</p>
               <p class="text-text-secondary/50 text-xs mt-1">{{ formatTime(p.created_at) }}</p>
             </div>
@@ -87,6 +90,9 @@
               </p>
               <p v-if="scopeTextOf(p.table_scope)" class="text-xs mt-1" style="color:#d29922">
                 数据范围: {{ scopeTextOf(p.table_scope) }}
+              </p>
+              <p v-if="rowFilterTextOf(p.row_filter)" class="text-xs mt-1" style="color:#3fb950">
+                行过滤: {{ rowFilterTextOf(p.row_filter) }}
               </p>
               <p class="tag mt-2" :class="`type-${p.permission_type}`">{{ p.permission_type }}</p>
               <p v-if="p.reason" class="text-text-secondary/70 text-xs mt-2">理由: {{ p.reason }}</p>
@@ -206,6 +212,21 @@ function scopeTextOf(raw?: string | null) {
       Array.isArray(c) ? `${t}(${c.join('/')})` : `${t}(全列)`
     )
     return parts.length ? parts.join('、') : ''
+  } catch {
+    return ''
+  }
+}
+
+/** 行过滤（JSON 字符串）→ 一行可读文本；存坏了不展示，避免误导 */
+function rowFilterTextOf(raw?: string | null) {
+  if (!raw) return ''
+  try {
+    const obj = JSON.parse(raw)
+    if (!obj || typeof obj !== 'object') return ''
+    const parts = Object.entries(obj).map(([t, e]) =>
+      `${t === '*' ? '全部表' : t}: ${String(e)}`
+    )
+    return parts.length ? parts.join('；') : ''
   } catch {
     return ''
   }

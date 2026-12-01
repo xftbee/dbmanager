@@ -24,6 +24,10 @@ class InstancePermission(Base):
     # 存 Text 而不是 JSON 列：SQLite 测试库与 MySQL 行为一致，不用分支。
     table_scope = Column(Text, nullable=True)
 
+    # 行级过滤（JSON）：{"orders": "tenant_id = 7"}，`*` 表示所有被授权表。
+    # NULL = 不限行。与 table_scope 独立：可以给了整表全列但只让看自己租户的行。
+    row_filter = Column(Text, nullable=True)
+
     # 申请理由
     reason = Column(Text, nullable=True)
     
@@ -56,6 +60,9 @@ class UserInstanceAccess(Base):
     # 表级 / 列级范围（JSON）。语义同 InstancePermission.table_scope。
     # 审批通过时从申请单复制，之后两者独立演进。
     table_scope = Column(Text, nullable=True)
+
+    # 行级过滤（JSON），语义同 InstancePermission.row_filter
+    row_filter = Column(Text, nullable=True)
 
     # 来自哪个权限申请
     from_permission_id = Column(Integer, nullable=True)

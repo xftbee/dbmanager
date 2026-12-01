@@ -157,6 +157,13 @@
         </div>
       </div>
 
+      <!-- 行级过滤提示：静默过滤会被当成全量去做汇总，宁可多一行提示 -->
+      <div v-if="rowFilterNote" class="px-3 py-1.5 text-[11px] flex items-center gap-1.5 shrink-0"
+        style="background: rgba(210,153,34,0.08); border-bottom: 1px solid rgba(210,153,34,0.22); color:#d29922">
+        <ShieldAlert class="w-3 h-3 shrink-0" />
+        <span>{{ rowFilterNote }}</span>
+      </div>
+
       <!-- ── Main Area ── -->
       <div class="flex flex-1 overflow-hidden">
         <!-- Editor + Result Panel -->
@@ -294,7 +301,7 @@ import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   Terminal, X, Plus, Play, Loader2, AlignLeft, Star,
-  BookMarked, AlertCircle, ChevronDown, GitFork
+  BookMarked, AlertCircle, ChevronDown, GitFork, ShieldAlert
 } from 'lucide-vue-next'
 import { useTabStore } from '../../stores/tabs'
 import { useInstanceStore } from '../../stores/instances'
@@ -337,6 +344,14 @@ function handleDbSelected(e: Event) {
     loadDatabases(connId)
   }
 }
+
+/** 后端把行过滤改写结果透出在 result.row_filters 上 */
+const rowFilterNote = computed(() => {
+  const r: any = (activeTab.value as any)?.result
+  if (!r?.row_filters?.length) return ''
+  const parts = r.row_filters.map((f: any) => `${f.table === '*' ? '全部表' : f.table}: ${f.expr}`)
+  return `已按行级权限过滤（${parts.join('；')}），结果不包含未授权行；聚合也只覆盖授权范围`
+})
 
 onMounted(async () => {
   window.addEventListener('db-selected', handleDbSelected)

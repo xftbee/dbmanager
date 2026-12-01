@@ -16,6 +16,8 @@ class PermissionCreate(BaseModel):
     # 用 Any 而不是 Union：Pydantic v2 的 Union 会按顺序尝试，
     # 数组写法可能被误判成 dict 派生的类型，报错信息也难读。
     table_scope: Optional[Any] = None
+    # 行级过滤：{"orders": "tenant_id = 7"}，`*` 表示所有被授权表。None = 不限行。
+    row_filter: Optional[Any] = None
 
 
 class PermissionUpdate(BaseModel):
@@ -27,6 +29,7 @@ class PermissionUpdate(BaseModel):
     status: str  # approved, rejected
     reject_reason: Optional[str] = None
     table_scope: Optional[Any] = None
+    row_filter: Optional[Any] = None
 
 
 class PermissionResponse(BaseModel):
@@ -39,6 +42,7 @@ class PermissionResponse(BaseModel):
     # 表级/列级范围（JSON 字符串）。前端自行解析：保持原样透出，
     # 免得接口层替调用方决定"空对象算不算授权"这种语义。
     table_scope: Optional[str] = None
+    row_filter: Optional[str] = None
     reason: Optional[str] = None
     status: str
     approved_by: Optional[int] = None
@@ -63,6 +67,7 @@ class UserAccessResponse(BaseModel):
     databases: str  # JSON string
     permission_type: str
     table_scope: Optional[str] = None
+    row_filter: Optional[str] = None
     granted_by: int
     granted_at: datetime
     expires_at: Optional[datetime] = None

@@ -133,6 +133,26 @@
             </div>
           </div>
 
+          <!-- 行级过滤 -->
+          <div>
+            <label class="block text-[11px] font-semibold text-gray-500 uppercase tracking-wider mb-2">
+              行过滤条件
+              <span class="text-gray-600 font-normal normal-case">可选；留空 = 不限行</span>
+            </label>
+            <textarea v-model="rowFilterText" rows="3"
+              class="input-field text-sm font-mono resize-none"
+              placeholder="每行一张表：&#10;orders: tenant_id = 7&#10;*: tenant_id = 7"></textarea>
+            <p class="text-[10px] text-gray-500 mt-1.5 leading-relaxed">
+              格式 <code class="text-gray-400">表: 条件</code>，条件是 SQL 的 WHERE 片段；
+              写 <code class="text-gray-400">*</code> 表示对所有被授权的表生效（租户隔离常用）。
+              <b class="text-gray-400">平台会把它拼进你的查询</b>，所以只看得到满足条件的行。
+            </p>
+            <p v-if="rowFilterError" class="text-[10px] text-red-400 mt-1">{{ rowFilterError }}</p>
+            <p v-else-if="rowFilterPreview" class="text-[10px] text-gray-500 mt-1">
+              将限制：{{ rowFilterPreview }}
+            </p>
+          </div>
+
           <!-- 申请理由 -->
           <div>
             <label class="block text-[11px] font-semibold text-gray-500 uppercase tracking-wider mb-1.5">申请理由</label>
@@ -219,12 +239,66 @@ const scopePreview = computed(() => {
     .join('、')
 })
 
+/** 行过滤：`表: 条件` 每行一条，`*` 表示所有被授权表 */
+const rowFilterText = ref('')
+const rowFilterError = ref('')
+
+function validateFilter(expr: string): string {
+  if (!expr.trim()) return '条件是空的'
+  if (expr.length > 500) return '条件过长（上限 500 字符）'
+  for (const bad of [';', '--', '/*', '*/', '#']) {
+    if (expr.includes(bad)) return `不能包含 ${bad}（会把语句拆坏）`
+  }
+  let depth = 0
+  let quote = ''
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i]
+    if (quote) {
+      if (ch === '\\') { i++; continue }
+      if (ch === quote) quote = ''
+      continue
+    }
+    if (ch === "'" || ch === '"') { quote = ch; continue }
+    if (ch === '(') depth++
+    if (ch === ')') { depth--; if (depth < 0) return '括号不配平' }
+  }
+  if (quote) return '引号没有闭合'
+  if (depth !== 0) return '括号不配平'
+  return ''
+}
+
+/** 解析失败返回 error 而不是丢弃：少了过滤条件等于多拿了行 */
+function parseRowFilter(text: string): { filter: Record<string, string> | null; error: string } {
+  const out: Record<string, string> = {}
+  for (const raw of text.split('\n')) {
+    const line = raw.trim()
+    if (!line) continue
+    const idx = line.search(/[:：]/)
+    if (idx < 0) return { filter: null, error: `缺少冒号：${line}` }
+    const table = line.slice(0, idx).trim()
+    const expr = line.slice(idx + 1).trim()
+    if (!table) return { filter: null, error: `表名为空：${line}` }
+    const err = validateFilter(expr)
+    if (err) return { filter: null, error: `${table}：${err}` }
+    out[table] = expr
+  }
+  if (!Object.keys(out).length) return { filter: null, error: '' }
+  return { filter: out, error: '' }
+}
+
+const rowFilterPreview = computed(() => {
+  const { filter, error } = parseRowFilter(rowFilterText.value)
+  if (error || !filter) return ''
+  return Object.entries(filter).map(([t, e]) => `${t}: ${e}`).join('；')
+})
+
 const selectedInstance = computed(() => 
   instances.value.find(i => i.id === form.value.instance_id)
 )
 
 const canSubmit = computed(() => {
   if (form.value.instance_id <= 0 || !form.value.databases.length) return false
+  if (parseRowFilter(rowFilterText.value).error) return false
   if (scopeMode.value === 'table') {
     return parseScope(scopeText.value).error === ''
   }
@@ -262,7 +336,17 @@ async function submit() {
       scopeError.value = ''
       table_scope = scope
     }
-    await permissionApi.apply({ ...form.value, table_scope } as any)
+
+    const { filter, error: filterErr } = parseRowFilter(rowFilterText.value)
+    if (filterErr) {
+      rowFilterError.value = filterErr
+      submitting.value = false
+      return
+    }
+    rowFilterError.value = ''
+    const row_filter = filter && Object.keys(filter).length ? filter : null
+
+    await permissionApi.apply({ ...form.value, table_scope, row_filter } as any)
     emit('applied')
   } catch (e: any) {
     alert(e?.detail || '申请提交失败')

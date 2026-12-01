@@ -78,6 +78,35 @@ def _is_write_sql(sql: str) -> bool:
     return not text.lower().startswith(_READONLY_FIRST)
 
 
+async def _scope_guard(db, user_id: int, instance_id: int, database: str, sql: str):
+    """表/列授权 + 行过滤的统一入口。不允许时直接抛 403，允许时返回改写后的 SQL。
+
+    单独抽出来是为了让查询与导出**走同一个判定**：两处各写一遍迟早会分叉，
+    而分叉的表现是「查询看得见被拦、导出那条路悄悄漏了」。
+    """
+    from services import sql_scope
+    try:
+        decision = await PermissionService.check_and_rewrite(
+            db, user_id, instance_id, database, sql
+        )
+    except sql_scope.RowFilterError as e:
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "ROW_FILTER_CONFIG",
+                    "message": f"该授权上的行过滤配置不可用：{e}"},
+        )
+    if not decision.allowed:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": decision.code,
+                "message": decision.reason,
+                "tables": sorted(decision.tables),
+            },
+        )
+    return decision
+
+
 def _is_write_command(sql: str, db_type: str) -> bool:
     """按数据库类型判定是否为写操作（Redis 用命令白名单，其余用 SQL 首关键字）"""
     if (db_type or "").lower() == "redis":
@@ -137,27 +166,27 @@ async def execute_query(
     # 优先尝试按实例查找，如果找不到再按连接查找
     instance = await InstanceService.get_instance(db, body.connection_id)
     conn = None
+    exec_sql = body.sql
+    applied_filters: list = []
 
     if instance:
         # 新版：基于实例的查询，需要检查权限
         if current_user.role != "admin":
             if not await PermissionService.check_user_access(db, current_user.id, instance.id, body.database or instance.database):
                 raise HTTPException(status_code=403, detail="您没有权限访问此数据库")
-            # 表级/列级授权。库级授权（table_scope 为 NULL）直接放行，
-            # 不解析 SQL —— 老权限模型下这一步零开销。
-            decision = await PermissionService.check_sql_scope(
+            # 表级/列级授权 + 行级过滤。库级授权且无行过滤时整条链路零改写。
+            #
+            # 注意：执行必须用 decision.sql —— 行过滤是把 WHERE 谓词注进去的，
+            # 用 body.sql 跑等于把过滤当摆设，而且不会报错、只会静默漏数据。
+            decision = await _scope_guard(
                 db, current_user.id, instance.id,
                 body.database or instance.database, body.sql,
             )
-            if not decision.allowed:
-                raise HTTPException(
-                    status_code=403,
-                    detail={
-                        "code": "SCOPE_DENIED",
-                        "message": decision.reason,
-                        "tables": sorted(decision.tables),
-                    },
-                )
+            exec_sql = decision.sql or body.sql
+            if decision.applied:
+                applied_filters = [{"table": t, "expr": e} for t, e in decision.applied]
+        else:
+            exec_sql = body.sql
         password = InstanceService.get_decrypted_password(instance)
         conn = instance
         conn_type = "instance"
@@ -170,6 +199,7 @@ async def execute_query(
             raise HTTPException(status_code=403, detail="您没有权限使用此连接")
         password = ConnectionService.get_decrypted_password(conn)
         conn_type = "connection"
+        exec_sql = body.sql
 
     # P0-3：写语句需要 write 权限（readonly 角色全局禁写）
     if _is_write_command(body.sql, getattr(conn, "db_type", "")):
@@ -255,15 +285,15 @@ async def execute_query(
         effective_limit = body.limit if body.limit is not None else (conn.limit or 200)
 
         if conn.db_type in ("mysql", "tidb", "oceanbase", "starrocks", "doris"):
-            result = await MySQLExecutor.execute_query(conn, password, body.database or conn.database, body.sql, effective_limit)
+            result = await MySQLExecutor.execute_query(conn, password, body.database or conn.database, exec_sql, effective_limit)
         elif conn.db_type in ("postgresql", "opengauss", "greenplum"):
-            result = await PostgreSQLExecutor.execute_query(conn, password, body.database or conn.database, body.sql, effective_limit)
+            result = await PostgreSQLExecutor.execute_query(conn, password, body.database or conn.database, exec_sql, effective_limit)
         elif conn.db_type == "clickhouse":
-            result = await ClickHouseExecutor.execute_query(conn, password, body.database or conn.database, body.sql, effective_limit)
+            result = await ClickHouseExecutor.execute_query(conn, password, body.database or conn.database, exec_sql, effective_limit)
         elif conn.db_type == "dm8":
-            result = await DM8Executor.execute_query(conn, password, body.database or conn.database, body.sql, effective_limit)
+            result = await DM8Executor.execute_query(conn, password, body.database or conn.database, exec_sql, effective_limit)
         elif conn.db_type == "mongodb":
-            result = await MongoDBExecutor.execute_query(conn, password, body.database or conn.database, body.sql, effective_limit)
+            result = await MongoDBExecutor.execute_query(conn, password, body.database or conn.database, exec_sql, effective_limit)
         elif conn.db_type == "redis":
             # P1 修复：Redis 危险命令过滤
             _check_redis_command_safety(body.sql)
@@ -283,6 +313,16 @@ async def execute_query(
                     )
             except Exception:
                 pass  # 脱敏失败不影响正常返回
+
+        # ── 行级过滤提示 ──────────────────────────────────────
+        # 过滤必须是「看得见」的：静默过滤会让人拿这份结果去做汇总，
+        # 还以为自己拿到的是全量。宁可多一行提示，不要一次错口径。
+        if applied_filters:
+            result["row_filters"] = applied_filters
+            result["row_filter_note"] = (
+                "已按行级权限过滤，结果不包含未授权行；"
+                "COUNT/SUM 等聚合也只覆盖授权范围内的行"
+            )
 
         # BackgroundTask 传 db=None，让 log_query 自己开独立 session 写入
         background_tasks.add_task(
@@ -352,30 +392,32 @@ async def export_data(
     if format not in ("csv", "json"):
         raise HTTPException(status_code=400, detail="仅支持 csv 和 json 导出格式")
 
+    # P0 修复（2026-11-03）：导出仅允许只读语句，堵住绕过工单审批执行 DML/DDL 的通道
+    #
+    # 顺序很关键：先只读校验（它会剥注释、去尾分号，等于重写一遍语句），
+    # 再做行过滤注入。反过来先注入、后剥注释的话，注入位置是拿带注释的
+    # 原文算的，剥完注释位置全偏移，切出来的就是半截语句。
+    try:
+        body.sql = ensure_readonly_sql(body.sql, "导出 SQL")
+    except SqlSafetyError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
     # P0 修复：导出接口添加权限校验
     instance = await InstanceService.get_instance(db, body.connection_id)
     conn = None
+    exec_sql = body.sql
     if instance:
         # 权限校验
         if current_user.role != "admin":
             if not await PermissionService.check_user_access(db, current_user.id, instance.id, body.database or instance.database):
                 raise HTTPException(status_code=403, detail="您没有权限导出此数据库数据")
-            # 导出必须与查询走同一套表/列判定，否则「查询被拦、导出能拿」
-            # 就成了绕过通道 —— 列级授权的意义就是把数据限制在授权列上。
-            # 注意放在 ensure_readonly_sql 之前也无所谓：这里判的是范围不是语义。
-            decision = await PermissionService.check_sql_scope(
+            # 导出必须与查询走同一套判定（表/列 + 行过滤），否则
+            # 「查询被拦、导出能拿」就成了绕过通道。
+            decision = await _scope_guard(
                 db, current_user.id, instance.id,
                 body.database or instance.database, body.sql,
             )
-            if not decision.allowed:
-                raise HTTPException(
-                    status_code=403,
-                    detail={
-                        "code": "SCOPE_DENIED",
-                        "message": decision.reason,
-                        "tables": sorted(decision.tables),
-                    },
-                )
+            exec_sql = decision.sql or body.sql
         password = InstanceService.get_decrypted_password(instance)
         conn = instance
     else:
@@ -387,21 +429,15 @@ async def export_data(
             raise HTTPException(status_code=403, detail="您没有权限使用此连接")
         password = ConnectionService.get_decrypted_password(conn)
 
-    # P0 修复（2026-11-03）：导出仅允许只读语句，堵住绕过工单审批执行 DML/DDL 的通道
-    try:
-        body.sql = ensure_readonly_sql(body.sql, "导出 SQL")
-    except SqlSafetyError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
     try:
         if conn.db_type in ("mysql", "tidb", "oceanbase", "starrocks", "doris"):
-            result = await MySQLExecutor.execute_query(conn, password, body.database or conn.database, body.sql, 50000)
+            result = await MySQLExecutor.execute_query(conn, password, body.database or conn.database, exec_sql, 50000)
         elif conn.db_type in ("postgresql", "opengauss", "greenplum"):
-            result = await PostgreSQLExecutor.execute_query(conn, password, body.database or conn.database, body.sql, 50000)
+            result = await PostgreSQLExecutor.execute_query(conn, password, body.database or conn.database, exec_sql, 50000)
         elif conn.db_type == "clickhouse":
-            result = await ClickHouseExecutor.execute_query(conn, password, body.database or conn.database, body.sql, 50000)
+            result = await ClickHouseExecutor.execute_query(conn, password, body.database or conn.database, exec_sql, 50000)
         elif conn.db_type == "dm8":
-            result = await DM8Executor.execute_query(conn, password, body.database or conn.database, body.sql, 50000)
+            result = await DM8Executor.execute_query(conn, password, body.database or conn.database, exec_sql, 50000)
         else:
             raise HTTPException(status_code=400, detail="该数据库类型暂不支持导出")
 

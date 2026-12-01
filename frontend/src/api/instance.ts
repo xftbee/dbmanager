@@ -148,6 +148,12 @@ export interface PermissionApply {
    *   { orders: ['id', 'amount'] }    仅这两列
    */
   table_scope?: Record<string, string | string[]> | null
+  /**
+   * 行级过滤。不传 = 不限行。
+   *   { users: 'tenant_id = 7' }   仅 users 表
+   *   { '*': 'tenant_id = 7' }     所有被授权表（租户隔离）
+   */
+  row_filter?: Record<string, string> | null
 }
 
 export interface Permission {
@@ -158,6 +164,8 @@ export interface Permission {
   permission_type: string
   /** 表级/列级范围（JSON 字符串，null = 整库） */
   table_scope?: string | null
+  /** 行过滤（JSON 字符串，null = 不限行） */
+  row_filter?: string | null
   reason?: string
   status: 'pending' | 'approved' | 'rejected'
   approved_by?: number
@@ -177,6 +185,8 @@ export interface UserAccess {
   permission_type: string
   /** 表级/列级范围（JSON 字符串，null = 整库） */
   table_scope?: string | null
+  /** 行过滤（JSON 字符串，null = 不限行） */
+  row_filter?: string | null
   granted_by: number
   granted_at: string
   expires_at?: string

@@ -17,12 +17,17 @@ class PermissionService:
         # 表级/列级范围在这里就归一化：非法输入直接 ValueError，
         # 不能等到审批通过再发现 —— 那时申请人已经等了一轮。
         scope = sql_scope.normalize_scope(getattr(data, "table_scope", None))
+        # 行过滤同样在入口校验：条件里带 `;` 或注释符会把语句拆坏，
+        # 必须在提交时就拒，不能等到查询时才炸。
+        # 允许与库级范围共存：`{"*": "tenant_id = 7"}` 是租户隔离的常见写法。
+        row_filter = sql_scope.normalize_row_filter(getattr(data, "row_filter", None))
         permission = InstancePermission(
             user_id=user_id,
             instance_id=data.instance_id,
             databases=json.dumps(data.databases),
             permission_type=data.permission_type,
             table_scope=json.dumps(scope) if scope is not None else None,
+            row_filter=json.dumps(row_filter) if row_filter is not None else None,
             reason=data.reason,
             status="pending"
         )
@@ -85,6 +90,11 @@ class PermissionService:
                 table_scope=(json.dumps(sql_scope.normalize_scope(update_data.table_scope))
                              if getattr(update_data, "table_scope", None) is not None
                              else permission.table_scope),
+                # 行过滤同理：审批人可以替申请人加/改条件（只能更严），
+                # 不传就沿用申请单。
+                row_filter=(json.dumps(sql_scope.normalize_row_filter(update_data.row_filter))
+                            if getattr(update_data, "row_filter", None) is not None
+                            else permission.row_filter),
                 from_permission_id=permission.id,
                 granted_by=approver_id
             )
@@ -265,6 +275,110 @@ class PermissionService:
         if scope is None:
             return sql_scope.ScopeDecision(True)
         return sql_scope.check_scope(scope, sql_scope.extract(sql))
+
+    @staticmethod
+    def parse_row_filter(raw) -> Optional[Dict[str, str]]:
+        """解析库里存的行过滤配置。
+
+        与 `parse_scope` 的失败方向**相反**：scope 存坏了返回 `{}`（表越少越安全），
+        行过滤存坏了不能返回 `{}` —— 那等于「不过滤」，一个乱码字段就把行限制放开了。
+        所以这里直接抛 `RowFilterError`，由调用点转成 403，宁可挡住也不静默放行。
+        """
+        if raw is None:
+            return None
+        if isinstance(raw, dict):
+            return sql_scope.normalize_row_filter(raw)
+        try:
+            val = json.loads(raw)
+        except (TypeError, ValueError):
+            raise sql_scope.RowFilterError("行过滤配置不是合法 JSON，权限已失效，请联系管理员")
+        return sql_scope.normalize_row_filter(val)
+
+    @staticmethod
+    async def get_effective_row_filters(
+        db: AsyncSession, user_id: int, instance_id: int,
+        database: Optional[str], tables,
+    ) -> Dict[str, str]:
+        """这些表各自的合并行过滤谓词；不在返回值里的表 = 不限行。
+
+        合并口径跟表/列授权一致 —— **取并集**。并集放到行过滤上就是
+        「只要有一条授权允许看全部行，这张表就不该被过滤」：把两条授权的
+        过滤条件 AND 起来会让权限越加越少，那是错的。
+        """
+        result = await db.execute(
+            select(UserInstanceAccess).where(
+                UserInstanceAccess.user_id == user_id,
+                UserInstanceAccess.instance_id == instance_id,
+            )
+        )
+        accesses = result.scalars().all()
+
+        merged: Dict[str, str] = {}
+        for t in tables:
+            exprs: List[str] = []
+            unrestricted = False
+            for access in accesses:
+                try:
+                    dbs = json.loads(access.databases)
+                except (TypeError, ValueError):
+                    continue
+                if database is not None and database not in dbs:
+                    continue
+                scope = PermissionService.parse_scope(access.table_scope)
+                if scope is not None and "*" not in scope and t not in scope:
+                    continue          # 这条授权根本不含该表
+                rf = PermissionService.parse_row_filter(access.row_filter)
+                if rf is None:
+                    unrestricted = True       # 该表有一条不限行的授权
+                    break
+                expr = rf.get(t) or rf.get("*")
+                if not expr:
+                    unrestricted = True       # 覆盖了该表却没给谓词 = 不限行
+                    break
+                exprs.append(expr)
+            if unrestricted or not exprs:
+                continue
+            merged[t] = (" OR ".join(f"({e})" for e in exprs)
+                         if len(exprs) > 1 else exprs[0])
+        return merged
+
+    @staticmethod
+    async def check_and_rewrite(
+        db: AsyncSession, user_id: int, instance_id: int,
+        database: Optional[str], sql: str,
+    ) -> "sql_scope.ScopeDecision":
+        """表/列判定 + 行过滤注入，返回**实际要执行的 SQL**。
+
+        调用方必须执行 `decision.sql`，不能用原始 SQL —— 否则行过滤形同虚设，
+        而且这种失误不会报错，只会静默漏数据。
+        """
+        scope = await PermissionService.get_effective_scope(
+            db, user_id, instance_id, database
+        )
+        refs = sql_scope.extract(sql)
+
+        # scope 为 None（库级授权）只说明「表不用判」，不代表「行不用过滤」：
+        # 租户隔离场景就是全表 + `tenant_id = 7`。所以这里不能直接 return。
+        if scope is not None:
+            decision = sql_scope.check_scope(scope, refs)
+            if not decision.allowed:
+                return decision
+
+        filters = await PermissionService.get_effective_row_filters(
+            db, user_id, instance_id, database, refs.tables
+        )
+        if not filters:
+            return sql_scope.ScopeDecision(True, sql=sql)
+
+        rewritten = sql_scope.apply_row_filters(sql, refs, filters)
+        if rewritten.blocked:
+            return sql_scope.ScopeDecision(
+                False, rewritten.blocked, tables=set(refs.tables),
+                code="ROW_FILTER_BLOCKED",
+            )
+        return sql_scope.ScopeDecision(
+            True, sql=rewritten.sql, applied=rewritten.applied
+        )
 
     @staticmethod
     async def delete_user_access(db: AsyncSession, user_id: int, instance_id: int) -> bool:

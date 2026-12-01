@@ -36,7 +36,12 @@ async def apply_permission(
     
     # 创建权限申请
     body.databases = valid_dbs
-    permission = await PermissionService.create_permission(db, body, current_user.id)
+    # 范围/行过滤写错是「提交时就该知道」的错误，返回 400 而不是 500：
+    # 前端要能把具体哪一个字段不合法显示给申请人。
+    try:
+        permission = await PermissionService.create_permission(db, body, current_user.id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     await db.commit()
     
     return {"message": "申请已提交", "id": permission.id}
@@ -105,7 +110,10 @@ async def approve_permission(
     if perm.user_id == current_user.id:
         raise HTTPException(status_code=400, detail="不能审批自己的权限申请")
 
-    permission = await PermissionService.approve_permission(db, permission_id, current_user.id, body)
+    try:
+        permission = await PermissionService.approve_permission(db, permission_id, current_user.id, body)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     if not permission:
         raise HTTPException(status_code=404, detail="权限申请不存在")
 
