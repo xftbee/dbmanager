@@ -129,6 +129,8 @@ export interface InstanceHealth {
   /** 覆盖度：已覆盖权重 / 总权重。60 分@1/5 与 60 分@5/5 不是同一个结论 */
   coverage_ratio: number
   uncovered: { key: string; name: string; reason: string; applicable: boolean }[]
+  /** 「这个库没有这一维」的结论，不是待办。与 uncovered 分开，避免把结论说成缺口 */
+  not_applicable?: { key: string; name: string; reason: string }[]
   reason?: string
   computed_at: number
 }

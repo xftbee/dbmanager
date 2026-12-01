@@ -98,7 +98,7 @@ async def template_status(
 
     rows: List[Dict[str, Any]] = []
     for tpl in templates:
-        item = tpl_service.template_dict(tpl, inst.db_type)
+        item = tpl_service.template_dict(tpl, inst.db_type, inst.host)
         rule = rules.get(tpl.name)
         item["installed"] = rule is not None
         item["rule_id"] = rule.id if rule else None

@@ -34,6 +34,7 @@
 分级：score >= 85 绿(good) / 70-84 黄(warn) / < 70 红(critical)
 """
 import logging
+import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -54,6 +55,39 @@ DISK_CRIT_PCT = 90.0
 #: 落在 good 区间，大盘显示绿色。而实际情况是组已经拒绝写入、业务已停。
 #: 分维度加权适合表达「劣化程度」，表达不了「一票否决」，所以这类状态额外封顶。
 MAX_SCORE_ON_WRITE_RISK = 50.0
+
+#: 数据节点（BE/CN）整组离线时的总分上限。
+#:
+#: 这类故障的特征是「越往上看越健康」：FE 正常、SQL 能解析、连接数正常、
+#: 磁盘正常，只有 BE 全挂。加权平均会算出 85 分（落在 good），
+#: 而实际上一条数据都读不出来。Doris 双 BE 全挂却给 100 分就是漏了这一维。
+MAX_SCORE_ON_ALL_NODES_DOWN = 20.0
+
+#: 部分节点离线的总分上限。副本还能顶住查询，但已经在靠冗余撑着，
+#: 再掉一个就彻底不可用，不该显示成绿色。
+MAX_SCORE_ON_NODE_DOWN = 60.0
+
+#: 有「独立数据节点」概念的库类型 → (离线数指标, 节点总数指标)。
+#:
+#: 只有同时能拿到「离线几个」和「一共几个」才有资格算这一维：
+#: 只拿到离线数，`down=0` 既可能是「全部在线」也可能是「一个节点都没读到」，
+#: 这两种情况给同一个分数就是撒谎。TiDB / OceanBase 目前只采到了离线数，
+#: 所以它们的这一维如实显示「已接入但未采集到数据」，而不是假装满分。
+_NODE_METRICS: Dict[str, Tuple[str, str]] = {
+    "doris": ("dbm_doris_backend_down", "dbm_doris_backend_count"),
+    "starrocks": ("dbm_sr_backend_down", "dbm_sr_backend_count"),
+}
+
+#: 有「一组数据节点」这个概念、但当前还没凑齐 (离线数, 总数) 的库类型。
+#:
+#: 它们在语义上该有这一维，所以不能标成「不适用」（那等于说这个库不需要
+#: 盯节点）；但也算不出比例，只能如实说明缺什么。
+_DISTRIBUTED: frozenset = frozenset(
+    {"doris", "starrocks", "tidb", "oceanbase", "clickhouse"}
+)
+
+#: 只采到离线数、没有节点总数的库类型。
+_NODE_DOWN_ONLY: frozenset = frozenset({"tidb", "oceanbase"})
 
 #: 维度声明。
 #:
@@ -95,6 +129,13 @@ DIMENSIONS: Tuple[Dict[str, Any], ...] = (
         "weight": 0.15,
         "requires": ("dbm_replication_delay_seconds",),
         "note": "主备看延迟；MGR 看多数派与成员在线数；非复制架构不输出指标",
+    },
+    {
+        "key": "nodes",
+        "name": "节点存活",
+        "weight": 0.15,
+        "requires": ("dbm_doris_backend_down", "dbm_doris_backend_count"),
+        "note": "数据节点（BE/CN）在线数 / 总数；单机部署无此概念，不适用",
     },
 )
 
@@ -274,6 +315,63 @@ def _score_disk(used_pct: Optional[float], db_type: Optional[str]) -> Dict[str, 
     return _dim("disk", 100, f"磁盘使用率 {used_pct:.0f}%，健康")
 
 
+def _score_nodes(
+    down: Optional[float], total: Optional[float], db_type: Optional[str]
+) -> Dict[str, Any]:
+    """数据节点存活维度。
+
+    为什么单独成维而不是并进「复制」
+    ------------------------------
+    复制维度回答的是「从库跟得上吗」，节点存活回答的是「存储还在吗」。
+    Doris / StarRocks 的 BE 掉线和主备延迟没有任何关系 —— 它们没有
+    `dbm_replication_delay_seconds`，复制维度上永远是「未覆盖」，于是
+    "两个 BE 全挂" 这件事在所有维度上都不出现，健康分照旧 100。
+    这是「看着满分、实际不可用」的典型形态，必须有一维直接盯它。
+    """
+    t = (db_type or "").lower()
+    if db_type and t not in _DISTRIBUTED:
+        return _dim(
+            "nodes", None,
+            f"{db_type} 为单实例部署，没有独立的数据节点概念，该维度不适用",
+            applicable=False,
+        )
+
+    pair = _NODE_METRICS.get(t)
+    if pair is None:
+        if t in _NODE_DOWN_ONLY:
+            # 只采到「几个离线」，没有「一共几个」：down=0 既可能是全部在线，
+            # 也可能是一个节点都没读到。这种情况给 100 分是在赌，不给分才对。
+            return _dim(
+                "nodes", None,
+                f"{db_type} 只采到节点离线数、缺节点总数，凑不出在线比例，暂不计分",
+            )
+        # 拿不到库类型，或分布式库还没接节点指标
+        return _uncovered("nodes", db_type, ())
+    if down is None or total is None:
+        return _uncovered("nodes", db_type, pair)
+
+    bad = int(down)
+    cnt = int(total)
+    if cnt <= 0:
+        # 读到 0 个节点不是「全部在线」，而是「一个都没读到」。
+        # 这里给 100 等于把采集失败说成集群健康 —— 静默缺口的老套路。
+        return _dim("nodes", None, "未读到节点列表（节点为空或采集失败），不计入得分")
+    if bad >= cnt:
+        return _dim(
+            "nodes", 0,
+            f"数据节点全部离线（0/{cnt} 在线），集群无法读写数据",
+            cap=MAX_SCORE_ON_ALL_NODES_DOWN,
+        )
+    if bad > 0:
+        alive = cnt - bad
+        return _dim(
+            "nodes", round(alive / cnt * 100, 1),
+            f"{bad}/{cnt} 个数据节点离线，仅剩 {alive} 个在服务，副本可能不足",
+            cap=MAX_SCORE_ON_NODE_DOWN,
+        )
+    return _dim("nodes", 100, f"数据节点全部在线（{cnt}/{cnt}）")
+
+
 def _n(v: Optional[float]) -> str:
     """计数值的展示格式：整数不带小数点，未知显示 `?`。"""
     if v is None:
@@ -385,7 +483,11 @@ def _aggregate(dims: List[Dict[str, Any]]) -> Tuple[Optional[float], float]:
     返回 100 分会让一个「什么都没采到」的实例看起来比健康实例还好。
     """
     covered = [d for d in dims if d["covered"]]
-    total_raw = sum(d["raw_weight"] for d in dims)
+    # 分母排除「不适用」的维度：`_dim` 的注释写着两者都不进分母，
+    # 但改造前 total_raw 把不适用维度也算进去了 —— MySQL 单实例没有
+    # 「节点存活」这个概念，却因此被算成 5/6 覆盖，界面上看像是漏采。
+    # 不适用是结论（这个库没有这一维），不该计入"还差多少"。
+    total_raw = sum(d["raw_weight"] for d in dims if d["applicable"])
     covered_raw = sum(d["raw_weight"] for d in covered)
     if covered_raw <= 0:
         return None, 0.0
@@ -409,6 +511,7 @@ def _empty(instance_id: int, instance_name: str, reason: str) -> Dict[str, Any]:
         "total_dimensions": len(DIMENSIONS),
         "coverage_ratio": 0.0,
         "uncovered": [],
+        "not_applicable": [],
         "reason": reason,
         "computed_at": time.time(),
     }
@@ -430,6 +533,7 @@ def _build(values: Dict[str, Optional[float]], db_type: Optional[str]) -> List[D
                 "super_read_only": values.get("super_read_only"),
             },
         ),
+        _score_nodes(values.get("node_down"), values.get("node_count"), db_type),
     ]
 
 
@@ -446,7 +550,11 @@ def _pack(
     if not available:
         # 实例不通：这不是「未采集」，是确定性的 0 分，所有维度按 0 计。
         # 覆盖率记 100% —— 结论是确定的（连不上），不是「数据不足」。
+        # 不适用维度（如单实例部署的「节点存活」）保持不适用：连不上
+        # 不等于这个库突然有了「数据节点离线」这件事。
         for d in dims:
+            if not d["applicable"]:
+                continue
             d["score"] = 0.0
             d["covered"] = True
             d["reason"] = "实例无法连接（dbm_up=0）"
@@ -459,10 +567,18 @@ def _pack(
         score = min(score, min(caps))
 
     covered = [d for d in dims if d["covered"]]
+    # `uncovered` 只放「本该有、但这次没测到」的维度 —— 它是待办清单。
+    # 「不适用」是结论（这个库根本没有这一维），混进去会让 MySQL 实例
+    # 永远挂着一条「节点存活：没有数据」，而排查动作根本不存在。
     uncovered = [
         {"key": d["key"], "name": d["name"], "reason": d["reason"], "applicable": d["applicable"]}
         for d in dims
-        if not d["covered"]
+        if not d["covered"] and d["applicable"]
+    ]
+    not_applicable = [
+        {"key": d["key"], "name": d["name"], "reason": d["reason"]}
+        for d in dims
+        if not d["covered"] and not d["applicable"]
     ]
 
     return {
@@ -477,6 +593,7 @@ def _pack(
         "total_dimensions": len(DIMENSIONS),
         "coverage_ratio": ratio,
         "uncovered": uncovered,
+        "not_applicable": not_applicable,
         "computed_at": time.time(),
     }
 
@@ -534,6 +651,13 @@ async def compute_health(
         "mgr_majority_ok": await _last_value_async(f'dbm_mysql_mgr_majority_ok{{instance_id="{iid}"}}'),
         "super_read_only": await _last_value_async(f'dbm_mysql_super_read_only{{instance_id="{iid}"}}'),
     }
+    # 节点存活只在 Doris / StarRocks 上成对可采（离线数 + 总数）。
+    # 取不到就保持 None，`_score_nodes` 据此判「不适用」或「未采集」，
+    # 而不是拿 0 当离线数 —— 那会把一次查询失败说成整组节点掉线。
+    pair = _NODE_METRICS.get((db_type or "").lower())
+    if pair:
+        values["node_down"] = await _last_value_async(f'{pair[0]}{{instance_id="{iid}"}}')
+        values["node_count"] = await _last_value_async(f'{pair[1]}{{instance_id="{iid}"}}')
     return _pack(iid, instance_name, db_type, values, available=up >= 1)
 
 
@@ -548,8 +672,6 @@ async def compute_health_batch(instances: List[Any]) -> Dict[int, Dict[str, Any]
 
     async def _batch(promql_tpl: str) -> Dict[str, float]:
         """正则匹配任一 instance_id，返回 {iid: value}"""
-        import re
-
         alt = "|".join(re.escape(i) for i in ids)
         out: Dict[str, float] = {}
         try:
@@ -579,6 +701,21 @@ async def compute_health_batch(instances: List[Any]) -> Dict[int, Dict[str, Any]
     sro = await _batch('dbm_mysql_super_read_only{{instance_id=~"{ids}"}}')
     up = await _batch('dbm_up{{instance_id=~"{ids}"}}')
 
+    # 节点存活：指标名带库类型前缀，按类型分组各发两条，避免为每个实例
+    # 单独往返（13 种库 × N 实例会变成 26N 次查询）。
+    node_down: Dict[str, float] = {}
+    node_count: Dict[str, float] = {}
+    by_type: Dict[str, List[str]] = {}
+    for inst in instances:
+        t = (getattr(inst, "db_type", None) or "").lower()
+        if t in _NODE_METRICS:
+            by_type.setdefault(t, []).append(str(inst.id))
+    type_ids = {t: "|".join(re.escape(x) for x in v) for t, v in by_type.items()}
+    for t, alt in type_ids.items():
+        dn_metric, cnt_metric = _NODE_METRICS[t]
+        node_down.update(await _batch(f'{dn_metric}{{instance_id=~"{alt}"}}'))
+        node_count.update(await _batch(f'{cnt_metric}{{instance_id=~"{alt}"}}'))
+
     result: Dict[int, Dict[str, Any]] = {}
     for inst in instances:
         iid = str(inst.id)
@@ -598,6 +735,8 @@ async def compute_health_batch(instances: List[Any]) -> Dict[int, Dict[str, Any]
             "mgr_view_size": mgr_view.get(iid),
             "mgr_majority_ok": mgr_majority.get(iid),
             "super_read_only": sro.get(iid),
+            "node_down": node_down.get(iid),
+            "node_count": node_count.get(iid),
         }
         result[inst.id] = _pack(
             inst.id, inst.name, getattr(inst, "db_type", None), values, available=av >= 1

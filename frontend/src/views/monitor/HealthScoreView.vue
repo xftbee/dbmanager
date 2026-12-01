@@ -70,6 +70,21 @@
         </p>
       </div>
 
+      <!--
+        「不适用」与「没数据」是两件事：前者是结论（这个库根本没有这一维，
+        比如单实例 MySQL 没有「数据节点」），后者是待办（该采没采到）。
+        混在一个提示里会让人去补一个不存在的东西。
+      -->
+      <div v-if="health.not_applicable?.length" class="rounded-xl px-4 py-2.5 mb-5"
+        style="background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.07)">
+        <p class="text-[11px] text-gray-600 leading-relaxed">
+          不适用：
+          <span v-for="(u, i) in health.not_applicable" :key="u.key">
+            <b class="text-gray-500">{{ u.name }}</b>（{{ u.reason }}）<span v-if="i < health.not_applicable.length - 1">；</span>
+          </span>
+        </p>
+      </div>
+
       <!-- 维度明细 -->
       <div class="rounded-xl overflow-hidden" style="border: 1px solid rgba(255,255,255,0.07)">
         <table class="w-full border-collapse text-xs">

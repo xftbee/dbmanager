@@ -477,14 +477,28 @@ SEEDS: Dict[str, List[Dict[str, Any]]] = {
 # ── 指标可用性判定 ───────────────────────────────────────────────
 
 
-def metric_available(metric_key: str, db_type: Optional[str]) -> Tuple[bool, str]:
-    """该库类型下这条规则能不能出数。返回 (可用, 不可用原因)"""
+def metric_available(
+    metric_key: str, db_type: Optional[str], host: Optional[str] = None
+) -> Tuple[bool, str]:
+    """该库类型下这条规则能不能出数。返回 (可用, 不可用原因)
+
+    `host` 只用来判断宿主机类指标：`dbm_host_*` 由平台侧的 psutil 采集器
+    产出，只能测到采集器自己所在的那台机器。给远程实例装「主机 CPU 偏高」
+    这类规则，装进去也永远不会触发 —— 而界面上显示「已装 15 条规则」，
+    读者会以为宿主机也在监控。实测 452(Doris)/453(StarRocks) 上
+    `dbm_host_cpu_percent` 一条 series 都没有。
+    """
     meta = TREND_METRICS.get(metric_key)
     if not meta:
         return False, f"指标 {metric_key} 不在趋势清单中，无法构造查询"
     spec_name = meta.get("spec")
     if not spec_name:
         return True, ""
+    if spec_name.startswith("dbm_host_") and host:
+        from services.host_metrics import is_local_host
+
+        if not is_local_host(host):
+            return False, f"实例 {host} 与采集器不同机，宿主机指标采不到"
     if spec_name in _PLATFORM_SPECS or spec_name.startswith("dbm_host_"):
         return True, ""
     if not db_type:
@@ -558,8 +572,12 @@ async def list_templates(db, db_type: Optional[str] = None) -> List[AlertRuleTem
     return list((await db.execute(stmt)).scalars().all())
 
 
-def template_dict(tpl: AlertRuleTemplate, db_type_hint: Optional[str] = None) -> Dict[str, Any]:
-    ok, why = metric_available(tpl.metric, db_type_hint or tpl.db_type)
+def template_dict(
+    tpl: AlertRuleTemplate,
+    db_type_hint: Optional[str] = None,
+    host: Optional[str] = None,
+) -> Dict[str, Any]:
+    ok, why = metric_available(tpl.metric, db_type_hint or tpl.db_type, host)
     meta = TREND_METRICS.get(tpl.metric) or {}
     return {
         "id": tpl.id,
@@ -627,7 +645,7 @@ async def apply_to_instance(
             details.append({"name": tpl.name, "action": "skip", "reason": "模板已禁用"})
             continue
         if only_available:
-            ok, why = metric_available(tpl.metric, db_type)
+            ok, why = metric_available(tpl.metric, db_type, getattr(instance, "host", None))
             if not ok:
                 skipped += 1
                 details.append({"name": tpl.name, "action": "skip", "reason": why})

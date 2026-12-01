@@ -98,10 +98,12 @@ def test_denominator() -> None:
     # 缺的是 slow(0.20) + repl(0.15)，覆盖权重 0.65
     near("缺两维 → coverage_ratio=0.65", h["coverage_ratio"], 0.65)
     near("缺两维 → 权重仍归一化到 1.0", sum(d["weight"] for d in h["dimensions"]), 1.0)
+    # 未覆盖的维度共 3 个：slow / replication 是「缺数据」，
+    # nodes 是「MySQL 单实例没有这个概念」，三者都不该参与打分
     eq("缺两维 → 未覆盖维度权重为 0",
-       [d["weight"] for d in h["dimensions"] if not d["covered"]], [0.0, 0.0])
+       [d["weight"] for d in h["dimensions"] if not d["covered"]], [0.0, 0.0, 0.0])
     eq("缺两维 → 未覆盖维度 score 为 None",
-       [d["score"] for d in h["dimensions"] if not d["covered"]], [None, None])
+       [d["score"] for d in h["dimensions"] if not d["covered"]], [None, None, None])
     eq("缺两维 → uncovered 列出两维", len(h["uncovered"]), 2)
     eq("缺两维 → 得分不受未覆盖维度拖累（仍 100）", h["score"], 100.0)
 
@@ -163,8 +165,11 @@ def test_applicability_text() -> None:
     # 缺数据只能是「尚未采集」而不是「不该有」
     h = _pack(1.5, "pg", "postgresql", {}, True)
     by = {d["key"]: d for d in h["dimensions"]}
-    check("PG 五维全部 applicable（M3 已接入）",
-          all(d["applicable"] for d in h["dimensions"]),
+    # 五维适用；「节点存活」不适用 —— PG 主备是两个实例、不是一组数据节点，
+    # 从库掉线由复制维度负责，不该再开一维重复计一次
+    check("PG 五维 applicable、节点存活不适用",
+          all(d["applicable"] for d in h["dimensions"] if d["key"] != "nodes")
+          and by["nodes"]["applicable"] is False,
           [(d["key"], d["applicable"]) for d in h["dimensions"]])
     # M3 起 PG adapter 已接入，缺数据要说「已接入但没采到」，
     # 而不是让运维去翻一个不存在的 adapter
@@ -199,9 +204,9 @@ def test_applicability_text() -> None:
 
     # 未知库类型：不因为「拿不到 db_type」就把维度从分母抹掉
     h = _pack(3, "unknown", None, {}, True)
-    eq("db_type 未知时仍按 5 维分母", h["total_dimensions"], 5)
-    eq("db_type 未知时五维都 applicable",
-       sum(1 for d in h["dimensions"] if d["applicable"]), 5)
+    eq("db_type 未知时仍按 6 维分母", h["total_dimensions"], 6)
+    eq("db_type 未知时六维都 applicable",
+       sum(1 for d in h["dimensions"] if d["applicable"]), 6)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -360,6 +365,82 @@ async def test_derived_guard() -> None:
 
 
 # ─────────────────────────────────────────────────────────────
+# D2 节点存活维度（Doris / StarRocks BE 掉线）
+# ─────────────────────────────────────────────────────────────
+def test_node_liveness() -> None:
+    """BE 全部离线必须把健康分打下来。
+
+    Doris 双 BE 全挂时，FE 正常、SQL 能解析、连接数正常、磁盘正常 ——
+    旧口径给 100 分并显示"健康"。这一维就是为了堵住这个静默缺口。
+    """
+    from services.health_score import (
+        MAX_SCORE_ON_ALL_NODES_DOWN,
+        MAX_SCORE_ON_NODE_DOWN,
+        _pack,
+    )
+
+    section("D2 节点存活维度")
+
+    base = {
+        "connections": 10, "connections_limit": 500, "slow_queries_rate": 0.0,
+        "lock_waits": 0.0, "disk_used_pct": 30.0,
+    }
+
+    # 全挂：必须封顶，不能只是"扣一点分"
+    h = _pack(1, "doris-down", "doris", dict(base, node_down=2, node_count=2), True)
+    by = {d["key"]: d for d in h["dimensions"]}
+    eq("双 BE 全挂 → 节点维度 0 分", by["nodes"]["score"], 0.0)
+    eq("双 BE 全挂 → 总封顶到 20", h["score"], MAX_SCORE_ON_ALL_NODES_DOWN)
+    eq("双 BE 全挂 → 不再显示健康", h["level"], "critical")
+    check("双 BE 全挂 → 文案点明无法读写",
+          "无法读写" in by["nodes"]["reason"], by["nodes"]["reason"])
+
+    # 部分掉线：仍可用但已在靠冗余撑着
+    h = _pack(2, "doris-half", "doris", dict(base, node_down=1, node_count=2), True)
+    by = {d["key"]: d for d in h["dimensions"]}
+    eq("半挂 → 节点维度按在线比例给分", by["nodes"]["score"], 50.0)
+    eq("半挂 → 总封顶到 60", h["score"], MAX_SCORE_ON_NODE_DOWN)
+    eq("半挂 → level=critical", h["level"], "critical")
+
+    # 全在线
+    h = _pack(3, "doris-ok", "doris", dict(base, node_down=0, node_count=2), True)
+    by = {d["key"]: d for d in h["dimensions"]}
+    eq("全部在线 → 节点维度满分", by["nodes"]["score"], 100.0)
+    eq("全部在线 → 总分 100", h["score"], 100.0)
+
+    # 读到 0 个节点 = 采集异常，不能当"全在线"给满分
+    h = _pack(4, "doris-empty", "doris", dict(base, node_down=0, node_count=0), True)
+    by = {d["key"]: d for d in h["dimensions"]}
+    check("节点数为 0 时不算覆盖", by["nodes"]["covered"] is False, str(by["nodes"]))
+    check("节点数为 0 的文案说清是没读到", "未读到" in by["nodes"]["reason"],
+          by["nodes"]["reason"])
+
+    # 只采到离线数、没有总数 → 不许给分（TiDB / OceanBase 现状）
+    h = _pack(5, "tidb", "tidb", dict(base, node_down=0), True)
+    by = {d["key"]: d for d in h["dimensions"]}
+    check("缺总数时不给分", by["nodes"]["covered"] is False, str(by["nodes"]))
+    check("缺总数时说明缺的是总数",
+          "缺节点总数" in by["nodes"]["reason"], by["nodes"]["reason"])
+
+    # 单实例部署：不适用，且不进入 uncovered（那不是待办）。
+    # 这里带上全部五维数据，确保 uncovered 为空只是因为「节点不适用」
+    h = _pack(6, "mysql", "mysql", dict(base, replication_delay=0.0), True)
+    by = {d["key"]: d for d in h["dimensions"]}
+    eq("MySQL 节点维度不适用", by["nodes"]["applicable"], False)
+    eq("不适用维度不进 uncovered", [u["key"] for u in h["uncovered"]], [])
+    eq("不适用维度另列一处", [u["key"] for u in h["not_applicable"]], ["nodes"])
+    near("不适用维度不拉低覆盖率", h["coverage_ratio"], 1.0)
+
+    # 实例不可达时，不适用维度不能被顺手改成 0 分
+    h = _pack(7, "down", "mysql", {}, False)
+    by = {d["key"]: d for d in h["dimensions"]}
+    check("不可达时节点维度仍不适用",
+          by["nodes"]["applicable"] is False and by["nodes"]["covered"] is False,
+          str(by["nodes"]))
+    near("不可达时覆盖率仍为 1.0", h["coverage_ratio"], 1.0)
+
+
+# ─────────────────────────────────────────────────────────────
 # E 规则模板
 # ─────────────────────────────────────────────────────────────
 async def test_templates() -> None:
@@ -418,6 +499,20 @@ async def test_templates() -> None:
         check("平台层指标对所有库类型可用", ok)
         ok, why = rts.metric_available("不存在的指标", "mysql")
         check("未知指标判为不可用", not ok, why)
+
+        # 宿主机指标只能测到采集器所在的那台机器。远程实例装这类规则
+        # 永远不会触发，可 status 却显示「已装 N 条」—— 实测 452/453 上
+        # dbm_host_cpu_percent 一条 series 都没有。装了等于没装。
+        ok, why = rts.metric_available("host_cpu", "doris", "10.255.255.9")
+        check("远程实例的宿主机规则判为不可用", not ok, why)
+        check("原因点明不同机", "不同机" in why, why)
+        ok, _ = rts.metric_available("host_cpu", "doris", "127.0.0.1")
+        check("同机实例的宿主机规则仍可用", ok)
+        ok, _ = rts.metric_available("host_cpu", "doris", None)
+        check("未提供 host 时不误判（保持向后兼容）", ok)
+        # 非宿主机指标不受影响
+        ok, _ = rts.metric_available("doris_backend_down", "doris", "10.255.255.9")
+        check("业务指标不受同机判定影响", ok)
 
         # apply：临时实例，跑完即删，不污染真实数据
         tmp = DbInstance(
@@ -483,6 +578,7 @@ async def main_async() -> int:
     test_applicability_text()
     test_disk_scale()
     test_mgr_replication()
+    test_node_liveness()
     await test_derived_guard()
 
     try:
