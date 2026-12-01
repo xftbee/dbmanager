@@ -128,6 +128,33 @@ SQL → sql_scope.extract() → SqlRefs(tables, columns, has_star, unparsed)
 | `SELECT id FROM labdb2.secret` | 拒：没有表 secret 的授权 |
 | `export ... SELECT * FROM lab_user` | 拒 `SCOPE_DENIED`（与查询同一判定） |
 
+### HTTP 链路冒烟（`tests/scope_http_smoke.py`）
+
+上面 E 段与端到端都证明「判定逻辑对」，但仍证明不了「拦截接在真实路径上」。
+本轮主线就是「有配置、没效果」，所以补一个真造用户、真登录、真打
+`/query/execute` 与 `/query/export` 的冒烟脚本（授 `dbmanager.users(id, username)`，11 项）：
+
+```
+cd backend && source venv/bin/activate && python tests/scope_http_smoke.py
+```
+
+| 语句 | 期望 |
+|---|---|
+| `SELECT * FROM users` | 403（列级授权下 star 拒绝） |
+| `SELECT id, username FROM users` | 200 |
+| `SELECT id, hashed_password FROM users` | 403 |
+| `SELECT * FROM db_instances` | 403（未授权表） |
+| `SELECT count(*) FROM users` | 403（`count(*)` 也算 star） |
+| `WITH t AS (...) SELECT * FROM t` | 403（CTE 不可静态判定） |
+| `SELECT 1` | 200（不碰表） |
+| `SELECT u.id FROM users u JOIN db_instances d` | 403（多表） |
+| `UPDATE users SET username=username` | 403（read 不能写） |
+| 拒绝响应体 | `detail.code == "SCOPE_DENIED"`，前端可展示原因 |
+| `POST /query/export` + `SELECT *` | 403（导出与查询同口径） |
+
+脚本自带建用户 / 授权 / 清理（含 `audit_logs` 外键），可重复执行；
+不并入 `run_all.py`，因为它依赖「实例 1 = 本机 MySQL」这一具体环境。
+
 ---
 
 ## 八、已知缺口
