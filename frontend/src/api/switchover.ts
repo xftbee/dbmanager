@@ -168,7 +168,9 @@ export const switchoverApi = {
   syncTopology: () =>
     http.post('/switchover/topology/sync') as unknown as Promise<{
       created: number
-      skipped: number
+      updated: number
+      removed: number
+      unchanged: number
       groups: number
     }>,
 }

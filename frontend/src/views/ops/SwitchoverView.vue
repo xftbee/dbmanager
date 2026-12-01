@@ -18,8 +18,8 @@
         </button>
         <button class="px-3 py-1.5 text-xs rounded-lg transition"
           style="background:rgba(255,255,255,0.05); color:#8b949e; border:1px solid rgba(255,255,255,0.1)"
-          :disabled="syncing" @click="syncTopology" title="把实时发现的复制关系登记进拓扑表">
-          {{ syncing ? '登记中…' : '补登记拓扑' }}
+          :disabled="syncing" @click="syncTopology" title="按实时状态校正拓扑：缺的补、错的改、主节点残留的反向关系清掉">
+          {{ syncing ? '校正中…' : '校正拓扑' }}
         </button>
       </div>
     </div>
@@ -528,7 +528,8 @@ async function syncTopology() {
   notice.value = ''
   try {
     const res = await switchoverApi.syncTopology()
-    notice.value = `拓扑补登记完成：新增 ${res.created} 条，已存在 ${res.skipped} 条（共 ${res.groups} 个组）`
+    const parts = [`新增 ${res.created} 条`, `修正 ${res.updated} 条`, `清除反向 ${res.removed} 条`, `无变化 ${res.unchanged} 条`]
+    notice.value = `拓扑校正完成：${parts.join('，')}（共 ${res.groups} 个组）`
     await load(true)
   } catch (e: any) {
     error.value = e?.response?.data?.detail || e?.message || '补登记失败'

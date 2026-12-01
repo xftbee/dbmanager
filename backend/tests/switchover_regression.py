@@ -36,6 +36,7 @@ from models import (  # noqa: E402,F401
 )
 from models.instance import DbInstance  # noqa: E402
 from models.switchover import SwitchoverTask  # noqa: E402
+from models.topology import InstanceTopology  # noqa: E402
 from services import switchover_service as svc  # noqa: E402
 
 PASS, FAIL, SKIP = "✅", "❌", "⏭"
@@ -298,6 +299,51 @@ async def test_task_store() -> None:
             await db.commit()
 
 
+# ── B2. 拓扑校正 ────────────────────────────────────────────────────────────
+
+async def test_topology_sync() -> None:
+    """切换之后主从角色互换，拓扑必须跟着改，不能只补不纠。
+
+    2026-12-01 换机器时库里就留了一条 mgr1→mgr2 的反向关系（mgr1 已是主），
+    当时 sync 只补不改，所以纠不回来；爆炸半径顺着它算出来的面全是反的。
+    """
+    async with AsyncSessionLocal() as db:
+        res = await svc.sync_topology(db)
+        check("校正返回四类计数",
+              all(k in res for k in ("created", "updated", "removed", "unchanged")), str(res))
+
+        data = await svc.list_candidates(db)
+        primaries = [int(g["primary"]["instance_id"]) for g in data["groups"]
+                     if (g.get("primary") or {}).get("instance_id")]
+        if not primaries:
+            skip("拓扑校正（主节点判据）", "当前没有可识别的复制组")
+            return
+
+        rows = (await db.execute(select(InstanceTopology).where(
+            InstanceTopology.instance_id.in_(primaries)))).scalars().all()
+        check("主节点没有父关系", not rows, f"残留 {[r.instance_id for r in rows]}")
+
+        pid = primaries[0]
+        members = [int(m["instance_id"]) for g in data["groups"] for m in g["members"]
+                   if m.get("instance_id") and int(m["instance_id"]) != pid]
+        if not members:
+            skip("反向残留可清除", "组里没有第二个成员")
+            return
+
+        # 故意造一条「主 → 成员」的反向关系，再校正一次，应当被清掉
+        await db.execute(delete(InstanceTopology).where(InstanceTopology.instance_id == pid))
+        await db.commit()
+        db.add(InstanceTopology(instance_id=pid, parent_instance_id=members[0],
+                                relation_type="cluster_member_of", note="测试故意造错"))
+        await db.commit()
+
+        res2 = await svc.sync_topology(db)
+        left = (await db.execute(select(InstanceTopology).where(
+            InstanceTopology.instance_id == pid))).scalars().first()
+        check("反向残留被清除", left is None, f"removed={res2.get('removed')}")
+        check("清除计数如实上报", int(res2.get("removed") or 0) >= 1, str(res2))
+
+
 # ── C. 真机预检（只读）─────────────────────────────────────────────────────
 
 async def test_live_precheck() -> None:
@@ -363,6 +409,12 @@ async def main() -> int:
         await test_task_store()
     except Exception as e:  # noqa: BLE001
         check("任务落库", False, str(e)[:200])
+
+    print("\n── B2. 拓扑校正 ──")
+    try:
+        await test_topology_sync()
+    except Exception as e:  # noqa: BLE001
+        check("拓扑校正", False, str(e)[:200])
 
     print("\n── C. 真机预检 ──")
     try:

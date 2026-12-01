@@ -41,7 +41,7 @@ from sqlalchemy import select
 from db.database import AsyncSessionLocal
 from models.instance import DbInstance
 from models.switchover import SwitchoverTask
-from models.topology import InstanceTopology
+from models.topology import InstanceTopology, RELATION_TYPES
 from services.change_service import ChangeService
 from services.instance_service import InstanceService
 
@@ -2040,32 +2040,59 @@ async def _record_change(ctx: Dict[str, Any], task_id: int, outcome: str,
 # ── 拓扑同步（手工触发）────────────────────────────────────────────────────
 
 async def sync_topology(db) -> Dict[str, Any]:
-    """把实时发现的复制关系批量登记进拓扑表。
+    """按实时状态校正拓扑关系。
 
     存在的意义：`instance_topology` 一直是「有人记得登记才有」的状态，
-    实验环境里 MGR 三个节点至今没有关系记录，爆炸半径和告警收敛都用不上。
-    这个入口按**实时状态**补登记，已存在的关系不动。
+    实验环境里 MGR 三个节点长期没有关系记录，爆炸半径和告警收敛都用不上。
+
+    口径是**以实时状态为准**，不是「只补不改」：切换之后主从角色会互换，
+    只补不改会把「主 → 旧主」这种反向关系一直留着 —— 2026-12-01 切 IP 之后
+    库里就有一条 mgr1→mgr2 的残留（当时 mgr1 已经是主），拓扑一错，
+    爆炸半径顺着它算出来的影响面全是反的。所以这里同时补、改、删。
     """
     data = await list_candidates(db, force=True)
-    created, skipped = 0, 0
+    existing = {int(t.instance_id): t for t in
+                (await db.execute(select(InstanceTopology))).scalars().all()}
+
+    expected: Dict[int, Tuple[int, str]] = {}
+    primaries = set()
     for g in data["groups"]:
         primary = (g.get("primary") or {}).get("instance_id")
         if not primary:
             continue
+        primaries.add(int(primary))
+        rel = "cluster_member_of" if g["action"] == "mgr_set_primary" else "replica_of"
         for m in g["members"]:
             iid = m.get("instance_id")
             if not iid or int(iid) == int(primary):
                 continue
-            exists = (await db.execute(select(InstanceTopology).where(
-                InstanceTopology.instance_id == int(iid)))).scalars().first()
-            if exists:
-                skipped += 1
-                continue
-            db.add(InstanceTopology(
-                instance_id=int(iid), parent_instance_id=int(primary),
-                relation_type="cluster_member_of" if g["action"] == "mgr_set_primary"
-                else "replica_of",
-                note="按实时状态自动登记"))
+            expected[int(iid)] = (int(primary), rel)
+
+    created = updated = removed = unchanged = 0
+
+    # 1) 主节点不该有父：清掉切换后残留的反向关系
+    for iid in primaries:
+        row = existing.get(iid)
+        if row is not None and row.relation_type in RELATION_TYPES:
+            await db.delete(row)
+            existing.pop(iid, None)
+            removed += 1
+
+    # 2) 缺的补、错的改
+    for iid, (pid, rel) in expected.items():
+        row = existing.get(iid)
+        if row is None:
+            db.add(InstanceTopology(instance_id=iid, parent_instance_id=pid,
+                                    relation_type=rel, note="按实时状态自动校正"))
             created += 1
+        elif int(row.parent_instance_id or 0) != pid or row.relation_type != rel:
+            row.parent_instance_id = pid
+            row.relation_type = rel
+            row.note = "按实时状态自动校正"
+            updated += 1
+        else:
+            unchanged += 1
+
     await db.commit()
-    return {"created": created, "skipped": skipped, "groups": len(data["groups"])}
+    return {"created": created, "updated": updated, "removed": removed,
+            "unchanged": unchanged, "groups": len(data["groups"])}
