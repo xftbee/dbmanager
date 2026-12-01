@@ -342,8 +342,9 @@ class DataAccessPolicy:
         masked = self.masked_column_summary()
         if masked:
             parts.append(f"脱敏 {len(masked)} 列")
-        if self.can_write:
-            parts.append("可写")
+        # 把读写也写进来：审计里只有「范围」，事后仍要再查一次授权表才能
+        #回答「他当时能不能写」。
+        parts.append("可写" if self.can_write else "只读")
         return "；".join(parts)
 
     def summary(self) -> Dict[str, Any]:
