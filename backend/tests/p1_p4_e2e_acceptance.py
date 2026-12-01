@@ -294,6 +294,24 @@ def phase_p1(api: Api, ctx: Dict[str, Any]) -> None:
         check("P1", "动态基线检测跑通一轮", False, f"{type(e).__name__}: {e}")
 
 
+
+
+
+def _reset_topo_pair(api, a: int, b: int) -> None:
+    """清掉 a、b 之间的拓扑关系，让用例可重复执行。
+
+    走 API 而不是直连库：这一段本来就是同步代码（httpx 客户端），
+    在里面 await 异步 session 会直接 SyntaxError。
+    只动这两点之间的边，别处的真实拓扑不碰。
+    """
+    for iid in (a, b):
+        try:
+            api.delete(f"/api/v1/topology/{iid}")   # 本来没有就 404，忽略
+        except Exception:  # noqa: BLE001
+            pass
+
+
+
 async def _run_baseline_once() -> Tuple[Dict[str, Any], List[int]]:
     """真实调用 AnomalyDetector.detect_once，返回 (stats, 本轮新建事件 id)"""
     from sqlalchemy import func, select
@@ -798,7 +816,13 @@ def phase_p4(api: Api, ctx: Dict[str, Any]) -> None:
     check("P4", "关系类型枚举", code == 200 and "replica_of" in types, f"{types}")
 
     # 建一条临时关系（实例 2 → 实例 1），验证写入与爆炸半径
+    #
+    # 先清掉两个方向上的残留：这条用例以前在失败时会把关系留在库里，
+    # 下一次跑「建关系」就先撞上环检测（400），「删关系」又 404，
+    # 于是**一次失败之后每次都失败**。用例必须能重复跑，所以开跑前重置。
     child_id = 2 if 2 != INSTANCE_ID else 15
+    _reset_topo_pair(api, INSTANCE_ID, child_id)
+
     code, body = api.put(f"/api/v1/topology/{child_id}",
                          json={"parent_instance_id": INSTANCE_ID,
                                "relation_type": "replica_of",
@@ -819,10 +843,14 @@ def phase_p4(api: Api, ctx: Dict[str, Any]) -> None:
                          json={"parent_instance_id": child_id, "relation_type": "replica_of"})
     check("P4", "成环被拒（400）", code == 400, f"HTTP {code}, {str(body)[:80]}")
 
-    # 解除临时关系
-    code, _ = api.delete(f"/api/v1/topology/{child_id}")
-    check("P4", "解除拓扑关系", code in (200, 204), f"HTTP {code}")
-    ctx["topo_child"] = None
+    # 解除临时关系。无论上面断言是否通过都要清干净：
+    # 残留会在下一轮变成「环」，让整段拓扑验收连环失败。
+    try:
+        code, _ = api.delete(f"/api/v1/topology/{child_id}")
+        check("P4", "解除拓扑关系", code in (200, 204), f"HTTP {code}")
+    finally:
+        _reset_topo_pair(api, INSTANCE_ID, child_id)
+        ctx["topo_child"] = None
 
     # ── 宿主机证据（RCA 侧，已在 P2 验过 supported；这里看数值合理性）──
     rca = ctx.get("rca") or {}
