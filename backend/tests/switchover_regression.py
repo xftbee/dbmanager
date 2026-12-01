@@ -311,6 +311,20 @@ async def test_topology_sync() -> None:
         res = await svc.sync_topology(db)
         check("校正返回四类计数",
               all(k in res for k in ("created", "updated", "removed", "unchanged")), str(res))
+        # 角色冲突必须上报：库里同时存在 a→b 与 b→a 时，发现逻辑会给出两个
+        # 互相矛盾的组（a 主 / b 主）。第一版没处理，导致「先删父关系、再插父关系」
+        # 在同一次 flush 里重排成 INSERT→DELETE，第二次同步必撞唯一键。
+        check("冲突实例如实上报（不静默择一）", "conflicts" in res,
+              f"conflicts={res.get('conflicts')}")
+
+        # 幂等：连续两次同步不应当抛异常
+        try:
+            res_again = await svc.sync_topology(db)
+            ok = isinstance(res_again, dict)
+        except Exception as e:  # noqa: BLE001
+            ok = False
+            res_again = str(e)[:80]
+        check("连续两次同步不炸（幂等）", ok, str(res_again)[:90])
 
         data = await svc.list_candidates(db)
         primaries = [int(g["primary"]["instance_id"]) for g in data["groups"]

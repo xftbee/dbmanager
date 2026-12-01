@@ -12,6 +12,13 @@ from services.db_executor import MySQLExecutor, PostgreSQLExecutor
 class TablespaceService:
     """表空间分析"""
 
+    #: 能给出「表级占用」的库类型。列在这里而不是散在 if 分支里，
+    #: 日快照任务要用同一份清单决定「哪些实例值得连」—— 两边各写一份必然漂移。
+    SUPPORTED_TYPES = (
+        "mysql", "tidb", "oceanbase",
+        "postgresql", "opengauss", "greenplum",
+    )
+
     @staticmethod
     async def get_tablespace(
         instance: DbConnection,

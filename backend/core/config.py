@@ -70,6 +70,12 @@ class Settings(BaseSettings):
     VM_BASE_URL: str = "http://127.0.0.1:8428"
     VM_QUERY_TIMEOUT: int = 10
 
+    # ── 表空间日快照（增长预测的历史来源） ───────────────────────────
+    # 关掉也不会失去功能：手动「分析/采集」时仍会记当天快照，只是历史变稀疏。
+    TABLESPACE_SNAPSHOT_ENABLED: bool = True
+    TABLESPACE_SNAPSHOT_HOUR: int = 3
+    TABLESPACE_SNAPSHOT_MINUTE: int = 30
+
     # ── AI Provider（P2 诊断层） ──────────────────────────────────────
     # 主 provider：ollama（本地）/ openai / deepseek / zhipu / qwen / custom
     AI_PROVIDER: str = "ollama"

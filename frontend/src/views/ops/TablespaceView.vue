@@ -39,8 +39,19 @@
         </button>
       </div>
 
+      <!-- Tabs -->
+      <div class="flex items-center gap-1 mb-4 p-1 rounded-lg w-fit"
+        style="background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.07)">
+        <button v-for="t in tabs" :key="t.key" @click="switchTab(t.key)"
+          class="px-3 py-1 rounded-md text-xs transition-all"
+          :class="tab === t.key ? 'text-white' : 'text-gray-500 hover:text-gray-300'"
+          :style="tab === t.key ? 'background: rgba(30,144,255,0.18)' : ''">
+          {{ t.label }}
+        </button>
+      </div>
+
       <!-- Suggestions -->
-      <div v-if="result?.suggestions?.length" class="mb-4 space-y-2">
+      <div v-if="tab === 'size' && result?.suggestions?.length" class="mb-4 space-y-2">
         <div v-for="(s, i) in result.suggestions" :key="i"
           class="p-3 rounded-lg text-xs"
           :style="s.includes('⚠') || s.includes('严重')
@@ -53,7 +64,7 @@
       </div>
 
       <!-- Summary Cards -->
-      <div v-if="result" class="grid grid-cols-4 gap-3 mb-5">
+      <div v-if="tab === 'size' && result" class="grid grid-cols-4 gap-3 mb-5">
         <div class="p-3 rounded-xl" style="background: rgba(30,144,255,0.08); border: 1px solid rgba(30,144,255,0.15)">
           <p class="text-[10px] text-gray-500 mb-1">总表数</p>
           <p class="text-lg font-bold text-white">{{ result.summary?.total_tables || 0 }}</p>
@@ -77,7 +88,7 @@
       </div>
 
       <!-- Tables Table -->
-      <div v-if="result?.tables?.length" class="rounded-xl overflow-hidden mb-5"
+      <div v-if="tab === 'size' && result?.tables?.length" class="rounded-xl overflow-hidden mb-5"
         style="border: 1px solid rgba(255,255,255,0.07)">
         <div class="px-4 py-2" style="background: rgba(255,255,255,0.03); border-bottom: 1px solid rgba(255,255,255,0.07)">
           <span class="text-xs font-semibold text-gray-300">表大小排行</span>
@@ -114,8 +125,112 @@
         </table>
       </div>
 
+      <!-- ── 增长预测 ─────────────────────────────────────────── -->
+      <template v-if="tab === 'trend'">
+        <div class="rounded-xl p-3 mb-4 text-[11px] leading-relaxed"
+          style="background: rgba(30,144,255,0.06); border: 1px solid rgba(30,144,255,0.15)">
+          <div class="flex items-start justify-between gap-3">
+            <div class="text-gray-400">
+              <p>
+                按历史快照算日增速；<b class="text-gray-300">写满天数的分母是实例磁盘余量</b>，不是表配额 ——
+                表没有上限，写满的是盘。
+              </p>
+              <p class="mt-1 text-gray-500">
+                余量来源：{{ trend?.free_source || '—' }}
+                <span v-if="trend">
+                  · 策略：至少 {{ trend.policy.min_samples }} 个采样日期且跨
+                  {{ trend.policy.min_span_days }} 天，采样缺失不插值
+                </span>
+              </p>
+            </div>
+            <button @click="captureSnapshot" :disabled="capturing || !instanceId"
+              class="shrink-0 px-3 py-1.5 rounded-lg text-xs text-white disabled:opacity-40"
+              style="background: linear-gradient(135deg, #1E90FF, #6366f1)">
+              {{ capturing ? '采集中…' : '立即采集一次' }}
+            </button>
+          </div>
+          <p v-if="captureMsg" class="mt-2 text-green-400">{{ captureMsg }}</p>
+          <p v-if="trendError" class="mt-2 text-red-400">{{ trendError }}</p>
+        </div>
+
+        <div v-if="trend" class="grid grid-cols-4 gap-3 mb-5">
+          <div class="p-3 rounded-xl" style="background: rgba(255,71,87,0.08); border: 1px solid rgba(255,71,87,0.15)">
+            <p class="text-[10px] text-gray-500 mb-1">7 天内写满</p>
+            <p class="text-lg font-bold" :class="trend.summary.critical ? 'text-red-400' : 'text-white'">
+              {{ trend.summary.critical }}
+            </p>
+          </div>
+          <div class="p-3 rounded-xl" style="background: rgba(255,165,0,0.08); border: 1px solid rgba(255,165,0,0.15)">
+            <p class="text-[10px] text-gray-500 mb-1">30 天内写满</p>
+            <p class="text-lg font-bold" :class="trend.summary.warning ? 'text-orange-400' : 'text-white'">
+              {{ trend.summary.warning }}
+            </p>
+          </div>
+          <div class="p-3 rounded-xl" style="background: rgba(0,200,83,0.08); border: 1px solid rgba(0,200,83,0.15)">
+            <p class="text-[10px] text-gray-500 mb-1">磁盘余量</p>
+            <p class="text-lg font-bold text-white">
+              {{ trend.free_bytes === null ? '未知' : formatSize(trend.free_bytes) }}
+            </p>
+          </div>
+          <div class="p-3 rounded-xl" style="background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08)">
+            <p class="text-[10px] text-gray-500 mb-1">无法预测</p>
+            <p class="text-lg font-bold text-gray-300">{{ trend.summary.unknown }}</p>
+          </div>
+        </div>
+
+        <div v-if="trend?.items?.length" class="rounded-xl overflow-hidden mb-5"
+          style="border: 1px solid rgba(255,255,255,0.07)">
+          <div class="px-4 py-2 flex items-center justify-between"
+            style="background: rgba(255,255,255,0.03); border-bottom: 1px solid rgba(255,255,255,0.07)">
+            <span class="text-xs font-semibold text-gray-300">增长排行（按写满时间升序）</span>
+            <span class="text-[10px] text-gray-600">共 {{ trend.items_total }} 张表有快照</span>
+          </div>
+          <table class="w-full text-xs">
+            <thead>
+              <tr style="background: rgba(255,255,255,0.02)">
+                <th class="px-3 py-2 text-left text-gray-500 font-semibold">库名</th>
+                <th class="px-3 py-2 text-left text-gray-500 font-semibold">表名</th>
+                <th class="px-3 py-2 text-right text-gray-500 font-semibold">当前大小</th>
+                <th class="px-3 py-2 text-right text-gray-500 font-semibold">日增速</th>
+                <th class="px-3 py-2 text-right text-gray-500 font-semibold">预计写满</th>
+                <th class="px-3 py-2 text-left text-gray-500 font-semibold">判定</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="t in trend.items" :key="t.schema + t.table"
+                class="transition-colors hover:bg-white/[0.02]"
+                style="border-bottom: 1px solid rgba(255,255,255,0.04)">
+                <td class="px-3 py-2 text-gray-400 font-mono">{{ t.schema }}</td>
+                <td class="px-3 py-2 text-gray-300 font-mono">{{ t.table }}</td>
+                <td class="px-3 py-2 text-right text-white font-semibold">{{ formatSize(t.current_bytes) }}</td>
+                <td class="px-3 py-2 text-right"
+                  :class="t.growth_bytes_per_day && t.growth_bytes_per_day > 0 ? 'text-orange-400' : 'text-gray-500'">
+                  {{ t.growth_bytes_per_day === null ? '—'
+                    : (t.growth_bytes_per_day > 0 ? '+' : '') + formatSize(t.growth_bytes_per_day) + '/天' }}
+                </td>
+                <td class="px-3 py-2 text-right" :class="levelColor(t.level)">
+                  {{ t.days_to_full === null ? '—' : t.days_to_full + ' 天' }}
+                </td>
+                <td class="px-3 py-2">
+                  <span class="px-1.5 py-0.5 rounded text-[10px]" :style="levelStyle(t.level)"
+                    :title="t.note || t.level_label">{{ t.level_label }}</span>
+                  <span v-if="t.note" class="ml-1.5 text-[10px] text-gray-600">
+                    {{ t.samples }} 点/{{ t.span_days }} 天
+                  </span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div v-else-if="!loadingTrend" class="flex flex-col items-center justify-center h-40 text-gray-700">
+          <TrendingUp class="w-8 h-8 mb-2 text-gray-800" />
+          <p class="text-xs">还没有任何快照，点「立即采集一次」开始积累历史</p>
+        </div>
+      </template>
+
       <!-- Empty -->
-      <div v-if="!loading && !result" class="flex flex-col items-center justify-center h-40 text-gray-700">
+      <div v-if="tab === 'size' && !loading && !result" class="flex flex-col items-center justify-center h-40 text-gray-700">
         <Database class="w-8 h-8 mb-2 text-gray-800" />
         <p class="text-xs">选择数据库并点击"分析"</p>
       </div>
@@ -126,8 +241,8 @@
 
 <script setup lang="ts">
 import { ref, inject, onMounted } from 'vue'
-import { RefreshCw, Database } from 'lucide-vue-next'
-import { tablespaceApi } from '@/api/tablespace'
+import { RefreshCw, Database, TrendingUp } from 'lucide-vue-next'
+import { tablespaceApi, type TrendResult } from '@/api/tablespace'
 
 const instanceId = ref<number>(0)
 const selectedDb = ref('')
@@ -136,6 +251,18 @@ const loading = ref(false)
 const result = ref<any>(null)
 const dbList = ref<string[]>([])
 
+const tabs = [
+  { key: 'size', label: '表大小 / 碎片' },
+  { key: 'trend', label: '增长预测' },
+] as const
+const tab = ref<'size' | 'trend'>('size')
+
+const trend = ref<TrendResult | null>(null)
+const loadingTrend = ref(false)
+const trendError = ref('')
+const capturing = ref(false)
+const captureMsg = ref('')
+
 const selectedInstanceId = inject<() => number>('selectedInstanceId')
 if (selectedInstanceId) {
   instanceId.value = selectedInstanceId()
@@ -143,10 +270,12 @@ if (selectedInstanceId) {
 
 function formatSize(bytes: number): string {
   if (!bytes || bytes === 0) return '0 B'
-  if (bytes >= 1024 ** 3) return (bytes / 1024 ** 3).toFixed(1) + ' GB'
-  if (bytes >= 1024 ** 2) return (bytes / 1024 ** 2).toFixed(1) + ' MB'
-  if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KB'
-  return bytes + ' B'
+  const sign = bytes < 0 ? '-' : ''
+  const abs = Math.abs(bytes)
+  if (abs >= 1024 ** 3) return sign + (abs / 1024 ** 3).toFixed(1) + ' GB'
+  if (abs >= 1024 ** 2) return sign + (abs / 1024 ** 2).toFixed(1) + ' MB'
+  if (abs >= 1024) return sign + (abs / 1024).toFixed(1) + ' KB'
+  return sign + abs + ' B'
 }
 
 function fragColor(rate?: number): string {
@@ -154,6 +283,22 @@ function fragColor(rate?: number): string {
   if (rate > 30) return 'text-red-400 font-semibold'
   if (rate > 10) return 'text-orange-400'
   return 'text-green-400'
+}
+
+function levelColor(level: string): string {
+  if (level === 'critical') return 'text-red-400 font-semibold'
+  if (level === 'warning') return 'text-orange-400'
+  if (level === 'notice') return 'text-blue-400'
+  if (level === 'ok') return 'text-green-400'
+  return 'text-gray-500'
+}
+
+function levelStyle(level: string): string {
+  if (level === 'critical') return 'background: rgba(255,71,87,0.15); color: #ff4757'
+  if (level === 'warning') return 'background: rgba(255,165,0,0.15); color: #ffa500'
+  if (level === 'notice') return 'background: rgba(30,144,255,0.15); color: #4da3ff'
+  if (level === 'ok') return 'background: rgba(0,200,83,0.15); color: #00c853'
+  return 'background: rgba(255,255,255,0.06); color: #9aa4b2'
 }
 
 async function loadData() {
@@ -171,6 +316,45 @@ async function loadData() {
   } finally {
     loading.value = false
   }
+}
+
+async function loadTrend() {
+  if (!instanceId.value) return
+  loadingTrend.value = true
+  trendError.value = ''
+  try {
+    trend.value = await tablespaceApi.trend(
+      instanceId.value, selectedDb.value || undefined, 30, 20,
+    )
+  } catch (e: any) {
+    // 权限不足（普通用户必须指定库）与后端异常都走这里，把原文给出来而不是吞掉
+    trendError.value = e?.response?.data?.detail || e?.message || '加载增长预测失败'
+  } finally {
+    loadingTrend.value = false
+  }
+}
+
+async function captureSnapshot() {
+  if (!instanceId.value) return
+  capturing.value = true
+  captureMsg.value = ''
+  trendError.value = ''
+  try {
+    const r = await tablespaceApi.snapshot(instanceId.value, selectedDb.value || undefined, 500)
+    captureMsg.value = r?.saved
+      ? `已记录 ${r.saved} 张表的当日快照（${r.captured_on}），同日重复采集会覆盖`
+      : (r?.note || '未取到任何表')
+    await loadTrend()
+  } catch (e: any) {
+    trendError.value = e?.response?.data?.detail || e?.message || '采集失败'
+  } finally {
+    capturing.value = false
+  }
+}
+
+function switchTab(key: 'size' | 'trend') {
+  tab.value = key
+  if (key === 'trend' && !trend.value) loadTrend()
 }
 
 onMounted(() => {

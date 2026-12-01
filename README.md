@@ -1,7 +1,7 @@
 # DBManager — 企业级数据库管理平台
 
 > 类似阿里云 DMS / 华为云 DAS：SQL 开发、数据治理、工单审批、监控告警、AIOps 一体化。
-> 支持 **13 种数据库**，**265 条 API**、**41 条页面路由**，内置数据权限（表 / 列 / 行 / 脱敏）与
+> 支持 **13 种数据库**，**268 条 API**、**41 条页面路由**，内置数据权限（表 / 列 / 行 / 脱敏）与
 > 智能运维闭环（采集 · 告警 · 初诊 · 诊断 · 处置 · 验证 · 沉淀）。
 
 ![License](https://img.shields.io/badge/license-MIT-blue)
@@ -15,8 +15,8 @@
 
 | 维度 | 数值 |
 |---|---|
-| 后端 API | 265 条（220 个路径 / 35 个模块） |
-| ORM 表 | 43 张 |
+| 后端 API | 268 条（223 个路径 / 35 个模块） |
+| ORM 表 | 44 张 |
 | Service | 67 个 |
 | 采集指标 | 167 个 `dbm_*` |
 | 支持数据库 | 13 种 |
@@ -52,7 +52,7 @@
 | SQL 优化器 | EXPLAIN + AI 联合分析，输出索引建议与改写 |
 | 表结构对比 | 两侧快照归一化、差异分级（兼容 / 需人工 / 破坏性）、目标端 DDL 生成 |
 | 数据字典 | 全库表/列/索引/注释导出 Markdown / CSV |
-| 表空间 · 锁 | Top-N 大表、碎片率、InnoDB 锁等待链、死锁检测、KILL 会话 |
+| 表空间 · 锁 | Top-N 大表、碎片率、**增长趋势与写满预测**（每日快照 + 最小二乘）、InnoDB 锁等待链、死锁检测、KILL 会话 |
 | Binlog · 复制 | Binlog 解析、主从延迟、条件归档、MGR 组复制状态 |
 | 备份恢复 | 全库/单库 + 定时备份 + 恢复，路径遍历与命令注入防护 |
 | 任务调度 | APScheduler Cron SQL，执行历史可追溯 |
@@ -95,7 +95,7 @@
 | 分析 | 阈值告警 | 每 30s 评估，支持 `for_seconds` 持续时长语义 |
 | 分析 | 动态基线 | 每 5min，对比 7 天同时段 μ/σ，EWMA 平滑，>3σ 判异常 |
 | 分析 | 健康分 | 连接 25 / 慢查询 20 / 锁等待 20 / 磁盘 20 / 复制 15；缺失维度标「未覆盖」，**不补 0** |
-| 分析 | 容量预测 | 日聚合线性回归，预测增长速率与耗尽日期 |
+| 分析 | 容量预测 | 表空间日快照 → 最小二乘斜率 → 按**磁盘余量**算写满天数；样本不足/无余量时只报增速不给天数 |
 | 分析 | SLO | 错误预算、多窗口燃烧率、告警闭环 |
 | 告警 | 去重与收敛 | 指纹去重、风暴合并、按拓扑收敛到根因实例 |
 | 初诊 | 自动初诊 | firing 后自动跑 RCA，冷却期内不重复；失败留痕 |
@@ -125,7 +125,7 @@ flowchart LR
         MCP["MCP / ChatOps<br/>Token 调用"]
     end
 
-    subgraph API["FastAPI :8000 · 265 路由"]
+    subgraph API["FastAPI :8000 · 268 路由"]
         direction TB
         A["数据开发"]
         B["数据治理<br/>权限 / 脱敏 / 审计"]
@@ -143,7 +143,7 @@ flowchart LR
 
     subgraph ST["存储"]
         direction TB
-        META[("MySQL<br/>43 表")]
+        META[("MySQL<br/>44 表")]
         BIZ[("业务库 13 种")]
         VM[("VictoriaMetrics")]
     end
@@ -152,7 +152,7 @@ flowchart LR
     SVC -.->|PromQL| VM
 ```
 
-分层职责、一次查询要过的六道关、AIOps 闭环、部署拓扑与 43 表分组见
+分层职责、一次查询要过的六道关、AIOps 闭环、部署拓扑与 44 表分组见
 **[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)**。
 
 ---
@@ -173,7 +173,8 @@ flowchart LR
 
 ```bash
 mysql -u root -p -e "CREATE DATABASE dbmanager DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
-mysql -u root -p dbmanager < backend/init_db.sql
+# 建表以启动时的 create_all 为准；init_db.sql 只是 2026-05 的历史快照（38 张）
+mysql -u root -p dbmanager < backend/init_db.sql   # 可选
 
 cp backend/.env.example backend/.env
 # 必填：SECRET_KEY、ENCRYPTION_KEY（Fernet），否则每次重启已存密码无法解密
@@ -257,7 +258,7 @@ python-oracledb / dmPython · APScheduler · Fernet · Loguru
 
 ```
 dbmanager/
-├── backend/                 # FastAPI（35 路由模块 / 265 路由 / 43 表 / 67 service）
+├── backend/                 # FastAPI（35 路由模块 / 268 路由 / 44 表 / 67 service）
 │   ├── api/v1/              # 路由层
 │   ├── services/            # 业务逻辑（含 metrics/ 指标适配 13 种库）
 │   ├── models/ schemas/     # ORM（23 文件）与序列化契约（23 文件）
@@ -276,7 +277,7 @@ dbmanager/
 
 | 想了解 | 看这篇 |
 |---|---|
-| **系统架构（分层 / 请求链路 / 拓扑 / 43 表分组）** | [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) |
+| **系统架构（分层 / 请求链路 / 拓扑 / 44 表分组）** | [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) |
 | 完整项目上下文（API 清单 / 表结构 / 踩坑） | [AGENTS.md](./AGENTS.md) |
 | 环境分级 · 多级审批 · SSO · API Token | [ACCESS-CONTROL](./docs/ACCESS-CONTROL-2026-12-01.md) |
 | 表级 / 列级授权 | [COLUMN-PERMISSION](./docs/COLUMN-PERMISSION-2026-12-01.md) |
@@ -288,6 +289,7 @@ dbmanager/
 | 表结构对比 / 数据字典 | [SCHEMA-DIFF](./docs/SCHEMA-DIFF-2026-11-28.md) |
 | SQL 审核规则 | [SQL-RULE](./docs/SQL-RULE-2026-11-28.md) |
 | 巡检（Doris/SR · MGR） | [PATROL-DORIS-SR](./docs/PATROL-DORIS-SR-2026-11-28.md) · [PATROL-MGR](./docs/PATROL-MGR-2026-11-29.md) |
+| 容量预测 / Doris·SR 查询观测 | [CAPACITY-FORECAST](./docs/CAPACITY-FORECAST-2026-12-01.md) |
 | AIOps 施工手册 / 演进规划 | [AIOPS-DEV-PLAN](./docs/AIOPS-DEV-PLAN.md) · [AIOPS-ROADMAP](./docs/AIOPS-ROADMAP.md) |
 
 ---

@@ -125,6 +125,19 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"⚠️ 巡检任务启动失败（不影响主服务）: {e}")
 
+    # 启动表空间日快照（增长预测的历史来源；只在打开页面时采样会永远「样本不足」）
+    if settings.TABLESPACE_SNAPSHOT_ENABLED:
+        try:
+            from services.tablespace_snapshot_job import TablespaceSnapshotJob
+            from db.database import AsyncSessionLocal as SnapshotSessionFactory
+            if TablespaceSnapshotJob.start(SnapshotSessionFactory):
+                logger.info(
+                    "✅ 表空间日快照已启动（每日 %02d:%02d）",
+                    settings.TABLESPACE_SNAPSHOT_HOUR, settings.TABLESPACE_SNAPSHOT_MINUTE,
+                )
+        except Exception as e:
+            logger.warning(f"⚠️ 表空间快照任务启动失败（不影响主服务）: {e}")
+
     yield
 
     # 停止告警评估器与调度器

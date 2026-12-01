@@ -12,9 +12,9 @@
 | 技术栈 | Vue 3 + TypeScript + Tailwind CSS v4 / FastAPI + SQLAlchemy 2.0 (async) + MySQL |
 | Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
 | Node | 22.x |
-| 后端 API 路由 | 265 条 /api/v1（35 个 endpoint 模块）+ /metrics + /api/health |
+| 后端 API 路由 | 268 条 /api/v1（35 个 endpoint 模块）+ /metrics + /api/health |
 | Service 服务 | 67 个顶层文件（`services/` 含 metrics 子目录共 99 个 .py） |
-| ORM 模型 | 43 张表（24 个模型文件） |
+| ORM 模型 | 44 张表（25 个模型文件） |
 | Pydantic Schema | 23 个文件 |
 | 前端页面 | 41 条页面路由（63 个 .vue：views 58 + components 4 + App.vue） |
 | 前端 API 层 | 26 个 TypeScript 文件 |
@@ -145,9 +145,9 @@ flowchart TB
     subgraph BE["后端 FastAPI :8000"]
         direction TB
         MAIN["main.py<br/>lifespan: init_db → admin → knowledge → scheduler<br/>middleware: GZip / CORS / Security Headers"]
-        ROUTER["api/v1/router.py<br/>35 模块 · 265 路由"]
+        ROUTER["api/v1/router.py<br/>35 模块 · 268 路由"]
         SVC["services 67 个<br/>+ metrics/ 13 库适配"]
-        MODEL["models 23 文件 · 43 表<br/>schemas 23 文件"]
+        MODEL["models 25 文件 · 44 表<br/>schemas 23 文件"]
         DB["db/database.py<br/>SQLAlchemy 2.0 async"]
         CORE["core: config / security / encryption / logger"]
     end
@@ -166,7 +166,7 @@ flowchart TB
     SVC -.->|"可选，失败降级"| LLM
 ```
 
-> 更细的分层职责、一次查询的六道关、AIOps 闭环、部署拓扑、43 表分组见
+> 更细的分层职责、一次查询的六道关、AIOps 闭环、部署拓扑、44 表分组见
 > [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)。
 
 ASCII 版（含启动流程与横切关注点）：
@@ -194,11 +194,11 @@ ASCII 版（含启动流程与横切关注点）：
 │                                                           │
 │  api/v1/router.py (prefix=/api/v1)                        │
 │      │                                                    │
-│  api/v1/endpoints/ (35 模块, 265 路由)                    │
+│  api/v1/endpoints/ (35 模块, 268 路由)                    │
 │      │                                                    │
 │  services/ (67 服务 + metrics/ 指标框架)                  │
 │      │                                                    │
-│  models/ (23 文件, 43 张 ORM 表)                          │
+│  models/ (25 文件, 44 张 ORM 表)                          │
 │      │                                                    │
 │  db/database.py (SQLAlchemy 2.0 async, aiomysql)          │
 │                                                           │
@@ -336,7 +336,7 @@ dbmanager/
 │   ├── main.py                  # ★ FastAPI 入口（sys.path 注入 + lifespan + 中间件）
 │   ├── mcp_server.py            # ★ MCP Server（stdio JSON-RPC，复用只读工具集）
 │   ├── requirements.txt         # Python 依赖（版本已锁定）
-│   ├── init_db.sql              # 完整建表脚本（43 张表）
+│   ├── init_db.sql              # 历史建表脚本（2026-05 快照 38 张，启动 create_all 补齐）
 │   ├── start_prod.sh            # 生产启动脚本（多 Worker）
 │   ├── Dockerfile               # 后端 Docker
 │   ├── .env                     # 环境变量（不提交 git）
@@ -371,7 +371,7 @@ dbmanager/
 │   │       ├── ops.py           # 运维管理 DDL/归档/Binlog/复制/诊断（19 路由）
 │   │       ├── workflow.py      # SQL 工单审批（6 路由）
 │   │       ├── masking.py       # 数据脱敏（5 路由）
-│   │       ├── tablespace.py    # 表空间分析（2 路由）
+│   │       ├── tablespace.py    # 表空间分析 + 快照 + 增长预测（5 路由）
 │   │       ├── lock.py          # 锁分析（2 路由）
 │   │       ├── scheduler.py     # 定时任务（7 路由）
 │   │       ├── ai.py            # AI SQL 助手 + RAG 检索/重建/状态（14 路由）
@@ -405,6 +405,9 @@ dbmanager/
 │   │   ├── backup_service.py   # 备份恢复（多数据库 + 路径遍历防护）
 │   │   ├── lock_service.py     # InnoDB 锁分析
 │   │   ├── tablespace_service.py # 表空间分析
+│   │   ├── tablespace_trend.py  # 增长预测（最小二乘斜率 / 写满天数 / 快照落库）
+│   │   ├── tablespace_snapshot_job.py # 表空间日快照（每日 03:30，单实例 90s 超时）
+│   │   ├── doris_sr_monitor.py  # Doris/StarRocks 运行中查询·审计慢查询·FE 锁
 │   │   ├── ddl_service.py      # DDL 工具
 │   │   ├── archive_service.py  # 数据归档
 │   │   ├── binlog_service.py   # Binlog 解析
@@ -436,7 +439,7 @@ dbmanager/
 │   │   ├── chatops_service.py  # ChatOps 指令处理
 │   │   └── ...
 │   │
-│   ├── models/                  # SQLAlchemy ORM（24 文件, 43 张表）
+│   ├── models/                  # SQLAlchemy ORM（25 文件, 44 张表）
 │   │   ├── user.py             # User
 │   │   ├── instance.py         # DbInstance, InstanceDatabase, InstanceTable
 │   │   ├── connection.py       # DbConnection
@@ -604,7 +607,8 @@ dbmanager/
   - `current_user = Depends(get_current_user)` 获取当前用户
   - `current_admin = Depends(get_current_admin)` 获取管理员用户
 - **新增 API 流程**：`endpoints/xxx.py` → `router.py` 注册 → `schemas/xxx.py` 定义请求/响应模型 → `services/xxx_service.py` 编写逻辑
-- **新增 ORM 模型**：在 `models/xxx.py` 中定义，继承 `db.database.Base`，同时在 `init_db.sql` 中添加建表语句
+- **新增 ORM 模型**：在 `models/xxx.py` 中定义并继承 `db.database.Base`，再在 `db/database.py` 的 `init_db()` 里 import 一次。
+  建表由启动时 `Base.metadata.create_all` 完成（`init_db.sql` 是历史快照，不必同步维护）
 
 #### 2. 前端开发规则
 
@@ -653,7 +657,7 @@ dbmanager/
 |------|---------|
 | 新增 API 端点 | `endpoints/xxx.py` + `router.py` + `schemas/xxx.py` + `services/xxx_service.py` |
 | 新增前端页面 | `views/xxx/XxxView.vue` + `router/index.ts` + `api/xxx.ts` |
-| 新增数据库表 | `models/xxx.py`（继承 Base）+ `init_db.sql` |
+| 新增数据库表 | `models/xxx.py`（继承 Base）+ `init_db()` 导入；老库补列用 `_ADD_COLUMNS` |
 | 新增知识库文档 | `services/knowledge_seed_xxx.py`（SQL INSERT） |
 | 新增脱敏规则 | `schemas/masking.py` + `services/masking_service.py` |
 | 新增监控指标 | `services/monitor_service.py` + `schemas/monitor.py` + `endpoints/monitor.py` |
@@ -800,7 +804,7 @@ dbmanager/
 | 监控大盘 | `/monitor-dashboard` | ECharts 实时 QPS/连接数/缓冲池/锁等待 |
 | 实例健康分 | `/health/:id` | 5 维加权评分 + 雷达图 + 扣分原因（实例列表有徽章） |
 | 智能诊断 | `/diagnostics` | MySQL 性能一键诊断 + 问题分类建议 |
-| 表空间 | `/ops` (Tab) | Top-N 大表/碎片率/优化建议 |
+| 表空间 | `/ops` (Tab) | Top-N 大表/碎片率/优化建议；**增长预测页签**：日快照 → 日增速 → 写满天数 |
 | 锁分析 | `/ops` (Tab) | InnoDB 锁等待链/死锁检测/KILL 会话 |
 
 #### AIOps 采集链路（2026-11 新增）
@@ -844,7 +848,7 @@ monitor_service / metrics_exporter  →  GET /metrics?target=N  →  VictoriaMet
 | 归档 | 按条件归档历史数据 |
 | Binlog 解析 | MySQL Binlog 实时解析 |
 | 主从复制 | 主从状态 + 延迟监控 |
-| 表空间 | Top-N 大表 + 碎片率 |
+| 表空间 | Top-N 大表 + 碎片率 + 增长预测（写满天数） |
 | 锁分析 | 锁等待链 + 死锁 + KILL |
 | 备份 | 备份恢复（独立页面 `/backup`） |
 | 诊断 | MySQL 诊断（独立页面 `/diagnostics`） |
@@ -1081,12 +1085,47 @@ MCP 对接（Claude Desktop / Cursor）：
 
 文档：`PATROL-DORIS-SR-2026-11-28.md`、`PATROL-MGR-2026-11-29.md`。
 
+### 25. 容量预测（表空间增长）
+
+路由：`/ops` → 表空间 → 「增长预测」页签；接口 `GET /tablespace/trend`
+
+| 项 | 做法 | 为什么 |
+|---|---|---|
+| 历史来源 | `tablespace_snapshots` 日快照（唯一键 实例+库+表+日期） | 表级占用是「每表一个标签」的维度，进 VictoriaMetrics 会让序列基数按表数膨胀 |
+| 采样 | 分析页自动记 + `POST /tablespace/snapshot` + 每日 03:30 后台任务 | 只在打开页面时采样，没人看的库永远「样本不足」 |
+| 斜率 | 最小二乘（bytes/天） | 首尾相减只看两个端点，最后一次批量导入就能把斜率拉翻倍 |
+| 写满天数 | `磁盘余量 / 日增速` | 表没有上限，写满的是盘；余量 = `used/(pct/100) - used`，不用 `1-pct` 反推（TB 级盘上两位小数误差会被放大成几十 GB） |
+| 分档 | ≤7 / ≤30 / ≤90 天 → critical / warning / notice | 与告警阈值同构 |
+
+三条不变量（都写进了回归用例）：**采样缺失不插值**、**样本不足（<3 个日期或跨度 <2 天）不预测**、
+**拿不到磁盘余量只报增速不给天数**。`days_to_full` 的分母是整盘，多实例共用一块盘时不可相加。
+
+文档：`docs/CAPACITY-FORECAST-2026-12-01.md`。
+
+### 26. Doris / StarRocks 查询与锁观测
+
+这两个库没有 `performance_schema`，慢日志也不在 SQL 层，因此**两路取数、缺一路说实话**：
+
+| 来源 | 覆盖 | 默认状态 |
+|---|---|---|
+| `SHOW PROC '/current_queries'` | 正在执行的查询（历史行的替代品） | 直接可用 |
+| `__internal_schema.audit_log` | Doris 历史慢查询 | 表存在但**插件未开**（需 `enable_audit_plugin=true`） |
+| `starrocks_audit_tbl__` | StarRocks 历史慢查询 | **需部署 audit loader** |
+| `sys.fe_locks` | StarRocks FE 锁 | 可用；Doris 无等价视图 |
+
+拿不到历史时返回 `source=current_queries` + `history_reason`，**不静默返回空列表**
+（空列表会被读成「没有慢查询」，真相是「没在记」）。前端在表格上方固定显示来源条。
+
+单位陷阱（实测）：Doris `ExecTime` 是数字毫秒（2 秒查询读到 `1902`），StarRocks 是字符串
+`2.015 s`。按空格切分会把后者读成 2.015 毫秒 —— 差三个数量级，且排序看起来仍正常。
+
 ---
 
 ## 数据库表结构
-共 **43 张表**，元数据库 MySQL。详细建表语句见 `backend/init_db.sql`。
+共 **44 张表**，元数据库 MySQL。建表以 `models/` 为准，启动时 `create_all` 建缺失表、
+`db/database.py` 的 `_ADD_COLUMNS` 给老库补列（`init_db.sql` 是 2026-05 的历史快照，仅 38 张）。
 按用途分组：身份与权限 6 · 资产与元数据 5 · 查询与审计 4 · 工单 2 · 数据安全 1 ·
-运维任务 6 · 告警与 SLO 5 · AIOps 诊断 7 · 知识库 4 · 指标 2 · ChatOps 1
+运维任务 7 · 告警与 SLO 5 · AIOps 诊断 7 · 知识库 4 · 指标 2 · ChatOps 1
 （分组视图见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) 第八节）。
 
 | 表名 | ORM 模型 | 说明 |
@@ -1134,13 +1173,14 @@ MCP 对接（Claude Desktop / Cursor）：
 | `sql_audit_rules` | SqlAuditRule | SQL 审核规则（动作 + 作用对象 + 正则/长度上限） |
 | `alert_rule_templates` | AlertRuleTemplate | 按库类型的默认告警规则集（幂等 seed / apply） |
 | `switchover_tasks` | SwitchoverTask | 切换编排任务（MySQL 主从 / MGR / Oracle DG，含回滚门禁） |
+| `tablespace_snapshots` | TablespaceSnapshot | 表空间日快照（实例+库+表+日期唯一，同日覆盖），增长预测的历史来源 |
 
 ---
 
 ## API 端点列表
 
-后端共 **265 条 `/api/v1` 路由**（220 个不同路径，35 个模块），另有 `/api/health`、`/metrics` 两个根级端点。
-下表路由数按 `@router.*` 装饰器统计，含根级端点，与 265 的差额来自同路径多方法合并。
+后端共 **268 条 `/api/v1` 路由**（223 个不同路径，35 个模块），另有 `/api/health`、`/metrics` 两个根级端点。
+下表路由数按 `@router.*` 装饰器统计，含根级端点，与 268 的差额来自同路径多方法合并。
 
 | 模块 | 前缀 | 路由数 | 说明 |
 |------|------|--------|------|
@@ -1156,7 +1196,7 @@ MCP 对接（Claude Desktop / Cursor）：
 | ops | `/ops` | 19 | DDL / 归档 / Binlog / 复制 / 诊断 |
 | workflow | `/workflow` | 8 | 工单提交 / 多级审批 / 执行 / 详情 |
 | masking | `/masking` | 5 | 规则管理 + 应用脱敏 |
-| tablespace | `/tablespace` | 2 | 表空间分析 |
+| tablespace | `/tablespace` | 5 | 表空间分析 / 快照采集 / 增长预测 / 单表历史 |
 | lock | `/lock` | 2 | 锁等待链 / 死锁 |
 | scheduler | `/scheduler` | 7 | 定时任务 CRUD / 执行 / 历史 |
 | ai | `/ai` | 14 | 对话（落库）/ NL2SQL / 优化 / **RAG 检索·重建·状态** |

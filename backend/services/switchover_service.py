@@ -36,7 +36,7 @@ import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from db.database import AsyncSessionLocal
 from models.instance import DbInstance
@@ -2070,13 +2070,32 @@ async def sync_topology(db) -> Dict[str, Any]:
 
     created = updated = removed = unchanged = 0
 
+    # 0) 角色冲突：同一个实例被两个组分别当成「主」和「成员」。
+    #
+    # 这不是理论情况 —— 库里同时存在 357→358 与 358→357 两条相反关系时，
+    # 发现逻辑会得到两个互相矛盾的组。继续按两边都算，下文会「先删它的父关系、
+    # 再给它插一条父关系」，而同一次 flush 里 SQLAlchemy 先发 INSERT 后发 DELETE，
+    # 于是撞唯一键：连续跑两次同步，第二次必炸。
+    # 口径：主节点不参与成员映射（主节点不该有父），冲突如实上报，不静默择一。
+    conflicts = sorted(int(iid) for iid in expected if int(iid) in primaries)
+    for iid in conflicts:
+        expected.pop(iid, None)
+
     # 1) 主节点不该有父：清掉切换后残留的反向关系
-    for iid in primaries:
-        row = existing.get(iid)
-        if row is not None and row.relation_type in RELATION_TYPES:
-            await db.delete(row)
+    #
+    # 用批量 DELETE 语句而不是 ORM 的 db.delete(obj)：批量语句会立刻发 SQL，
+    # 不会和下面的 INSERT 挤在同一次 flush 里被重排。
+    stale = [iid for iid in primaries
+             if iid in existing and existing[iid].relation_type in RELATION_TYPES]
+    if stale:
+        await db.execute(delete(InstanceTopology).where(
+            InstanceTopology.instance_id.in_(stale),
+            InstanceTopology.relation_type.in_(list(RELATION_TYPES)),
+        ))
+        for iid in stale:
             existing.pop(iid, None)
-            removed += 1
+        removed = len(stale)
+        await db.flush()
 
     # 2) 缺的补、错的改
     for iid, (pid, rel) in expected.items():
@@ -2095,4 +2114,5 @@ async def sync_topology(db) -> Dict[str, Any]:
 
     await db.commit()
     return {"created": created, "updated": updated, "removed": removed,
-            "unchanged": unchanged, "groups": len(data["groups"])}
+            "unchanged": unchanged, "groups": len(data["groups"]),
+            "conflicts": conflicts}

@@ -103,8 +103,32 @@ async def get_slow_queries(
     """
     获取慢查询列表
     MySQL 8.0+ 使用 performance_schema，5.6/5.7 使用 mysql.slow_log
+
+    Doris / StarRocks 单独一支：这两个库没有 performance_schema，也没有 SQL 层的
+    慢日志。历史慢查询取自 FE 审计表（Doris 需开审计插件 / StarRocks 需部署
+    audit loader），取不到时退化为「正在运行的查询」并在 `source` 里标明，
+    同时给出 `history_reason` —— 让人知道这是「没在记」而不是「没有慢查询」。
     """
     instance, password = await get_instance_and_check_permission(instance_id, db, current_user)
+
+    if instance.db_type in ("doris", "starrocks"):
+        from services import doris_sr_monitor
+        try:
+            res = await doris_sr_monitor.slow_queries(
+                instance, password, min_time_sec=min_time_sec, limit=limit,
+            )
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail=str(e))
+        return {
+            "items": res.get("items") or [],
+            "total": len(res.get("items") or []),
+            "available": res.get("available"),
+            "source": res.get("source"),
+            "note": res.get("note"),
+            "history_reason": res.get("history_reason"),
+            "live": res.get("live"),
+        }
+
     if instance.db_type not in ("mysql", "postgresql"):
         raise HTTPException(status_code=400, detail="该数据库类型暂不支持慢查询监控")
 
@@ -166,6 +190,19 @@ async def get_locks(
     MySQL 5.6/5.7: information_schema.INNODB_LOCKS + INNODB_LOCK_WAITS
     """
     instance, password = await get_instance_and_check_permission(instance_id, db, current_user)
+
+    if instance.db_type in ("doris", "starrocks"):
+        from services import doris_sr_monitor
+        res = await doris_sr_monitor.fe_locks(instance, password)
+        return {
+            "locks": res.get("items") or [],
+            "lock_waits": [],
+            "total": len(res.get("items") or []),
+            "wait_count": 0,
+            "available": res.get("available"),
+            "note": res.get("note") or res.get("reason"),
+        }
+
     if instance.db_type not in ("mysql", "postgresql"):
         raise HTTPException(status_code=400, detail="该数据库类型暂不支持锁监控")
 

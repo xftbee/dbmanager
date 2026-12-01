@@ -261,6 +261,20 @@
           <span class="text-xs text-gray-500">秒</span>
           <span class="ml-auto text-xs text-gray-600 font-mono">共 {{ slowQueries.length }} 条</span>
         </div>
+
+        <!-- Doris / StarRocks：说明这批数据是「历史」还是「正在跑」 -->
+        <div v-if="slowMeta" class="mb-3 p-2.5 rounded-lg text-[11px] leading-relaxed"
+          :style="slowMeta.available
+            ? 'background: rgba(30,144,255,0.07); border: 1px solid rgba(30,144,255,0.18); color: #9aa4b2'
+            : 'background: rgba(255,165,0,0.08); border: 1px solid rgba(255,165,0,0.2); color: #ffa500'">
+          <p>
+            数据来源：<b class="text-gray-300">{{ slowSourceLabel(slowMeta.source) }}</b>
+            <span v-if="slowMeta.note"> · {{ slowMeta.note }}</span>
+          </p>
+          <p v-if="slowMeta.history_reason" class="mt-1 text-gray-500">
+            为什么没有历史慢查询：{{ slowMeta.history_reason }}
+          </p>
+        </div>
         <div class="rounded-xl overflow-hidden" style="border: 1px solid rgba(255,255,255,0.07)">
           <table class="w-full border-collapse text-xs">
             <thead>
@@ -294,8 +308,10 @@
           <div v-if="!slowQueries.length" class="flex items-center justify-center py-10 text-gray-700 text-xs">
             <div class="text-center">
               <TrendingDown class="w-8 h-8 mx-auto mb-2 opacity-20" />
-              <p>暂无慢查询记录</p>
-              <p class="text-[11px] mt-1">（慢查询表可能未开启）</p>
+              <p>{{ slowMeta ? '当前没有超过阈值的长查询' : '暂无慢查询记录' }}</p>
+              <p class="text-[11px] mt-1">
+                {{ slowMeta ? '这只是「此刻没有」，不代表历史上没有 —— 见上方来源说明' : '（慢查询表可能未开启）' }}
+              </p>
             </div>
           </div>
         </div>
@@ -356,6 +372,15 @@
 
       <!-- ===================== 锁信息 ===================== -->
       <div v-else-if="activeTab === 'locks'">
+        <!-- Doris / StarRocks：有没有锁视图这件事本身要说清楚 -->
+        <div v-if="lockMeta && lockMeta.available === false" class="mb-4 p-2.5 rounded-lg text-[11px]"
+          style="background: rgba(255,165,0,0.08); border: 1px solid rgba(255,165,0,0.2); color: #ffa500">
+          该库没有可用的锁视图，锁面板不适用 —— {{ lockMeta.note }}
+        </div>
+        <div v-else-if="lockMeta && lockMeta.note" class="mb-4 p-2.5 rounded-lg text-[11px] text-gray-500"
+          style="background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.07)">
+          {{ lockMeta.note }}
+        </div>
         <!-- Lock Waits -->
         <div v-if="lockWaits.length" class="mb-5">
           <div class="flex items-center gap-2 mb-2">
@@ -511,6 +536,17 @@ const locks = ref<LockInfo[]>([])
 const lockWaits = ref<LockWaitInfo[]>([])
 const deadlocks = ref<DeadlockInfo[]>([])
 
+// Doris / StarRocks 返回的「数据来源」说明（MySQL/PG 没有这些字段，值为 null）
+const slowMeta = ref<any>(null)
+const lockMeta = ref<any>(null)
+
+function slowSourceLabel(source?: string): string {
+  if (source === 'audit_log') return 'Doris 审计表（历史慢查询）'
+  if (source === 'audit_loader') return 'StarRocks 审计表（历史慢查询）'
+  if (source === 'current_queries') return '运行中查询（不是历史记录）'
+  return source || '未知'
+}
+
 // 趋势 Tab
 let echarts: any = null
 const trendChartEl = ref<HTMLElement | null>(null)
@@ -642,6 +678,7 @@ const loadTabData = async () => {
     } else if (activeTab.value === 'slow-queries') {
       const res: any = await monitorApi.getSlowQueries(id, slowMinTime.value, 200)
       slowQueries.value = res?.items ?? []
+      slowMeta.value = res?.source ? res : null
     } else if (activeTab.value === 'transactions') {
       const res: any = await monitorApi.getTransactions(id, transMinDuration.value)
       transactions.value = res?.items ?? []
@@ -649,6 +686,9 @@ const loadTabData = async () => {
       const res: any = await monitorApi.getLocks(id)
       locks.value = res?.locks ?? []
       lockWaits.value = res?.lock_waits ?? []
+      lockMeta.value = res && 'available' in res
+        ? { available: res.available, note: res.note }
+        : null
     } else if (activeTab.value === 'deadlock') {
       const res: any = await monitorApi.getDeadlocks(id, 20)
       deadlocks.value = res?.items ?? []
@@ -683,6 +723,7 @@ const loadSlowQueries = async () => {
   try {
     const res: any = await monitorApi.getSlowQueries(selectedInstanceId.value, slowMinTime.value, 200)
     slowQueries.value = res.items || []
+    slowMeta.value = res?.source ? res : null
   } catch (e) {
     console.error('加载慢查询失败', e)
   }
