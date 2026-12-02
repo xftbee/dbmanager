@@ -1,11 +1,15 @@
 import logging
+from datetime import date
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.v1.endpoints.instances import get_db, get_current_user
+from models.instance import DbInstance
 from models.user import User
+from services import tablespace_summary as summary_svc
 from services import tablespace_trend as trend_svc
 from services.instance_service import InstanceService
 from services.permission_service import PermissionService
@@ -134,6 +138,54 @@ async def capture_snapshot(
     stats["pruned"] = pruned
     stats["note"] = "同日重复采集会覆盖当天记录，日序列保持一天一个点"
     return stats
+
+
+@router.get("/summary")
+async def tablespace_summary(
+    database: Optional[str] = Query(None, description="只看某个库；不传=全部库"),
+    as_of: Optional[date] = Query(None, description="按某天及之前的最新快照汇总，不传=各实例各自最新"),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """把快照按「库 + 表」合并成一张表（跨实例、每表一行）。
+
+    与 `/analyze` 的口径差别：`/analyze` 是**此刻**去目标库现查，按实例隔离；
+    这里是**历史快照**的合并视图，用来回答「整个平台哪张表多大、哪个库最重」。
+    同一张表在多个实例上都有快照时会相加，并标出 `instance_count` ——
+    镜像环境重复计入是合并口径的必然结果，标出来比藏起来好。
+    """
+    if current_user.role == "admin":
+        instance_ids: Optional[list] = None
+    else:
+        # 跨实例汇总等于跨实例读数据，普通用户必须先收敛到一个库，
+        # 且只能看到自己有权限的实例，否则汇总行本身就是一次越权泄露。
+        if not database:
+            raise HTTPException(status_code=403, detail="请指定 database 参数（普通用户不支持跨库汇总）")
+        instance_ids = await PermissionService.get_accessible_instance_ids(db, current_user.id)
+        if not instance_ids:
+            raise HTTPException(status_code=403, detail="没有任何实例权限，无法汇总")
+
+    rows = await summary_svc.load_latest(db, instance_ids, database, as_of)
+    data = summary_svc.aggregate(rows)
+
+    # 实例名给前端做 tooltip：只给 id 的话，看到「3 个实例」也不知道是哪三个
+    names = {}
+    if data["totals"]["instance_ids"]:
+        res = await db.execute(
+            select(DbInstance.id, DbInstance.name, DbInstance.db_type).where(
+                DbInstance.id.in_(data["totals"]["instance_ids"])
+            )
+        )
+        names = {r[0]: {"name": r[1], "db_type": r[2]} for r in res.all()}
+
+    data["instances"] = names
+    data["database"] = database
+    data["as_of"] = as_of.isoformat() if as_of else None
+    data["captured_through"] = max(
+        (i["last_captured_on"] for i in data["items"] if i["last_captured_on"]),
+        default=None,
+    )
+    return data
 
 
 @router.get("/trend")

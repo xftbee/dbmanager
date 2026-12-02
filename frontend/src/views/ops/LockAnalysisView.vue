@@ -214,9 +214,14 @@ const loading = ref(false)
 const result = ref<any>(null)
 const activeSub = ref('transactions')
 
-const selectedInstanceId = inject<() => number>('selectedInstanceId')
-if (selectedInstanceId) {
-  instanceId.value = selectedInstanceId()
+// 注入契约不统一：OpsLayout 给的是 ref，这里原本按「取数函数」调用，
+// setup 直接抛 `selectedInstanceId is not a function`，整个页签变空白。
+// 两种形态都接住，谁提供都不至于整页挂掉。
+const injectedInstance = inject<any>('selectedInstanceId')
+if (injectedInstance) {
+  instanceId.value = typeof injectedInstance === 'function'
+    ? Number(injectedInstance()) || 0
+    : Number(injectedInstance.value) || 0
 }
 
 const subTabs = computed(() => [

@@ -16,7 +16,8 @@
     - 后端进程在跑（`/metrics` 由 metrics_exporter 暴露，VM 每 15s 抓一次；
       后端停过 VS 会缺样本，需等 20-30s 再跑，否则规则全部 matched=0）
     - 实例 1 有采集数据（VM 里有 dbm_up）
-    - 实例 1 是某个子树的根（有从库时才可能触发合并）
+    - 实例 1 所在的子树里要有第二个实例才会触发合并；本脚本会自建
+      15 → 1 的临时拓扑（用完删掉），不再依赖环境里既有的登记
 
 运行：
     cd backend && source venv/bin/activate && python tests/alert_storm_e2e.py
@@ -75,6 +76,24 @@ async def main() -> int:
         await db.commit()
         rule_ids = [r.id for r in rules]
 
+        # 「同子树」是这条用例的前提，但环境里的拓扑是**会变的**：
+        # 拓扑同步以实时状态为准，主节点的父边会被清掉（见 sync_topology 的 1)）。
+        # 依赖「别人登记过的那条边」的用例，迟早会在某次同步之后变红，
+        # 而红的那天看起来像是合并逻辑坏了。所以这里自己造一条边，用完删掉。
+        from models.topology import InstanceTopology
+        seeded_topology_id = None
+        child = (await db.execute(
+            select(InstanceTopology).where(InstanceTopology.parent_instance_id == 1)
+        )).scalars().first()
+        if child is None:
+            row = InstanceTopology(instance_id=15, parent_instance_id=1,
+                                   relation_type="replica_of",
+                                   note="storm e2e 临时拓扑（用例自建）")
+            db.add(row)
+            await db.commit()
+            seeded_topology_id = row.id
+            print(f"  已自建临时拓扑：15 → 1（id={row.id}）")
+
         try:
             stats1 = await RuleEvaluator.evaluate_once(AsyncSessionLocal)
             print(f"  第 1 轮: {stats1}")
@@ -82,7 +101,7 @@ async def main() -> int:
             async with AsyncSessionLocal() as db2:
                 parents = list((await db2.execute(
                     select(AlertEvent).where(AlertEvent.source == "topology",
-                                             AlertEvent.dedup_key.like("storm:1:%"))
+                                             AlertEvent.dedup_key.like("storm:%"))
                 )).scalars().all())
                 children = list((await db2.execute(
                     select(AlertEvent).where(AlertEvent.rule_id.in_(rule_ids))
@@ -109,7 +128,7 @@ async def main() -> int:
                 )).scalars().all())
                 parents2 = list((await db3.execute(
                     select(AlertEvent).where(AlertEvent.source == "topology",
-                                             AlertEvent.dedup_key.like("storm:1:%"))
+                                             AlertEvent.dedup_key.like("storm:%"))
                 )).scalars().all())
             check("第二轮不重复建子事件", len(children2) == 3, f"count={len(children2)}")
             check("第二轮不重复建父事件", len(parents2) == 1, f"count={len(parents2)}")
@@ -118,6 +137,11 @@ async def main() -> int:
             async with AsyncSessionLocal() as db4:
                 await db4.execute(delete(AlertEvent).where(AlertEvent.source == "topology"))
                 await db4.execute(delete(AlertEvent).where(AlertEvent.rule_id.in_(rule_ids)))
+                if seeded_topology_id:
+                    from models.topology import InstanceTopology
+                    await db4.execute(delete(InstanceTopology).where(
+                        InstanceTopology.id == seeded_topology_id))
+                    await db4.commit()
                 await db4.execute(delete(AlertRule).where(AlertRule.id.in_(rule_ids)))
                 await db4.commit()
 

@@ -12,7 +12,7 @@
 | 技术栈 | Vue 3 + TypeScript + Tailwind CSS v4 / FastAPI + SQLAlchemy 2.0 (async) + MySQL |
 | Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
 | Node | 22.x |
-| 后端 API 路由 | 268 条 /api/v1（35 个 endpoint 模块）+ /metrics + /api/health |
+| 后端 API 路由 | 269 条 /api/v1（35 个 endpoint 模块）+ /metrics + /api/health |
 | Service 服务 | 67 个顶层文件（`services/` 含 metrics 子目录共 99 个 .py） |
 | ORM 模型 | 44 张表（25 个模型文件） |
 | Pydantic Schema | 23 个文件 |
@@ -145,7 +145,7 @@ flowchart TB
     subgraph BE["后端 FastAPI :8000"]
         direction TB
         MAIN["main.py<br/>lifespan: init_db → admin → knowledge → scheduler<br/>middleware: GZip / CORS / Security Headers"]
-        ROUTER["api/v1/router.py<br/>35 模块 · 268 路由"]
+        ROUTER["api/v1/router.py<br/>35 模块 · 269 路由"]
         SVC["services 67 个<br/>+ metrics/ 13 库适配"]
         MODEL["models 25 文件 · 44 表<br/>schemas 23 文件"]
         DB["db/database.py<br/>SQLAlchemy 2.0 async"]
@@ -194,7 +194,7 @@ ASCII 版（含启动流程与横切关注点）：
 │                                                           │
 │  api/v1/router.py (prefix=/api/v1)                        │
 │      │                                                    │
-│  api/v1/endpoints/ (35 模块, 268 路由)                    │
+│  api/v1/endpoints/ (35 模块, 269 路由)                    │
 │      │                                                    │
 │  services/ (67 服务 + metrics/ 指标框架)                  │
 │      │                                                    │
@@ -371,7 +371,7 @@ dbmanager/
 │   │       ├── ops.py           # 运维管理 DDL/归档/Binlog/复制/诊断（19 路由）
 │   │       ├── workflow.py      # SQL 工单审批（6 路由）
 │   │       ├── masking.py       # 数据脱敏（5 路由）
-│   │       ├── tablespace.py    # 表空间分析 + 快照 + 增长预测（5 路由）
+│   │       ├── tablespace.py    # 表空间分析 + 快照 + 增长预测 + 库表汇总（6 路由）
 │   │       ├── lock.py          # 锁分析（2 路由）
 │   │       ├── scheduler.py     # 定时任务（7 路由）
 │   │       ├── ai.py            # AI SQL 助手 + RAG 检索/重建/状态（14 路由）
@@ -406,6 +406,7 @@ dbmanager/
 │   │   ├── lock_service.py     # InnoDB 锁分析
 │   │   ├── tablespace_service.py # 表空间分析
 │   │   ├── tablespace_trend.py  # 增长预测（最小二乘斜率 / 写满天数 / 快照落库）
+│   │   ├── tablespace_summary.py # 快照按「库+表」合并（跨实例相加，标实例数）
 │   │   ├── tablespace_snapshot_job.py # 表空间日快照（每日 03:30，单实例 90s 超时）
 │   │   ├── doris_sr_monitor.py  # Doris/StarRocks 运行中查询·审计慢查询·FE 锁
 │   │   ├── ddl_service.py      # DDL 工具
@@ -804,7 +805,7 @@ dbmanager/
 | 监控大盘 | `/monitor-dashboard` | ECharts 实时 QPS/连接数/缓冲池/锁等待 |
 | 实例健康分 | `/health/:id` | 5 维加权评分 + 雷达图 + 扣分原因（实例列表有徽章） |
 | 智能诊断 | `/diagnostics` | MySQL 性能一键诊断 + 问题分类建议 |
-| 表空间 | `/ops` (Tab) | Top-N 大表/碎片率/优化建议；**增长预测页签**：日快照 → 日增速 → 写满天数 |
+| 表空间 | `/ops` (Tab) | Top-N 大表/碎片率/优化建议；**增长预测页签**：日快照 → 日增速 → 写满天数；**库表汇总页签**：快照按库+表合并成一张表（可排序/搜索/导出 CSV） |
 | 锁分析 | `/ops` (Tab) | InnoDB 锁等待链/死锁检测/KILL 会话 |
 
 #### AIOps 采集链路（2026-11 新增）
@@ -848,7 +849,7 @@ monitor_service / metrics_exporter  →  GET /metrics?target=N  →  VictoriaMet
 | 归档 | 按条件归档历史数据 |
 | Binlog 解析 | MySQL Binlog 实时解析 |
 | 主从复制 | 主从状态 + 延迟监控 |
-| 表空间 | Top-N 大表 + 碎片率 + 增长预测（写满天数） |
+| 表空间 | Top-N 大表 + 碎片率 + 增长预测（写满天数）+ 库表汇总（跨实例合并） |
 | 锁分析 | 锁等待链 + 死锁 + KILL |
 | 备份 | 备份恢复（独立页面 `/backup`） |
 | 诊断 | MySQL 诊断（独立页面 `/diagnostics`） |
@@ -1102,6 +1103,21 @@ MCP 对接（Claude Desktop / Cursor）：
 
 文档：`docs/CAPACITY-FORECAST-2026-12-01.md`。
 
+#### 25.1 库表汇总（快照按「库 + 表」合并）
+
+路由：`/ops` → 表空间 → 「库表汇总」页签；接口 `GET /tablespace/summary`
+
+| 项 | 做法 | 为什么 |
+|---|---|---|
+| 取数 | `row_number() over (partition by 实例,库,表 order by 日期 desc)` 取每实例最新一条 | 用 `captured_on = max(...)` 会把「昨天采过、今天没采」的实例整批丢掉 —— 汇总里凭空少一个库，看起来只是「表变少了」 |
+| 合并 | 按 (库, 表) **相加**，同时输出 `instance_count` / `duplicate_tables` | 主从/镜像环境同一张表有两份快照，合并必然重复计入；标出来比藏起来好 |
+| 兜底 | `total_bytes` 缺失才回退 `data + index`；`total = 0` 视为真空表 | 有 total 但为 0 是真的空表，回退填空会把「空表」和「没采到」混成一件事 |
+| 权限 | 管理员可跨库；普通用户必须指定 `database`，实例范围收敛到 `get_accessible_instance_ids` | 跨实例汇总等于跨实例读数据，汇总行本身就是越权面 |
+| 交互 | 前端按列排序（复制后排序，不改原数组）、库级小计可点选筛明细、CSV 带 BOM | 166 行要能直接拿去开会；原地排序会让「在已排序结果上再排」看起来像丢行 |
+
+合并口径写死在接口返回的 `note` 里，页面上也照实显示 —— 数字能不能加起来，看的人自己有判断。
+
+
 ### 26. Doris / StarRocks 查询与锁观测
 
 这两个库没有 `performance_schema`，慢日志也不在 SQL 层，因此**两路取数、缺一路说实话**：
@@ -1179,7 +1195,7 @@ MCP 对接（Claude Desktop / Cursor）：
 
 ## API 端点列表
 
-后端共 **268 条 `/api/v1` 路由**（223 个不同路径，35 个模块），另有 `/api/health`、`/metrics` 两个根级端点。
+后端共 **269 条 `/api/v1` 路由**（224 个不同路径，35 个模块），另有 `/api/health`、`/metrics` 两个根级端点。
 下表路由数按 `@router.*` 装饰器统计，含根级端点，与 268 的差额来自同路径多方法合并。
 
 | 模块 | 前缀 | 路由数 | 说明 |
@@ -1196,7 +1212,7 @@ MCP 对接（Claude Desktop / Cursor）：
 | ops | `/ops` | 19 | DDL / 归档 / Binlog / 复制 / 诊断 |
 | workflow | `/workflow` | 8 | 工单提交 / 多级审批 / 执行 / 详情 |
 | masking | `/masking` | 5 | 规则管理 + 应用脱敏 |
-| tablespace | `/tablespace` | 5 | 表空间分析 / 快照采集 / 增长预测 / 单表历史 |
+| tablespace | `/tablespace` | 6 | 表空间分析 / 快照采集 / 增长预测 / 单表历史 / 库表汇总 |
 | lock | `/lock` | 2 | 锁等待链 / 死锁 |
 | scheduler | `/scheduler` | 7 | 定时任务 CRUD / 执行 / 历史 |
 | ai | `/ai` | 14 | 对话（落库）/ NL2SQL / 优化 / **RAG 检索·重建·状态** |

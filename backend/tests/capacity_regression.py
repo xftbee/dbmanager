@@ -42,7 +42,9 @@ from services.doris_sr_monitor import (
 PASS, FAIL = [], []
 GB = 1024 ** 3
 MB = 1024 ** 2
-D0 = date(2026, 11, 1)
+# 基准日期跟着「今天」走：写死某一天的话，只要跨过 load_history 的 30 天窗口，
+# 「历史查询返回 2 个采样点」这条就会在某天早上突然变红，而代码没动过。
+D0 = date.today() - timedelta(days=5)
 
 
 def check(name: str, cond: bool, detail: str = ""):
@@ -263,6 +265,100 @@ async def test_snapshot_idempotent():
         check("清理干净", left == 0, left)
 
 
+# ── D. 快照按「库 + 表」汇总（合并口径）────────────────────────
+
+
+def test_summary_aggregate():
+    print("\nD1. 合并口径：库+表一行、跨实例相加")
+    from services import tablespace_summary as sm
+
+    rows = [
+        # 同一张表：两个实例
+        {"instance_id": 1, "db_type": "mysql", "schema_name": "s1", "table_name": "t1",
+         "data_bytes": 100, "index_bytes": 10, "total_bytes": 110, "data_free_bytes": 0, "row_count": 5},
+        {"instance_id": 2, "db_type": "mysql", "schema_name": "s1", "table_name": "t1",
+         "data_bytes": 200, "index_bytes": 20, "total_bytes": 220, "data_free_bytes": 20, "row_count": 7},
+        # 不同库同名表：不能合并
+        {"instance_id": 1, "db_type": "mysql", "schema_name": "s2", "table_name": "t1",
+         "data_bytes": 50, "index_bytes": 0, "total_bytes": 50, "data_free_bytes": 0, "row_count": 1},
+        # total 缺失 → 回退 data+index
+        {"instance_id": 1, "db_type": "mysql", "schema_name": "s2", "table_name": "t2",
+         "data_bytes": 30, "index_bytes": 7, "total_bytes": None, "data_free_bytes": 0, "row_count": 0},
+        # 空表：total 明确为 0，不能回退成 data+index（这里也都是 0）
+        {"instance_id": 1, "db_type": "mysql", "schema_name": "s2", "table_name": "t3",
+         "data_bytes": 0, "index_bytes": 0, "total_bytes": 0, "data_free_bytes": 0, "row_count": 0},
+    ]
+    d = sm.aggregate(rows)
+    check("不同库同名表不合并（3 库表）", d["totals"]["tables"] == 4, d["totals"]["tables"])
+
+    t1 = next(i for i in d["items"] if i["schema"] == "s1" and i["table"] == "t1")
+    check("跨实例字节相加", t1["total_bytes"] == 330, t1["total_bytes"])
+    check("标出实例数 2", t1["instance_count"] == 2, t1["instance_count"])
+    check("行数也相加（合并口径一致）", t1["row_count"] == 12, t1["row_count"])
+
+    t2 = next(i for i in d["items"] if i["table"] == "t2")
+    check("total 缺失回退 data+index", t2["total_bytes"] == 37, t2["total_bytes"])
+
+    t3 = next(i for i in d["items"] if i["table"] == "t3")
+    check("空表总大小为 0 且碎片率为 0", t3["total_bytes"] == 0 and t3["fragmentation_rate"] == 0.0, t3["total_bytes"])
+
+    share = sum(i["share_pct"] for i in d["items"])
+    check("各表占比合计 100%（±1）", abs(share - 100) <= 1, round(share, 2))
+
+    s2 = next(s for s in d["schemas"] if s["schema"] == "s2")
+    s2_detail = sum(i["total_bytes"] for i in d["items"] if i["schema"] == "s2")
+    check("库汇总 = 该库明细之和", s2["total_bytes"] == s2_detail, f"{s2['total_bytes']} / {s2_detail}")
+    check("库汇总表数正确", s2["tables"] == 3, s2["tables"])
+    check("多实例表被计入 duplicate_tables", d["duplicate_tables"] == 1, d["duplicate_tables"])
+    check("空入参不炸", sm.aggregate([])["totals"]["tables"] == 0)
+
+
+async def test_summary_latest():
+    """每个实例各取自己最新的一条，而不是按全局最大日期过滤。
+
+    按 `captured_on = max(...)` 过滤时，昨天采过、今天没采的实例会整批消失，
+    汇总里凭空少掉一个库，看起来只是「表变少了」。
+    """
+    print("\nD2. 取数口径：逐实例最新，不被全局最大日期过滤掉")
+    from db.database import AsyncSessionLocal
+    from services import tablespace_summary as sm
+
+    a, b = 987655, 987656
+    async with AsyncSessionLocal() as db:
+        for inst in (a, b):
+            await db.execute(
+                text("delete from tablespace_snapshots where instance_id = :i"), {"i": inst}
+            )
+        await db.commit()
+
+        base = {"schema_name": "sum_s", "table_name": "sum_t", "index_bytes": 0,
+                "data_free_bytes": 0, "row_count": 1, "db_type": "mysql"}
+        # a 有两天（取新的一天 300），b 只有昨天（100）
+        await trend.record_snapshot(db, a, "mysql", [{**base, "data_bytes": 100, "total_bytes": 100}], captured_on=D0)
+        await trend.record_snapshot(db, a, "mysql", [{**base, "data_bytes": 300, "total_bytes": 300}], captured_on=D0 + timedelta(days=1))
+        await trend.record_snapshot(db, b, "mysql", [{**base, "data_bytes": 100, "total_bytes": 100}], captured_on=D0)
+        await db.commit()
+
+        rows = await sm.load_latest(db, [a, b], schema="sum_s")
+        check("每个实例各 1 行（不是 3 行）", len(rows) == 2, len(rows))
+        by_inst = {r["instance_id"]: r for r in rows}
+        check("a 取最新一天 300", int(by_inst[a]["total_bytes"]) == 300, by_inst[a]["total_bytes"])
+        check("b 只有昨天的数据也在（不被过滤）", int(by_inst[b]["total_bytes"]) == 100, by_inst[b]["total_bytes"])
+
+        agg = sm.aggregate(rows)
+        check("合并后 1 张表 / 2 实例", agg["totals"]["tables"] == 1 and agg["items"][0]["instance_count"] == 2,
+              agg["totals"]["tables"])
+
+        as_of = await sm.load_latest(db, [a, b], schema="sum_s", as_of=D0)
+        check("as_of 回到 D0：a 也是 100", all(int(r["total_bytes"]) == 100 for r in as_of), len(as_of))
+
+        for inst in (a, b):
+            await db.execute(
+                text("delete from tablespace_snapshots where instance_id = :i"), {"i": inst}
+            )
+        await db.commit()
+
+
 async def main_async():
     print("=" * 78)
     print("容量预测（表空间增长）与 Doris/StarRocks 监控回归")
@@ -275,11 +371,17 @@ async def main_async():
     test_duration_parse()
     test_size_parse()
     test_int_parse()
+    test_summary_aggregate()
 
     try:
         await test_snapshot_idempotent()
     except Exception as e:  # noqa: BLE001
         check("快照幂等（元数据库不可用）", False, f"{type(e).__name__}: {e}")
+
+    try:
+        await test_summary_latest()
+    except Exception as e:  # noqa: BLE001
+        check("汇总取数（元数据库不可用）", False, f"{type(e).__name__}: {e}")
 
     from db.database import engine
     await engine.dispose()

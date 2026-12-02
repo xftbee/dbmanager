@@ -70,7 +70,70 @@ export interface TrendResult {
   }
 }
 
+/** 按「库 + 表」合并后的汇总行（跨实例相加，instance_count 标出涉及几个实例） */
+export interface SummaryTableRow {
+  schema: string
+  table: string
+  data_bytes: number
+  index_bytes: number
+  total_bytes: number
+  data_free_bytes: number
+  row_count: number
+  instance_ids: number[]
+  instance_count: number
+  db_type: string | null
+  last_captured_on: string | null
+  share_pct: number
+  fragmentation_rate: number
+}
+
+export interface SummarySchemaRow {
+  schema: string
+  tables: number
+  data_bytes: number
+  index_bytes: number
+  total_bytes: number
+  data_free_bytes: number
+  row_count: number
+  instance_count: number
+  instance_ids: number[]
+  last_captured_on: string | null
+  share_pct: number
+  fragmentation_rate: number
+}
+
+export interface TablespaceSummaryResult {
+  items: SummaryTableRow[]
+  schemas: SummarySchemaRow[]
+  totals: {
+    tables: number
+    schemas: number
+    instances: number
+    instance_ids: number[]
+    data_bytes: number
+    index_bytes: number
+    total_bytes: number
+    data_free_bytes: number
+    row_count: number
+    fragmentation_rate: number
+  }
+  /** 实例 id → 名称，给「3 个实例」这种数字配个 tooltip */
+  instances: Record<string, { name: string; db_type: string }>
+  duplicate_tables: number
+  note: string
+  database: string | null
+  as_of: string | null
+  captured_through: string | null
+}
+
 export const tablespaceApi = {
+  /** 快照按库+表合并成一张表（跨实例） */
+  summary(database?: string, as_of?: string) {
+    return http.get('/tablespace/summary', {
+      params: { database, as_of },
+    }) as Promise<TablespaceSummaryResult>
+  },
+
   analyze(instance_id: number, database?: string, top_n = 20) {
     return http.get('/tablespace/analyze', {
       params: { instance_id, database, top_n },
