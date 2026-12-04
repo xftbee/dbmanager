@@ -215,7 +215,7 @@ curl -X POST localhost:8000/api/v1/ai/rag/reindex -H "Authorization: Bearer <tok
 
 ```bash
 cd backend && source venv/bin/activate
-python tests/run_all.py              # 24 套件，全量回归
+python tests/run_all.py              # 26 套件，全量回归
 python tests/run_all.py --offline    # 不连外部实例（CI / 无实验环境）
 python tests/scope_http_smoke.py     # 权限链路真实 HTTP 冒烟（需后端已启动）
 ```

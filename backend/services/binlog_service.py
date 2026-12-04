@@ -62,19 +62,29 @@ class BinlogService:
             await cursor.execute("SHOW BINARY LOGS")
             rows = await cursor.fetchall()
 
-            # 获取当前正在使用的 binlog
-            await cursor.execute("SHOW MASTER STATUS")
-            status = await cursor.fetchone()
+            # 获取当前正在使用的 binlog（8.4 起 MASTER STATUS 被移除，走兼容层）
+            from services.mysql_compat import fetch_binlog_status
+            status = await fetch_binlog_status(cursor)
 
         connection.close()
 
         total_size = sum(r.get("File_size", 0) or 0 for r in rows)
 
+        # 位点取不到时用「最后一个 binlog 文件」兜底：文件列表按序返回，
+        # 末尾那个就是正在写的。与其给 null 让前端显示「未知」，
+        # 不如给一个能对得上的值，并说明它是推出来的。
+        current = status.get("File") if status else None
+        current_source = "SHOW BINARY LOG STATUS" if status else None
+        if not current and rows:
+            current = rows[-1].get("Log_name")
+            current_source = "按文件列表推断"
+
         return {
             "files": rows,
             "total_count": len(rows),
             "total_size": total_size,
-            "current_log_file": status.get("File", None) if status else None
+            "current_log_file": current,
+            "current_log_source": current_source,
         }
 
     @staticmethod
@@ -187,11 +197,20 @@ class BinlogService:
                 connect_timeout=10
             )
             async with connection.cursor(aiomysql.DictCursor) as cursor:
-                await cursor.execute("SHOW MASTER STATUS")
-                status = await cursor.fetchone()
+                # 8.4 起 SHOW MASTER STATUS 被移除，统一走兼容层
+                from services.mysql_compat import fetch_binlog_status
+                status = await fetch_binlog_status(cursor)
                 if status:
                     start_file = status.get("File")
                     start_pos = status.get("Position", 4)
+                if not start_file:
+                    # 位点拿不到（权限不足 / 语法不通）就从最后一个 binlog 开头读，
+                    # 总比返回空列表让人以为「这个库没有 binlog」好
+                    await cursor.execute("SHOW BINARY LOGS")
+                    logs = await cursor.fetchall()
+                    if logs:
+                        start_file = logs[-1].get("Log_name")
+                        start_pos = 4
             connection.close()
 
         if not start_file:

@@ -286,6 +286,14 @@ def build_suites(full: bool) -> List[Dict]:
             "timeout": 300,
         },
         {
+            "name": "mysql_compat",
+            "title": "MySQL 8.4 语法兼容（SHOW BINARY LOG STATUS 双写回退）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "mysql_compat_regression.py")],
+            "needs": [],
+            "timeout": 60,
+        },
+        {
             "name": "m2",
             "title": "健康分分母 + 规则模板（覆盖度/磁盘口径/幂等）",
             "layer": "L2",

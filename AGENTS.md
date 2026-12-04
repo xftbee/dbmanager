@@ -20,7 +20,7 @@
 | 前端 API 层 | 26 个 TypeScript 文件 |
 | Pinia Store | 4 个 |
 | 采集指标 | 167 个 `dbm_*`（通用 + 各库专属 + 主机） |
-| 回归套件 | 24 套（`tests/run_all.py`）+ 3 个 HTTP 冒烟脚本 |
+| 回归套件 | 26 套（`tests/run_all.py`）+ 3 个 HTTP 冒烟脚本 |
 | 支持数据库类型 | 13 种（M5 新增 Oracle，thin 模式无需 Instant Client） |
 | 知识库文档 | 75 篇（14 种数据库） |
 | 外部依赖进程 | 1 个（VictoriaMetrics:8428，本地二进制）；Docker 仅用于生产容器化 |
@@ -115,7 +115,7 @@ npm run build        # 构建到 dist/
 
 ```bash
 cd dbmanager/backend && source venv/bin/activate
-python tests/run_all.py            # 十八个套件，约 27s（详见「踩坑记录」第 17 条）
+python tests/run_all.py            # 全量 26 个套件，约 70s（详见「踩坑记录」第 17 条）
 
 # 一次性启用 pre-push 钩子（新克隆必做，钩子文件本身随仓库分发）
 git config core.hooksPath .githooks
@@ -2081,6 +2081,31 @@ TiDB 8.5 的 `SHOW GLOBAL STATUS LIKE 'Questions'` 返回**空集**而不是报�
 再 bootstrap。验证方式：`kill -9` 后 10s 内新 PID 起来且 `/health` 200。
 **以后不要再用 brew services 管 VM。**
 
+### 50. MySQL 8.4 直接删了 `SHOW MASTER STATUS`，不是「废弃」是「不认」
+
+8.2 标废弃、8.4 移除，换成了 `SHOW BINARY LOG STATUS`。升级到 8.4 的实例上再发旧语句，
+拿到的是 `(1064, ... near 'MASTER STATUS')` —— 一个看着像 SQL 写错了的语法错误，
+排查方向很容易拐到拼接字符串上去。
+
+统一走 `services/mysql_compat.py`：**先新后旧、谁成功用谁**，不按版本号猜
+（云托管、Percona、MariaDB 报的版本和实际语法并不总对得上）。两条都不认时返回 `None`
+由调用方降级 —— binlog 位点只是附带信息，不该让「列文件」整个 500。
+同类注意：`SHOW SLAVE STATUS` 在 8.4 里也已被 `SHOW REPLICA STATUS` 取代。
+
+### 51. `aiomysql.connect` 是协程，写进同步 `_get_version` 等于「永远走兜底值」
+
+`replication_service._get_version` 原来是同步函数：`connection = aiomysql.connect(...)`
+配 `with connection.cursor():`。协程没有 `cursor`，`with` 立刻抛 AttributeError，
+被 `except` 吞成 `return "5.7.0"`。后果不是报错而是**静默降级**：
+
+- 所有实例都被当成 5.7 → `is_8plus` 永远 False → 8.0 才有的分支（`SHOW REPLICA STATUS`、
+  `performance_schema.replication_connection_configuration` 拉从库）一次都没跑过；
+- 接口 200、字段齐全，只有「复制拓扑永远没有从库」这一条对不上。
+
+同一处还有 `SELECT VERSION() as version` 却取 `row.get("Version")` 的大小写不匹配，
+两个坑叠在一起，谁都看不出根因。**异步客户端不许出现在同步函数里**；
+`except` 兜底返回默认值时，至少把默认值写进日志。
+
 ---
 
-*最后更新：2026-12-01（数据权限四层 + 条件列判定 + docs/ARCHITECTURE.md）*
+*最后更新：2026-12-04（库表汇总 + MySQL 8.4 语法兼容 + /ops 页签白屏）*

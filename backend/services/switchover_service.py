@@ -439,14 +439,20 @@ async def _snapshot(sess: _Sess) -> Dict[str, Any]:
         "port": int(row.get("port") or 0),
         "group_name": group_name,
     }
-    try:
-        if snap["log_bin"]:
-            ms = await sess.one("SHOW MASTER STATUS")
+    if snap["log_bin"]:
+        # 8.4 起 `SHOW MASTER STATUS` 被移除（1064），新语法是 `SHOW BINARY LOG STATUS`。
+        # 先新后旧，两条都不认就当拿不到 —— 位点缺失只是「回滚要人工确认」，
+        # 不该让整次切换预检失败。
+        from services.mysql_compat import BINLOG_STATUS_SQLS
+        for sql in BINLOG_STATUS_SQLS:
+            try:
+                ms = await sess.one(sql)
+            except Exception:  # noqa: BLE001
+                continue
             if ms:
                 snap["binlog_file"] = ms.get("File")
                 snap["binlog_pos"] = int(ms.get("Position") or 0)
-    except Exception:  # noqa: BLE001
-        pass
+                break
     return snap
 
 

@@ -33,7 +33,7 @@ class ReplicationService:
         import aiomysql
 
         # 先获取版本
-        version = ReplicationService._get_version(conn, password)
+        version = await ReplicationService._get_version(conn, password)
         version_num = ReplicationService._parse_version(version)
         is_8plus = version_num >= 80000
 
@@ -82,21 +82,30 @@ class ReplicationService:
         }
 
     @staticmethod
-    def _get_version(conn: DbConnection, password: str) -> str:
-        """同步获取 MySQL 版本"""
+    async def _get_version(conn: DbConnection, password: str) -> str:
+        """获取 MySQL 版本。
+
+        这里原本是「同步」写法：直接 `aiomysql.connect(...)` 然后 `with connection.cursor()`。
+        但 `aiomysql.connect` 返回的是协程，`with` 一定抛 AttributeError，异常被
+        `except` 吞掉后恒定返回 "5.7.0" —— 于是所有实例都被当成 5.7，
+        `is_8plus` 永远是 False，8.0 才有的分支（`SHOW REPLICA STATUS`、
+        performance_schema 的从库列表）一次都没跑过，而接口看起来一切正常。
+        """
         import aiomysql
         try:
-            connection = aiomysql.connect(
+            connection = await aiomysql.connect(
                 host=conn.host, port=conn.port,
                 user=conn.username, password=password,
-                connect_timeout=5
+                connect_timeout=5, charset="utf8mb4",
             )
-            with connection.cursor() as cursor:
-                cursor.execute("SELECT VERSION()")
-                version = cursor.fetchone()[0]
+            async with connection.cursor() as cursor:
+                await cursor.execute("SELECT VERSION()")
+                row = await cursor.fetchone()
             connection.close()
-            return version
-        except Exception:
+            return row[0] if row else "5.7.0"
+        except Exception:  # noqa: BLE001
+            # 拿不到版本按 5.7 处理是保守选择：5.7 语法在新版本上还有兼容期，
+            # 反过来（当成 8.0 去发 `SHOW REPLICA STATUS`）在 5.7 上直接语法错误。
             return "5.7.0"
 
     @staticmethod
@@ -188,7 +197,7 @@ class ReplicationService:
         """
         import aiomysql
 
-        version = ReplicationService._get_version(conn, password)
+        version = await ReplicationService._get_version(conn, password)
         version_num = ReplicationService._parse_version(version)
 
         connection = await aiomysql.connect(
@@ -209,9 +218,9 @@ class ReplicationService:
             hostname_row = await cursor.fetchone()
             local_hostname = hostname_row.get("Value", "unknown") if hostname_row else "unknown"
 
-            # 获取当前 binlog 位置
-            await cursor.execute("SHOW MASTER STATUS")
-            master_status = await cursor.fetchone()
+            # 获取当前 binlog 位置（8.4 起 MASTER STATUS 被移除，走兼容层）
+            from services.mysql_compat import fetch_binlog_status
+            master_status = await fetch_binlog_status(cursor)
 
             await cursor.execute("SHOW VARIABLES LIKE 'port'")
             port_row = await cursor.fetchone()
@@ -331,15 +340,15 @@ class ReplicationService:
             await cursor.execute("SHOW VARIABLES LIKE 'port'")
             port_row = await cursor.fetchone()
 
-            await cursor.execute("SHOW MASTER STATUS")
-            master_status = await cursor.fetchone()
+            from services.mysql_compat import fetch_binlog_status
+            master_status = await fetch_binlog_status(cursor)
 
         connection.close()
 
         return {
-            "version": version_row.get("Version", "") if version_row else "",
+            "version": (version_row.get("version") or version_row.get("Version") or "") if version_row else "",
             "version_num": ReplicationService._parse_version(
-                version_row.get("Version", "5.7.0") if version_row else "5.7.0"
+                (version_row.get("version") or version_row.get("Version") or "5.7.0") if version_row else "5.7.0"
             ),
             "server_id": int(server_id_row.get("Value", 0)) if server_id_row else 0,
             "hostname": hostname_row.get("Value", "") if hostname_row else "",
