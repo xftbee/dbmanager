@@ -16,6 +16,18 @@ export type ChangeSource =
   | 'replication'
   | 'manual'
 
+export interface ChangeAlert {
+  id: number
+  instance_id: number | null
+  instance_name: string | null
+  level: string
+  metric: string
+  message: string | null
+  status: string
+  source: string
+  fired_at: string | null
+}
+
 export interface ChangeEvent {
   id: number
   instance_id: number | null
@@ -29,6 +41,9 @@ export interface ChangeEvent {
   operator_name: string | null
   occurred_at: string | null
   created_at: string | null
+  /** 变更之后 alert_window_minutes 内、同实例的告警数（因果提示，不是断言） */
+  related_alert_count: number
+  related_alerts: ChangeAlert[]
 }
 
 export interface ChangeList {
@@ -36,6 +51,11 @@ export interface ChangeList {
   page: number
   page_size: number
   items: ChangeEvent[]
+  /** 同窗口告警，与变更叠在同一条时间轴上 */
+  alerts: ChangeAlert[]
+  alert_window_minutes: number
+  /** 告警超过上限被截断：此时关联计数可能偏小，界面要如实提示 */
+  alerts_truncated: boolean
 }
 
 export interface ChangeListParams {
@@ -44,6 +64,9 @@ export interface ChangeListParams {
   hours?: number
   page?: number
   page_size?: number
+  /** 拉同窗口告警并计算因果关联 */
+  include_alerts?: boolean
+  alert_window_minutes?: number
 }
 
 export interface ChangeCreatePayload {
@@ -90,4 +113,25 @@ export const SOURCE_COLORS: Record<string, { fg: string; bg: string; border: str
 
 export function sourceColor(source: string) {
   return SOURCE_COLORS[source] || SOURCE_COLORS.manual
+}
+
+/**
+ * 告警级别配色。与项目其它页面（Monitor / Triage）保持同一套语义：
+ * critical 红、warning 琥珀、其余灰。未知级别按 warning 处理 ——
+ * 把未知级别的告警画成灰色，等于劝值班人忽略它。
+ */
+export const ALERT_LEVEL_COLORS: Record<string, string> = {
+  critical: '#f85149',
+  warning: '#d29922',
+  info: '#8b949e',
+}
+
+export function alertLevelColor(level: string) {
+  return ALERT_LEVEL_COLORS[level] || ALERT_LEVEL_COLORS.warning
+}
+
+export const ALERT_LEVEL_LABELS: Record<string, string> = {
+  critical: '严重',
+  warning: '警告',
+  info: '提示',
 }

@@ -20,7 +20,7 @@
 | 前端 API 层 | 26 个 TypeScript 文件 |
 | Pinia Store | 4 个 |
 | 采集指标 | 167 个 `dbm_*`（通用 + 各库专属 + 主机） |
-| 回归套件 | 26 套（`tests/run_all.py`）+ 3 个 HTTP 冒烟脚本 |
+| 回归套件 | 27 套（`tests/run_all.py`）+ 3 个 HTTP 冒烟脚本 |
 | 支持数据库类型 | 13 种（M5 新增 Oracle，thin 模式无需 Instant Client） |
 | 知识库文档 | 75 篇（14 种数据库） |
 | 外部依赖进程 | 1 个（VictoriaMetrics:8428，本地二进制）；Docker 仅用于生产容器化 |
@@ -115,7 +115,7 @@ npm run build        # 构建到 dist/
 
 ```bash
 cd dbmanager/backend && source venv/bin/activate
-python tests/run_all.py            # 全量 26 个套件，约 70s（详见「踩坑记录」第 17 条）
+python tests/run_all.py            # 全量 27 个套件，约 75s（详见「踩坑记录」第 17 条）
 
 # 一次性启用 pre-push 钩子（新克隆必做，钩子文件本身随仓库分发）
 git config core.hooksPath .githooks
@@ -1077,6 +1077,24 @@ MCP 对接（Claude Desktop / Cursor）：
 
 拓扑注意：父节点要按实例 ID 而非坐标推断，否则风暴合并会把集群根算错实例。
 
+#### 23.1 变更 × 告警同轴（`include_alerts`）
+
+`GET /changes?include_alerts=true` 额外返回同窗口告警（`alerts`，上限 500 条），
+并给每条变更算 `related_alert_count` / `related_alerts`。时间轴页把两类事件按时间合并渲染：
+变更圆点、告警菱形，级别决定告警颜色。
+
+| 项 | 做法 | 为什么 |
+|---|---|---|
+| 方向 | 只往后看：`occurred_at <= fired_at <= occurred_at + 30min` | 变更**之前**的告警常常正是「这块出事了，才去改配置」的证据；算成诱因等于把因果讲反 |
+| 范围 | 同 `instance_id`；平台级变更（`instance_id` 为空）不关联 | 归不到实例，硬猜一个就是编故事 |
+| 计数 | `related_alert_count` 是全部命中数，`related_alerts` 只留最近 2 条 | 卡片放得下，也够判断「是不是同一件事」 |
+| 口径 | 文案写「其后 30 分钟 N 条告警」，不写「由此导致」 | 时间相邻不等于因果，页面只提供事实，不替人下结论 |
+| 降级 | 超 500 条截断并置 `alerts_truncated`，页面显式提示 | 截断还装作完整，等于让「关联数偏小」看不出来 |
+| 空变更 | 只有告警时时间轴顶部直接说「这段时间没有任何变更记录」 | 否则 0 条变更 + 6 条告警会被读成「没人动过东西」，恰恰相反 |
+
+实现：`services/change_service.attach_related_alerts()` 是纯函数，用例在
+`tests/changes_timeline_regression.py`（25 项，含窗口端点、乱序摘要、naive/aware 混比）。
+
 ### 24. 巡检专项（Doris / StarRocks / MGR）
 
 | 对象 | 采集口径 | 坑 |
@@ -1278,7 +1296,7 @@ MCP 对接（Claude Desktop / Cursor）：
 | `/aiops/cases` | CaseView | 故障案例库（指纹召回 + 相似度/置信度 + 投票） |
 | `/aiops/triage` | TriageView | 告警自动初诊（最可疑项 / 证据计数 / 建议动作） |
 | `/aiops/verifications` | VerificationView | 处置后验证（有效/无效/恶化 + 回滚提示） |
-| `/changes` | ChangeTimelineView | 变更时间轴（RCA 事实源） |
+| `/changes` | ChangeTimelineView | 变更时间轴（RCA 事实源）；可叠加同窗口告警并标注「其后 N 条告警」 |
 | `/switchover` | SwitchoverView | 切换编排（预检 → 执行 → 回滚门禁） |
 | `/schema-diff` | SchemaDiffView | 表结构对比（差异分级 + 目标端 DDL） |
 | `/data-dictionary` | DataDictionaryView | 数据字典（导出 Markdown / CSV） |
@@ -2106,6 +2124,30 @@ TiDB 8.5 的 `SHOW GLOBAL STATUS LIKE 'Questions'` 返回**空集**而不是报�
 两个坑叠在一起，谁都看不出根因。**异步客户端不许出现在同步函数里**；
 `except` 兜底返回默认值时，至少把默认值写进日志。
 
+### 52. 「这个功能还没做」不能凭记忆说，先 ls 一遍
+
+本轮被要求「从 `/changes` 前端开始做」，而记忆里的待办写着「后端完整但无前端页」。
+实际 `ChangeTimelineView.vue` 已有 508 行、菜单入口也早就在 `WorkspaceLayout` 里挂好。
+按旧结论动手，最可能的结局是把一个能用的页面重写一遍，顺手丢掉原有交互
+（补录时间、人工来源白名单、加载更多这些细节都是有过思考的）。
+
+**待办清单会过期，代码不会。** 动手前先 `ls` + 读文件确认，成本 10 秒；
+凭一句记忆重写，成本是一下午加一轮回归。
+
+### 53. 时间轴只画变更，等于只给了一半事实
+
+变更表本身没错，问题是「值班人看到 17:02 发版」和「17:05 开始告警」是两屏内容，
+得自己在脑子里对齐。所以把告警并到同一条轴上是必要的，但**口径比实现更容易错**：
+
+- 变更**之前**的告警不算关联 —— 那往往正是「出事了才去改配置」的证据，算成诱因等于把因果讲反；
+- 平台级变更（`instance_id` 为空）不关联 —— 归不到实例，硬猜一个就是编故事；
+- 文案只写「其后 30 分钟 N 条告警」，不写「由此导致」—— 时间相邻 ≠ 因果，页面给事实，不替人下结论；
+- 只有告警、没有变更时必须显式说一句「这段时间没有任何变更记录」——
+  否则「0 条变更 + 6 条告警」会被读成「没人动过东西」，恰好相反。
+
+同时：`include_alerts` 关闭时关联计数必须一并归零。只关渲染不关数字，
+是那种「看起来坏了一半」的 bug —— 界面干净了，徽标还在。
+
 ---
 
-*最后更新：2026-12-04（库表汇总 + MySQL 8.4 语法兼容 + /ops 页签白屏）*
+*最后更新：2026-12-09（变更时间轴叠加告警 + 因果窗口口径）*

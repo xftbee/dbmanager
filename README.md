@@ -99,6 +99,7 @@
 | 分析 | 库表汇总 | 快照按**库 + 表**合并成一张表（跨实例相加、标实例数），可搜索/排序/导出 CSV |
 | 分析 | SLO | 错误预算、多窗口燃烧率、告警闭环 |
 | 告警 | 去重与收敛 | 指纹去重、风暴合并、按拓扑收敛到根因实例 |
+| 告警 | 变更同轴 | 变更与告警叠在同一条时间轴；变更后 30 分钟内同实例告警标「其后 N 条告警」，只提示因果、不断言 |
 | 初诊 | 自动初诊 | firing 后自动跑 RCA，冷却期内不重复；失败留痕 |
 | 诊断 | 自然语言诊断 | 多步工具调用 Agent（≤6 轮），答案必须引用工具证据 |
 | 诊断 | 根因分析 | 当前窗口 vs 历史基线 z-score 偏离排序 |
@@ -215,7 +216,7 @@ curl -X POST localhost:8000/api/v1/ai/rag/reindex -H "Authorization: Bearer <tok
 
 ```bash
 cd backend && source venv/bin/activate
-python tests/run_all.py              # 26 套件，全量回归
+python tests/run_all.py              # 27 套件，全量回归
 python tests/run_all.py --offline    # 不连外部实例（CI / 无实验环境）
 python tests/scope_http_smoke.py     # 权限链路真实 HTTP 冒烟（需后端已启动）
 ```

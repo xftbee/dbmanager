@@ -36,6 +36,12 @@
       <span class="text-[11px] text-gray-500">{{ agoText(latest.occurred_at) }}</span>
       <span class="text-[11px] text-gray-600">·</span>
       <span class="text-[11px] text-gray-500">{{ latest.instance_name || '平台级' }}</span>
+      <span v-if="latest.related_alert_count"
+        class="text-[11px] px-1.5 py-0.5 rounded"
+        :title="relatedTitle(latest)"
+        style="color:#f0883e; background:rgba(240,136,62,0.12); border:1px solid rgba(240,136,62,0.28)">
+        其后 {{ alertWindow }} 分钟 {{ latest.related_alert_count }} 条告警
+      </span>
     </div>
 
     <!-- 筛选 -->
@@ -72,7 +78,16 @@
         共 {{ total }} 条<span v-if="events.length < total"> · 已加载 {{ events.length }}</span>
       </span>
 
+      <!-- 叠加告警：默认开。关掉是给「只想确认有没有人动过东西」的人用的 -->
+      <label class="flex items-center gap-1.5 text-[11px] text-gray-400 cursor-pointer select-none">
+        <input type="checkbox" v-model="showAlerts" @change="load(true)" class="cursor-pointer" />
+        叠加告警<span v-if="showAlerts" class="text-gray-600">（{{ alerts.length }}）</span>
+      </label>
+
       <span class="flex-1"></span>
+      <span v-if="alertsTruncated" class="text-[11px]" style="color:#d29922">
+        告警已截断至最近 500 条，关联数可能偏小
+      </span>
       <span class="text-[11px] text-gray-700">
         窗口口径：近 {{ hours }} 小时（滑动窗口，不是自然日）
       </span>
@@ -83,61 +98,96 @@
       {{ error }}
     </p>
 
-    <!-- 时间轴 -->
-    <div v-if="events.length" class="rounded-xl px-4 py-3"
+    <!-- 时间轴：变更与告警叠在同一条线上，谁先谁后不用在脑子里对齐 -->
+    <div v-if="timeline.length" class="rounded-xl px-4 py-3"
       style="background:rgba(255,255,255,0.02); border:1px solid rgba(255,255,255,0.07)">
+      <!-- 只有告警、没有变更：最容易被误读成「这段时间没人动过东西」 -->
+      <p v-if="!events.length" class="text-[11px] rounded-lg px-3 py-2 mb-2"
+        style="background:rgba(240,136,62,0.08); border:1px solid rgba(240,136,62,0.25); color:#f0883e">
+        这段时间没有任何变更记录，只有告警。平台上没有记录，不等于没人动过东西 ——
+        发版、扩容、配置中心改参、手工切换都不经本系统，需要手动「登记变更」。
+      </p>
       <div v-for="group in groups" :key="group.key">
         <!-- 日期分隔：只做视觉分组，不加额外查询（后端按 occurred_at 倒序返回） -->
         <div class="flex items-center gap-2 mb-2 mt-1">
           <span class="text-[11px] font-medium text-gray-400">{{ group.label }}</span>
-          <span class="text-[11px] text-gray-700">{{ group.items.length }} 条</span>
+          <span class="text-[11px] text-gray-700">
+            {{ group.changes }} 条变更<template v-if="showAlerts && group.alerts"> · {{ group.alerts }} 条告警</template>
+          </span>
           <span class="flex-1 h-px" style="background:rgba(255,255,255,0.06)"></span>
         </div>
 
-        <div v-for="e in group.items" :key="e.id" class="flex gap-3">
+        <div v-for="it in group.items" :key="it.key" class="flex gap-3">
           <div class="w-11 shrink-0 text-right text-[11px] text-gray-500 pt-1 font-mono">
-            {{ hhmm(e.occurred_at) }}
+            {{ hhmm(it.at) }}
           </div>
 
           <div class="shrink-0 flex flex-col items-center" style="width:10px">
-            <span class="w-2 h-2 rounded-full mt-1.5 shrink-0"
-              :style="`background:${sourceColor(e.source).fg}`"></span>
-            <span v-if="e._idx !== events.length - 1" class="w-px flex-1"
+            <span v-if="it.kind === 'change'" class="w-2 h-2 rounded-full mt-1.5 shrink-0"
+              :style="`background:${sourceColor(it.change?.source || 'manual').fg}`"></span>
+            <span v-else class="mt-1.5 shrink-0"
+              :style="`width:7px;height:7px;transform:rotate(45deg);background:${alertLevelColor(it.alert?.level || 'warning')}`"></span>
+            <span v-if="!it.last" class="w-px flex-1"
               style="background:rgba(255,255,255,0.07)"></span>
           </div>
 
           <div class="flex-1 min-w-0 pb-3">
-            <div class="rounded-lg px-3 py-2"
+            <!-- 变更 -->
+            <div v-if="it.kind === 'change' && it.change" class="rounded-lg px-3 py-2"
               style="background:rgba(255,255,255,0.02); border:1px solid rgba(255,255,255,0.06)">
               <div class="flex items-start gap-2 flex-wrap">
                 <span class="text-[10px] px-1.5 py-0.5 rounded shrink-0"
-                  :style="`color:${sourceColor(e.source).fg}; background:${sourceColor(e.source).bg}; border:1px solid ${sourceColor(e.source).border}`">
-                  {{ e.source_label }}
+                  :style="`color:${sourceColor(it.change.source).fg}; background:${sourceColor(it.change.source).bg}; border:1px solid ${sourceColor(it.change.source).border}`">
+                  {{ it.change.source_label }}
                 </span>
-                <span class="text-xs text-gray-200 leading-relaxed">{{ e.title }}</span>
+                <span class="text-xs text-gray-200 leading-relaxed">{{ it.change.title }}</span>
                 <span class="flex-1"></span>
-                <button v-if="e.detail" class="text-[11px] text-gray-500 hover:text-gray-300 shrink-0"
-                  @click="toggle(e.id)">
-                  {{ expanded.has(e.id) ? '收起明细' : '明细' }}
+                <button v-if="it.change.detail" class="text-[11px] text-gray-500 hover:text-gray-300 shrink-0"
+                  @click="toggle(it.change.id)">
+                  {{ expanded.has(it.change.id) ? '收起明细' : '明细' }}
                 </button>
               </div>
 
               <div class="mt-1 text-[11px] text-gray-600 flex items-center gap-1.5 flex-wrap">
-                <span>{{ e.instance_name || '平台级变更' }}</span>
+                <span>{{ it.change.instance_name || '平台级变更' }}</span>
                 <span class="text-gray-700">·</span>
-                <span>{{ e.operator_name || '系统' }}</span>
-                <template v-if="e.trace_id">
+                <span>{{ it.change.operator_name || '系统' }}</span>
+                <template v-if="it.change.trace_id">
                   <span class="text-gray-700">·</span>
-                  <span class="font-mono text-gray-700">trace {{ e.trace_id }}</span>
+                  <span class="font-mono text-gray-700">trace {{ it.change.trace_id }}</span>
                 </template>
+                <!-- 因果提示：只说「其后有告警」，不说「就是它导致的」 -->
+                <span v-if="it.change.related_alert_count"
+                  class="px-1.5 py-0.5 rounded cursor-help"
+                  :title="relatedTitle(it.change)"
+                  style="color:#f0883e; background:rgba(240,136,62,0.12); border:1px solid rgba(240,136,62,0.28)">
+                  其后 {{ alertWindow }} 分钟 {{ it.change.related_alert_count }} 条告警
+                </span>
               </div>
 
-              <div v-if="expanded.has(e.id)" class="mt-2 rounded px-2 py-1.5 font-mono text-[11px] space-y-0.5"
+              <div v-if="expanded.has(it.change.id)" class="mt-2 rounded px-2 py-1.5 font-mono text-[11px] space-y-0.5"
                 style="background:rgba(0,0,0,0.25); border:1px solid rgba(255,255,255,0.05)">
-                <div v-for="row in detailRows(e.detail)" :key="row.k" class="flex gap-2">
+                <div v-for="row in detailRows(it.change.detail)" :key="row.k" class="flex gap-2">
                   <span class="text-gray-600 shrink-0">{{ row.k }}</span>
                   <span class="text-gray-400 break-all">{{ row.v }}</span>
                 </div>
+              </div>
+            </div>
+
+            <!-- 告警：紧凑一行，不抢变更的视觉重量，但要一眼看得出级别 -->
+            <div v-else-if="it.alert" class="rounded-lg px-3 py-1.5"
+              :style="`background:${alertLevelColor(it.alert.level)}12; border:1px solid ${alertLevelColor(it.alert.level)}38; border-left-width:2px`">
+              <div class="flex items-start gap-2 flex-wrap">
+                <span class="text-[10px] px-1 py-0.5 rounded shrink-0"
+                  :style="`color:${alertLevelColor(it.alert.level)}; background:${alertLevelColor(it.alert.level)}1f`">
+                  告警 · {{ ALERT_LEVEL_LABELS[it.alert.level] || it.alert.level }}
+                </span>
+                <span class="text-[11px] text-gray-300 leading-relaxed">{{ it.alert.message || it.alert.metric }}</span>
+                <span class="flex-1"></span>
+                <span class="text-[10px] text-gray-600 shrink-0">{{ it.alert.instance_name || '实例 ' + it.alert.instance_id }}</span>
+              </div>
+              <div class="mt-0.5 text-[10px] text-gray-600 font-mono">
+                {{ it.alert.metric }} · {{ it.alert.status }}<template v-if="it.alert.source !== 'rule'"> · {{ it.alert.source }}</template>
               </div>
             </div>
           </div>
@@ -165,6 +215,9 @@
           平台只自动记录经过本系统的动作。发版、扩容、配置中心改参、手工主从切换这类
           不经平台的操作，需要点右上角「登记变更」，否则故障复盘时这段事实是缺失的。
         </template>
+      </p>
+      <p v-if="showAlerts && alerts.length" class="text-[11px] mt-2" style="color:#f0883e">
+        但同窗口内有 {{ alerts.length }} 条告警 —— 变更记录缺失，不代表没发生事情。
       </p>
     </div>
 
@@ -254,13 +307,25 @@
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { changesApi, sourceColor } from '../../api/changes'
-import type { ChangeEvent, ChangeSource, ChangeSourceOption } from '../../api/changes'
+import { changesApi, sourceColor, alertLevelColor, ALERT_LEVEL_LABELS } from '../../api/changes'
+import type { ChangeAlert, ChangeEvent, ChangeSource, ChangeSourceOption } from '../../api/changes'
 import { instanceApi } from '../../api/instance'
 
-interface Row extends ChangeEvent {
-  /** 全局序号：用来判断「是否最后一条」以决定时间轴竖线是否继续往下画 */
-  _idx: number
+/**
+ * 时间轴上的一个节点：变更或告警。
+ *
+ * 两类事件共用一条线，`at` 统一是「事件发生时间」（变更用 occurred_at，
+ * 告警用 fired_at）。不用 created_at —— 补录的变更 created_at 是今天，
+ * 拿它排序会把三个月前的动作画在最新位置。
+ */
+interface TimelineItem {
+  kind: 'change' | 'alert'
+  key: string
+  at: string | null
+  change?: ChangeEvent
+  alert?: ChangeAlert
+  /** 是否整条时间轴的最后一项：决定竖线是否继续往下画 */
+  last: boolean
 }
 
 const windows = [
@@ -289,33 +354,78 @@ const source = ref('')
 const page = ref(1)
 const pageSize = 20
 
-const events = ref<Row[]>([])
+const events = ref<ChangeEvent[]>([])
+const alerts = ref<ChangeAlert[]>([])
 const total = ref(0)
 const loading = ref(false)
 const error = ref('')
 const expanded = ref(new Set<number>())
 
+/** 叠加告警开关。默认开 —— 单独看变更列表，等于只看了一半事实 */
+const showAlerts = ref(true)
+/** 因果观察窗（分钟），与后端默认值一致；由接口回填，不在这里写死 */
+const alertWindow = ref(30)
+const alertsTruncated = ref(false)
+
 /**
- * 按「天」分组只做视觉分隔，不额外发请求：后端已按 occurred_at 倒序返回，
- * 时序分组只需顺序切段。反过来说，如果哪天改成「按来源分组」，就必须自己排序，
- * 否则时间轴会失去先后关系。
+ * 变更与告警合并成一条时间轴。
+ *
+ * 直接按字符串比较 ISO 时间：后端统一返回 `YYYY-MM-DDTHH:MM:SS`（本地朴素时间），
+ * 定长格式下字典序等价于时间序，不需要 new Date 解析。
+ */
+const timeline = computed<TimelineItem[]>(() => {
+  const merged: TimelineItem[] = []
+  for (const c of events.value) {
+    merged.push({ kind: 'change', key: `c-${c.id}`, at: c.occurred_at, change: c, last: false })
+  }
+  if (showAlerts.value) {
+    for (const a of alerts.value) {
+      merged.push({ kind: 'alert', key: `a-${a.id}`, at: a.fired_at, alert: a, last: false })
+    }
+  }
+  merged.sort((x, y) => (y.at || '').localeCompare(x.at || ''))
+  if (merged.length) merged[merged.length - 1].last = true
+  return merged
+})
+
+/**
+ * 按「天」分组只做视觉分隔，不额外发请求：合并后的数组已按时间倒序，
+ * 时序分组只需顺序切段。
  */
 const groups = computed(() => {
-  const out: Array<{ key: string; label: string; items: Row[] }> = []
-  for (const e of events.value) {
-    const key = dayKey(e.occurred_at)
+  const out: Array<{
+    key: string
+    label: string
+    changes: number
+    alerts: number
+    items: TimelineItem[]
+  }> = []
+  for (const it of timeline.value) {
+    const key = dayKey(it.at)
     let g = out.find((x) => x.key === key)
     if (!g) {
-      g = { key, label: dayLabel(e.occurred_at), items: [] }
+      g = { key, label: dayLabel(it.at), changes: 0, alerts: 0, items: [] }
       out.push(g)
     }
-    g.items.push(e)
+    if (it.kind === 'change') g.changes += 1
+    else g.alerts += 1
+    g.items.push(it)
   }
   return out
 })
 
 const latest = computed(() => events.value[0] || null)
 const hasFilter = computed(() => instanceId.value !== null || !!source.value)
+
+/** 关联告警的悬浮说明：列出指标与时间，让「有没有可能是它」由人判断 */
+function relatedTitle(c: ChangeEvent): string {
+  if (!c.related_alerts.length) return ''
+  const lines = c.related_alerts.map((a) => `${hhmm(a.fired_at)} ${a.metric}`)
+  const more = c.related_alert_count > c.related_alerts.length
+    ? `\n…共 ${c.related_alert_count} 条`
+    : ''
+  return `变更后 ${alertWindow.value} 分钟内同实例告警：\n${lines.join('\n')}${more}`
+}
 
 function dayKey(iso: string | null): string {
   if (!iso) return 'unknown'
@@ -398,11 +508,16 @@ async function load(reset = false) {
       hours: hours.value,
       page: page.value,
       page_size: pageSize,
+      include_alerts: showAlerts.value,
+      alert_window_minutes: alertWindow.value,
     })
     total.value = res.total
-    const base = reset ? 0 : events.value.length
-    const incoming = res.items.map((e, i) => ({ ...e, _idx: base + i }))
-    events.value = reset ? incoming : [...events.value, ...incoming]
+    events.value = reset ? res.items : [...events.value, ...res.items]
+    // 告警随窗口一次取全（不分页）：告警本来就该整段看，翻页翻出来的「部分告警」
+    // 会让关联计数看起来时多时少。后端超过 500 条会截断并置 alerts_truncated。
+    alerts.value = res.alerts || []
+    alertWindow.value = res.alert_window_minutes || alertWindow.value
+    alertsTruncated.value = !!res.alerts_truncated
   } catch (e) {
     error.value = errText(e)
   } finally {

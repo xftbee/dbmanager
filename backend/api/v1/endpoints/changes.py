@@ -40,6 +40,12 @@ async def list_changes(
     hours: int = Query(24, ge=1, le=720, description="回溯小时数"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
+    include_alerts: bool = Query(
+        False, description="同时返回同窗口告警，并标注每条变更之后的关联告警"
+    ),
+    alert_window_minutes: int = Query(
+        30, ge=1, le=720, description="因果观察窗：变更后多少分钟内的同实例告警算关联"
+    ),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -59,6 +65,8 @@ async def list_changes(
         hours=hours,
         page=page,
         page_size=page_size,
+        include_alerts=include_alerts,
+        alert_window_minutes=alert_window_minutes,
     )
 
 
