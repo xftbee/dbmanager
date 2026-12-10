@@ -273,6 +273,14 @@ async def test_db():
             return
         iid = inst.id
 
+        # 上一轮被中途打断时，遗留的事件会污染风暴合并的「子事件全静默」判定：
+        # 多出来一条 silenced=False 的旧事件，父事件就不再静默，测试变成看运气。
+        # 这里按**显式规则名**预清理（不用 like '__mw%' —— 下划线是通配符）。
+        from sqlalchemy import delete as _delete
+        await db.execute(_delete(AlertEvent).where(
+            AlertEvent.rule_name.in_(["__mw_test__", "__mw_storm__", "__mw_done__"])))
+        await db.commit()
+
         rule = AlertRule(name="__mw_test__", instance_id=iid, metric="qps",
                          operator="gt", threshold=1e9, level="warning",
                          enabled=False, channel_ids="[]", cooldown_minutes=30)
