@@ -1,12 +1,13 @@
 """
 告警相关数据模型
 
-5 张表：
+6 张表：
     alert_rules        告警规则（阈值 + 持续时长 + 级别）
     alert_rule_templates 规则模板（按库类型的默认规则集，无实例维度）
     alert_events       告警事件（pending → firing → ack → resolved 状态机）
     alert_channels     通知渠道（webhook 地址 Fernet 加密存储）
     metric_targets     指标采集清单（开关 / 间隔 / 失败计数）
+    maintenance_windows 维护窗口（计划内静默：不通知，但事件照常落库）
 
 设计要点：
 - 规则与事件分离：规则是"条件"，事件是"某次满足条件的事实"，
@@ -20,7 +21,7 @@
   没有任何报错，也没有任何告警。模板让新实例一键获得一套经过校准的规则。
 """
 from sqlalchemy import (
-    Column, Integer, String, Boolean, DateTime, Text, Float, ForeignKey, Index,
+    Column, Integer, String, Boolean, DateTime, Date, Text, Float, ForeignKey, Index,
     UniqueConstraint,
 )
 from sqlalchemy.sql import func
@@ -132,6 +133,17 @@ class AlertEvent(Base):
     feedback_by = Column(Integer, ForeignKey("users.id"), nullable=True)
     feedback_at = Column(DateTime(timezone=True), nullable=True)
 
+    # ── 维护窗口静默 ────────────────────────────────────────────
+    # 事件照常落库（事后能复盘「维护期间到底报了什么」），只是不发通知。
+    # 与 false_positive 相反，这里**应当**给默认值 False：沉默是默认事实，
+    # 老事件确实没被任何窗口静默过。补发后保持 True 不动（记录「曾经被静默」），
+    # 靠 notified 区分「已补发」—— 两个字段组合出三种状态，不需要再加列。
+    silenced = Column(Boolean, default=False, nullable=False, index=True)
+    silence_window_id = Column(Integer, ForeignKey("maintenance_windows.id", ondelete="SET NULL"),
+                               nullable=True)
+    # 窗口名的快照：窗口被删掉后，这条事件仍然能说清「当时被哪个窗口压住了」
+    silence_reason = Column(String(255), nullable=True)
+
     __table_args__ = (
         Index("ix_alert_events_dedup_status", "dedup_key", "status"),
     )
@@ -169,3 +181,57 @@ class MetricTarget(Base):
     # 连续失败次数，达到阈值自动禁用（禁止死循环重试）
     consecutive_failures = Column(Integer, default=0, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class MaintenanceWindow(Base):
+    """维护窗口：计划内变更期间（升级 / 迁库 / 主从切换 / 批量 DDL）静默告警。
+
+    为什么单独一张表而不是给 `alert_rules` 加 `muted_until`
+    ------------------------------------------------------
+    静默的本质是「一段时间 + 一批对象 + 一个理由」，它的生命周期独立于规则：
+    一次机房搬迁会同时压住几十条规则、多个实例，也可能只是「全实例 warning 都别吵」。
+    挂在规则上就要逐条改、逐条恢复，漏一条就永远静默（比告警本身更危险）。
+
+    为什么不复用 `alert_channels.enabled`
+    ------------------------------------
+    渠道开关是全局的，一关全静音；而维护窗口必须能只压住某几个实例的某几类指标，
+    并且**默认不压 critical** —— 维护期间真炸了仍然要找得到人。
+
+    时间语义
+    --------
+    `start_at` / `end_at` 是**本地朴素时间**，与 alert_events 一致（MySQL DATETIME
+    无时区，写 UTC 会让窗口比预期早 8 小时生效且没人发现）。
+    重复窗口（daily / weekly）复用 `start_at`~`end_at` 的**时刻与时长**，
+    并以 `start_at` 所在日期为最早一次，`recur_until` 为最晚一天（含当天）。
+    重复窗口不允许跨零点：跨零点 + 每日重复会得到连续不断的一条窗口，
+    「每天维护 2 小时」会退化成「永远静默」，所以创建时直接拒绝。
+    """
+    __tablename__ = "maintenance_windows"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(100), nullable=False)
+    # 变更单号 / 变更内容。人能看懂的理由比时间范围更重要，事后复盘全靠它
+    reason = Column(Text, nullable=True)
+
+    # 作用范围（JSON 数组）。NULL 或 [] = 全部实例，仅 admin 可创建这种窗口
+    instance_ids = Column(Text, nullable=True)
+    # NULL 或 [] = 全部指标
+    metrics = Column(Text, nullable=True)
+    # NULL = 默认 ["warning","info"]（不静默 critical）
+    levels = Column(Text, nullable=True)
+
+    start_at = Column(DateTime, nullable=False, index=True)
+    end_at = Column(DateTime, nullable=False)
+
+    recurrence = Column(String(10), default="none", nullable=False)  # none/daily/weekly
+    recur_weekday = Column(Integer, nullable=True)                   # 0=周一 … 6=周日（weekly 必填）
+    recur_until = Column(Date, nullable=True)                        # 重复截止日期（含）
+
+    enabled = Column(Boolean, default=True, nullable=False)
+    created_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+
+    __table_args__ = (
+        Index("ix_maintenance_windows_start_end", "start_at", "end_at"),
+    )

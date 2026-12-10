@@ -310,6 +310,14 @@ def build_suites(full: bool) -> List[Dict]:
             "timeout": 120,
         },
         {
+            "name": "maintenance",
+            "title": "维护窗口静默（时间边界 / 重复展开 / 级别过滤 / 事后补发 / 风暴父事件）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "maintenance_window_regression.py")],
+            "needs": ["mysql"],
+            "timeout": 120,
+        },
+        {
             "name": "m2",
             "title": "健康分分母 + 规则模板（覆盖度/磁盘口径/幂等）",
             "layer": "L2",

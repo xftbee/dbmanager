@@ -210,6 +210,7 @@ class AlertService:
         now: Optional[datetime] = None,
         window_minutes: int = STORM_WINDOW_MINUTES,
         min_events: int = STORM_MIN_EVENTS,
+        windows: Optional[Sequence[Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         判定并执行一次风暴合并。
@@ -218,12 +219,22 @@ class AlertService:
         属于正常的规则组合，不需要合并；而主库挂了带着 5 个从库一起告警，
         本质是 1 个故障 —— 这才是要收敛的对象。
 
+        `windows` 为维护窗口列表（由评估器每轮加载一次传入）。父事件也要判定静默：
+        否则「子告警全被窗口压住、合并后的集群级事件却照样推送」，
+        维护窗口就白配了。
+
         返回 None 表示未触发；否则返回合并结果（含父事件 id、被抑制的子事件 id）。
         """
         from models.instance import DbInstance
+        from services.maintenance_service import (
+            apply_silence, find_active_window, load_enabled_windows,
+        )
         from services.topology_service import TopologyService
 
         now = now or datetime.now()
+        if windows is None:
+            windows = await load_enabled_windows(db)
+
         root = await TopologyService.get_root(db, instance_id)
         subtree = [root] + await TopologyService.get_subtree(db, root)
         if len(subtree) < 2:
@@ -255,6 +266,10 @@ class AlertService:
         if existing is not None:
             existing.metric_value = float(len(children))
             existing.level = cls._storm_level([existing.level, level])
+            if all(c.silenced for c in children) and not existing.silenced:
+                # 子事件原本都是被窗口压住的，合并后也不该突然变响
+                existing.silenced = True
+                existing.silence_reason = children[0].silence_reason
             await db.flush()
             suppressed = await cls._suppress_children(db, children, existing.id)
             return {"merged": True, "deduplicated": True, "parent_id": existing.id,
@@ -283,17 +298,26 @@ class AlertService:
             first_hit_at=now,
             notified=False,
         )
+        # 两种静默来源：根节点命中窗口，或所有子事件本来就都被压住了
+        if all(c.silenced for c in children):
+            parent.silenced = True
+            parent.silence_reason = children[0].silence_reason
+        else:
+            apply_silence(parent, find_active_window(windows, root, "cluster_alert", level, now))
+
         db.add(parent)
         await db.flush()
 
         suppressed = await cls._suppress_children(db, children, parent.id)
         parent.message = message + f"（子事件：{', '.join('#%s' % i for i in suppressed)}）"
 
-        notified = await cls._notify_storm(db, parent, children)
-        logger.warning("风暴合并：root=%s 合并 %s 条 → 事件 #%s（level=%s，通知 %s）",
-                       root, len(suppressed), parent.id, level, notified)
+        notified = 0 if parent.silenced else await cls._notify_storm(db, parent, children)
+        logger.warning("风暴合并：root=%s 合并 %s 条 → 事件 #%s（level=%s，通知 %s%s）",
+                       root, len(suppressed), parent.id, level, notified,
+                       "，已静默" if parent.silenced else "")
         return {"merged": True, "deduplicated": False, "parent_id": parent.id,
-                "suppressed": suppressed, "notified": notified, "instance_ids": subtree}
+                "suppressed": suppressed, "notified": notified, "instance_ids": subtree,
+                "silenced": bool(parent.silenced)}
 
     @staticmethod
     async def _suppress_children(db: AsyncSession, children: Sequence[AlertEvent],
@@ -346,7 +370,8 @@ class AlertService:
 
     @classmethod
     async def merge_storms_for(cls, db: AsyncSession, instance_ids: Sequence[int],
-                               now: Optional[datetime] = None) -> List[Dict[str, Any]]:
+                               now: Optional[datetime] = None,
+                               windows: Optional[Sequence[Any]] = None) -> List[Dict[str, Any]]:
         """一轮评估结束后，对涉及的每个子树根各判定一次（避免逐条规则重复判定）"""
         from services.topology_service import TopologyService
 
@@ -362,7 +387,7 @@ class AlertService:
         out: List[Dict[str, Any]] = []
         for root in roots:
             try:
-                res = await cls.merge_storm(db, root, now=now)
+                res = await cls.merge_storm(db, root, now=now, windows=windows)
             except Exception as e:  # noqa: BLE001
                 logger.warning("风暴合并失败 root=%s: %s", root, e)
                 continue

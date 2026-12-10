@@ -44,6 +44,10 @@ export interface AlertEvent {
   /** 三态：null/undefined 未判定 · true 误报 · false 真实告警 */
   false_positive?: boolean | null
   feedback_note?: string | null
+  /** 发出时被维护窗口静默：事件仍然落库，只是没推送 */
+  silenced?: boolean
+  silence_window_id?: number | null
+  silence_reason?: string | null
 }
 
 export interface AlertEventList {

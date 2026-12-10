@@ -22,12 +22,13 @@ import math
 import statistics
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from sqlalchemy import select
 
 from models.alert import AlertEvent, MetricTarget
 from services.alert_service import AlertService
+from services.maintenance_service import apply_silence, find_active_window, load_enabled_windows
 from services.vm_client import VMClient, VMClientError, build_trend_promql
 
 logger = logging.getLogger(__name__)
@@ -78,7 +79,8 @@ class AnomalyDetector:
     @classmethod
     async def detect_once(cls, session_factory) -> Dict[str, int]:
         """执行一轮检测"""
-        result = {"series": 0, "anomalies": 0, "created": 0, "resolved": 0, "skipped": 0, "errors": 0}
+        result = {"series": 0, "anomalies": 0, "created": 0, "resolved": 0,
+                  "skipped": 0, "silenced": 0, "errors": 0}
 
         async with session_factory() as db:
             targets = {
@@ -87,6 +89,8 @@ class AnomalyDetector:
             }
             from models.instance import DbInstance
             instances = list((await db.execute(select(DbInstance))).scalars().all())
+            # 维护窗口一轮取一次（实例 × 9 个指标，逐条查库不划算）
+            windows = await load_enabled_windows(db)
 
             anomalous_instances = []
             for inst in instances:
@@ -97,12 +101,15 @@ class AnomalyDetector:
                 for metric in BASELINE_METRICS:
                     result["series"] += 1
                     try:
-                        action = await cls._check_series(db, inst.id, inst.name or f"#{inst.id}", metric)
+                        action = await cls._check_series(
+                            db, inst.id, inst.name or f"#{inst.id}", metric, windows)
                         if action == "skipped":
                             result["skipped"] += 1
-                        elif action == "anomaly":
+                        elif action in ("anomaly", "anomaly_silenced"):
                             result["anomalies"] += 1
                             result["created"] += 1
+                            if action == "anomaly_silenced":
+                                result["silenced"] += 1
                             if inst.id not in anomalous_instances:
                                 anomalous_instances.append(inst.id)
                         elif action == "resolved":
@@ -117,7 +124,8 @@ class AnomalyDetector:
             # 基线告警同样参与风暴合并：主库 down 会同时打出多条基线异常
             if anomalous_instances:
                 try:
-                    merged = await AlertService.merge_storms_for(db, anomalous_instances)
+                    merged = await AlertService.merge_storms_for(
+                        db, anomalous_instances, windows=windows)
                     result["merged"] = sum(1 for m in merged if not m.get("deduplicated"))
                 except Exception as e:  # noqa: BLE001 - 合并失败不影响检测结果落库
                     logger.warning("基线风暴合并失败: %s", e)
@@ -127,8 +135,9 @@ class AnomalyDetector:
         return result
 
     @classmethod
-    async def _check_series(cls, db, instance_id: int, instance_name: str, metric: str) -> str:
-        """返回 skipped / anomaly / resolved / normal"""
+    async def _check_series(cls, db, instance_id: int, instance_name: str, metric: str,
+                            windows: Sequence[Any] = ()) -> str:
+        """返回 skipped / anomaly / anomaly_silenced / resolved / normal"""
         promql = build_trend_promql(metric, instance_id)
 
         # 当前值
@@ -216,9 +225,15 @@ class AnomalyDetector:
             notified=False,
         )
         db.add(event)
+        # 基线事件本身不走通知（没有渠道配置），但仍然标记静默：
+        # 一是让「维护期间报了什么」在事件流里一眼可分，二是给后续
+        # 统一通知能力留好数据 —— 标记成本是一次内存比较。
+        silenced = apply_silence(
+            event, find_active_window(windows, instance_id, metric, level, _now()))
         await db.flush()
-        logger.info("基线异常 %s/%s dev=%.1fσ level=%s", instance_id, metric, dev, level)
-        return "anomaly"
+        logger.info("基线异常 %s/%s dev=%.1fσ level=%s%s", instance_id, metric, dev, level,
+                    "（维护窗口静默）" if silenced else "")
+        return "anomaly_silenced" if silenced else "anomaly"
 
     @staticmethod
     def _metric_title(metric: str) -> str:

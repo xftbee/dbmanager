@@ -30,6 +30,15 @@
         </div>
       </div>
 
+      <!-- 维护窗口横幅：静默生效时必须显眼，否则「告警怎么不响」会变成一次排查 -->
+      <div v-if="bannerText" class="flex items-center gap-2 px-3 py-2 rounded-xl mb-4"
+        style="background: rgba(255,193,7,0.08); border: 1px solid rgba(255,193,7,0.25)">
+        <BellOff class="w-3.5 h-3.5 text-amber-400 shrink-0" />
+        <span class="text-[11px] text-amber-300 truncate">{{ bannerText }}</span>
+        <button @click="switchTab('maintenance')"
+          class="ml-auto text-[11px] text-amber-400 hover:text-amber-200 shrink-0">查看</button>
+      </div>
+
       <!-- Tabs -->
       <div class="flex mb-4" style="border-bottom: 1px solid rgba(255,255,255,0.07)">
         <button v-for="t in tabs" :key="t.key" @click="switchTab(t.key)"
@@ -41,8 +50,12 @@
         </button>
       </div>
 
-      <!-- 质量看板自带加载态，不能套在这层 spinner 下面（否则会一直转） -->
-      <AlertQualityPanel v-if="activeTab === 'quality'" />
+      <!-- 这两个面板自带加载态与错误态，不能套在外层 spinner 下面（否则会一直转）。
+           用一个 template 收敛成链头，避免把下面的 v-else-if 链拆散。 -->
+      <template v-if="activeTab === 'quality' || activeTab === 'maintenance'">
+        <AlertQualityPanel v-if="activeTab === 'quality'" />
+        <MaintenanceWindowPanel v-else @changed="reloadAll" />
+      </template>
 
       <div v-else-if="loading" class="flex items-center justify-center h-40">
         <Loader2 class="w-5 h-5 text-primary animate-spin" />
@@ -91,6 +104,10 @@
                   <p class="text-gray-300">{{ ev.rule_name || metricLabel(ev.metric) }}</p>
                   <p class="text-[10px] text-gray-600">{{ metricLabel(ev.metric) }}
                     <span v-if="ev.source === 'baseline'" class="ml-1 text-purple-400">· 基线异常</span>
+                    <!-- 静默过的事件必须能一眼认出来：否则「这条为什么没收到通知」无从解释 -->
+                    <span v-if="ev.silenced" class="ml-1 px-1 rounded text-amber-400"
+                      style="background: rgba(255,193,7,0.12)"
+                      :title="`发出时被维护窗口「${ev.silence_reason || '维护'}」静默`">· 已静默</span>
                   </p>
                 </td>
                 <td class="px-3 py-2 text-gray-400">{{ ev.instance_name || ev.instance_id }}</td>
@@ -469,14 +486,16 @@
 
 <script setup lang="ts">
 import { ref, computed, reactive, onMounted } from 'vue'
-import { Bell, RefreshCw, Loader2, Plus, ShieldCheck, Webhook } from 'lucide-vue-next'
+import { Bell, RefreshCw, Loader2, Plus, ShieldCheck, Webhook, BellOff } from 'lucide-vue-next'
 import {
   alertApi, METRIC_OPTIONS, OPERATOR_OPTIONS, metricLabel,
   type AlertRule, type AlertEvent, type AlertChannel, type AlertStats,
 } from '../../api/alert'
 import { instanceApi } from '../../api/instance'
 import { alertTemplateApi } from '../../api/metrics'
+import { maintenanceApi, type ActiveWindow } from '../../api/maintenance'
 import AlertQualityPanel from './AlertQualityPanel.vue'
+import MaintenanceWindowPanel from './MaintenanceWindowPanel.vue'
 
 const activeTab = ref('events')
 const loading = ref(false)
@@ -497,8 +516,30 @@ const tabs = [
   { key: 'rules', label: '告警规则' },
   { key: 'templates', label: '规则模板' },
   { key: 'channels', label: '通知渠道' },
+  { key: 'maintenance', label: '维护窗口' },
   { key: 'quality', label: '质量看板' },
 ]
+
+// ── 维护窗口（横幅）──
+const activeWindows = ref<ActiveWindow[]>([])
+const bannerText = computed(() => {
+  if (!activeWindows.value.length) return ''
+  const first = activeWindows.value[0]
+  const end = (first.end_at || '').replace('T', ' ').slice(5, 16)
+  const more = activeWindows.value.length > 1 ? ` 等 ${activeWindows.value.length} 个窗口` : ''
+  const lv = first.levels.join('/')
+  return `维护中：${first.name}${more} · 至 ${end} · 正在静默 ${lv}`
+})
+
+const loadActiveWindows = async () => {
+  try {
+    const res: any = await maintenanceApi.active()
+    activeWindows.value = Array.isArray(res) ? res : (res?.data ?? [])
+  } catch (e) {
+    // 横幅加载失败不影响告警主流程，静默降级（不弹错）
+    activeWindows.value = []
+  }
+}
 
 // ── 规则模板 ──
 const tplInstanceId = ref(0)
@@ -629,7 +670,8 @@ const loadStats = async () => {
 
 const reloadAll = async () => {
   loading.value = true
-  await Promise.all([loadInstances(), loadRules(), loadChannels(), loadStats()])
+  await Promise.all([loadInstances(), loadRules(), loadChannels(), loadStats(),
+                     loadActiveWindows()])
   await loadEvents()
   loading.value = false
 }

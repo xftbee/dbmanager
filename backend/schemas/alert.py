@@ -66,6 +66,10 @@ class AlertEventResponse(BaseModel):
     # 三态：None 未判定 / True 误报 / False 真实告警
     false_positive: Optional[bool] = None
     feedback_note: Optional[str] = None
+    # 维护窗口静默：silenced=True 表示发出时被窗口压住（事件仍然落库）
+    silenced: bool = False
+    silence_window_id: Optional[int] = None
+    silence_reason: Optional[str] = None
 
     model_config = {"from_attributes": True}
 

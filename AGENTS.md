@@ -12,7 +12,7 @@
 | 技术栈 | Vue 3 + TypeScript + Tailwind CSS v4 / FastAPI + SQLAlchemy 2.0 (async) + MySQL |
 | Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
 | Node | 22.x |
-| 后端 API 路由 | 270 条 /api/v1（35 个 endpoint 模块）+ /metrics + /api/health |
+| 后端 API 路由 | 276 条 /api/v1（36 个 endpoint 模块）+ /metrics + /api/health |
 | Service 服务 | 67 个顶层文件（`services/` 含 metrics 子目录共 99 个 .py） |
 | ORM 模型 | 44 张表（25 个模型文件） |
 | Pydantic Schema | 23 个文件 |
@@ -20,7 +20,7 @@
 | 前端 API 层 | 26 个 TypeScript 文件 |
 | Pinia Store | 4 个 |
 | 采集指标 | 167 个 `dbm_*`（通用 + 各库专属 + 主机） |
-| 回归套件 | 28 套（`tests/run_all.py`）+ 3 个 HTTP 冒烟脚本 |
+| 回归套件 | 29 套（`tests/run_all.py`）+ 3 个 HTTP 冒烟脚本 |
 | 支持数据库类型 | 13 种（M5 新增 Oracle，thin 模式无需 Instant Client） |
 | 知识库文档 | 75 篇（14 种数据库） |
 | 外部依赖进程 | 1 个（VictoriaMetrics:8428，本地二进制）；Docker 仅用于生产容器化 |
@@ -147,7 +147,7 @@ flowchart TB
     subgraph BE["后端 FastAPI :8000"]
         direction TB
         MAIN["main.py<br/>lifespan: init_db → admin → knowledge → scheduler<br/>middleware: GZip / CORS / Security Headers"]
-        ROUTER["api/v1/router.py<br/>35 模块 · 270 路由"]
+        ROUTER["api/v1/router.py<br/>36 模块 · 276 路由"]
         SVC["services 67 个<br/>+ metrics/ 13 库适配"]
         MODEL["models 25 文件 · 44 表<br/>schemas 23 文件"]
         DB["db/database.py<br/>SQLAlchemy 2.0 async"]
@@ -196,7 +196,7 @@ ASCII 版（含启动流程与横切关注点）：
 │                                                           │
 │  api/v1/router.py (prefix=/api/v1)                        │
 │      │                                                    │
-│  api/v1/endpoints/ (35 模块, 270 路由)                    │
+│  api/v1/endpoints/ (36 模块, 276 路由)                    │
 │      │                                                    │
 │  services/ (67 服务 + metrics/ 指标框架)                  │
 │      │                                                    │
@@ -1126,6 +1126,31 @@ MCP 对接（Claude Desktop / Cursor）：
 用例：`tests/alert_quality_regression.py`（64 项，含分位插值、立即触发剔除、负时间差、
 误报率分母、阈值方向、规则删除后的降级、真库阈值建议链路）。
 
+#### 23.3 维护窗口静默（不丢数据、不撒谎、窗口后补发）
+
+路由：`/ops` → 告警管理 → 「维护窗口」页签；接口 `GET/POST/PUT/DELETE
+/alerts/maintenance-windows`、`POST /{id}/end`、`GET /active`（顶部横幅）。
+
+静默的实现位置是**评估链路**，不是通知层：`rule_evaluator` / `anomaly_detector`
+每轮先加载一次窗口快照，事件照常落库（`status=firing`），只是不发通知。
+放通知层做「先发再吞」等于每条告警都真发了一次，事后没法解释「为什么没人知道」。
+
+| 项 | 做法 | 为什么 |
+|---|---|---|
+| 事件落库 | 静默事件照常建，置 `silenced=True` + `silence_window_id` + `silence_reason`（窗口名快照） | 「静默期间发生了什么」本身是最常被追问的问题；删掉证据等于让维护窗口变成黑洞。窗口删除后 `silence_window_id` 被 `SET NULL`，但 `silence_reason` 仍在 |
+| 通知 | `silenced` 时不推送，`notified` 保持 `False` | `notified` 复用来表示「已补发」，避免再加一个只有一种取值的字段 |
+| 补发 | `dispatch_backlogged()`：窗口结束后对仍 `firing` 且 `silenced & !notified` 的事件补发一次 | 静默期内真炸了的故障，不该随着窗口一起「消失」 |
+| 重复窗口 | `recurrence=none/daily/weekly` + `recur_weekday` + `recur_until`；**禁止跨零点** | 跨零点的「每天 23:00-01:00」要么算两天要么算一天，两种解释都能把人坑死，直接拒绝并让用户拆成两个窗口 |
+| 匹配优先级 | 实例 ⊂ > 指标 ⊂ > 级别 ⊂；同具体度取**最早结束**的 | 越具体的窗口越像「这个人正在做这件事」；同级并列时先结束的说明更紧急 |
+| 提前结束 | 单次窗口收 `end_at` 到当前整秒；重复窗口**停用**（`enabled=False`），不改时长 | 重复窗口的时长由 `start_at/end_at` 差值定义，改 `end_at` 会把所有未来场次一起改短 —— 那是另一个操作 |
+| 全实例窗口 | 仅 admin 可建；非 admin 列表**可见**但不可管 | 普通用户正被这个窗口影响，藏起来只会让他以为「告警坏了」 |
+| 风暴合并 | 父事件判定静默；子事件全静默时父事件也不推 | 否则「合并成 1 条」正好绕过了静默，静默期反而必推 1 条 |
+| 指标校验 | 创建/修改时校验 `metrics` 必须命中 `TREND_METRICS` | 指标名写错不会报错，只会让窗口「看起来配了但什么都没压住」 |
+
+用例：`tests/maintenance_window_regression.py`（79 项，含端点边界 `end_at` 当刻是否命中、
+每日/每周展开、跨零点拒绝、级别过滤、最具体优先、并列取早结束、权限收敛、
+补发只发一次、resolved 不补发、风暴父事件静默）。
+
 ### 24. 巡检专项（Doris / StarRocks / MGR）
 
 | 对象 | 采集口径 | 坑 |
@@ -1244,7 +1269,7 @@ MCP 对接（Claude Desktop / Cursor）：
 
 ## API 端点列表
 
-后端共 **270 条 `/api/v1` 路由**（225 个不同路径，35 个模块），另有 `/api/health`、`/metrics` 两个根级端点。
+后端共 **276 条 `/api/v1` 路由**（229 个不同路径，36 个模块），另有 `/api/health`、`/metrics` 两个根级端点。
 下表路由数按 `@router.*` 装饰器统计，含根级端点，与 268 的差额来自同路径多方法合并。
 
 | 模块 | 前缀 | 路由数 | 说明 |
@@ -2238,6 +2263,31 @@ TiDB 8.5 的 `SHOW GLOBAL STATUS LIKE 'Questions'` 返回**空集**而不是报�
 同理，负的时间差（`fired_at < first_hit_at`，时钟回拨或写入顺序错）直接丢弃并计数
 `invalid_timestamp_samples`。取绝对值能把统计修好看，代价是把写入侧的缺陷永久藏起来。
 
+### 57. 静默做在通知层，等于每条告警都真发过一次
+
+需求写的是「维护窗口内不打扰」，最省事的实现是在 webhook 前加个 if：查到有生效窗口
+就把这一条吞掉。问题是**事件和通知是两条独立的路**——吞掉通知，事件照样是 `firing`，
+于是窗口结束后「有哪些告警被压住了」无从查证，只能凭记忆回答。
+
+正确位置是评估器：`RuleEvaluator.evaluate_once()` 每轮开头把窗口快照读一次，
+转 `firing` 时判定并写 `silenced / silence_window_id / silence_window_name`，
+事件照常落库，只是 `to_notify` 里不放它。这样「静默了什么」是一条 SQL 的事。
+
+配套的两件事同样不能省：①窗口结束后对仍 `firing` 的静默事件补发一次（故障不会因为
+你关着门就消失）；②风暴合并的父事件也要判定静默——只静默子事件，一次「合并成 1 条」
+就把静默绕过去了，窗口期反而必收到 1 条推送。
+
+### 58. `LIKE '__%'` 里的下划线是通配符，不是字面量
+
+清理自测数据时用 `where name like '__mw%'` 想匹配 `__mw_live__` 这类临时名，
+结果 `_` 匹配任意单字符、`__%` 等于「至少 2 个字符」—— 查出来是全表。
+先按这个数确认「已清理干净」，会得到一个「61 条残留」的假警报（或反过来，
+用 `like '__%'` 判定「已清空」时刚好 0 行，掩盖真实残留）。
+
+要么写 `LIKE '\_\_mw%'`，要么直接按业务字段过滤（这次的 `%自测%`）。
+这类错在清理脚本里最危险：它只影响「验证清理」这一步，不影响清理本身，
+所以看到的数字永远像是环境问题。
+
 ---
 
-*最后更新：2026-12-10（VictoriaMetrics 托管口径：保留期 12 个月 + 启动脚本）*
+*最后更新：2026-12-10（维护窗口静默：评估链路 + 窗口后补发 + 重复窗口停用语义）*

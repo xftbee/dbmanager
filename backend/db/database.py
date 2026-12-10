@@ -78,6 +78,12 @@ _ADD_COLUMNS = [
     ("alert_events", "feedback_note", "TEXT NULL"),
     ("alert_events", "feedback_by", "INT NULL"),
     ("alert_events", "feedback_at", "DATETIME NULL"),
+    # 维护窗口静默。这里的默认值 0 是**对的**：老事件确实没被任何窗口压过，
+    # 与上面 false_positive 的「不能给默认值」刚好相反 —— 沉默是默认事实，
+    # 而「没人判过」不是「判为真实」。
+    ("alert_events", "silenced", "TINYINT(1) NOT NULL DEFAULT 0"),
+    ("alert_events", "silence_window_id", "INT NULL"),
+    ("alert_events", "silence_reason", "VARCHAR(255) NULL"),
 ]
 
 # 放宽可空：SSO 用户没有本地密码
@@ -88,6 +94,7 @@ _LOOSEN_NULLABLE = [
 _ADD_INDEXES = [
     ("db_instances", "ix_db_instances_env", "env"),
     ("users", "ix_users_external_id", "external_id"),
+    ("alert_events", "ix_alert_events_silenced", "silenced"),
 ]
 
 
@@ -120,6 +127,11 @@ async def _apply_light_migrations(conn):
                 continue
             sync_conn.execute(text(f"ALTER TABLE {table} MODIFY COLUMN {column} {ddl}"))
             logger.info(f"🔧 迁移：{table}.{column} 已放宽为可空")
+
+        # Inspector 会把表结构反射结果缓存住，而上面刚加的列不在缓存里 ——
+        # 不换一个 inspector，新列的索引会在「第一次启动」被跳过，
+        # 第二次启动才补上（看起来能自愈，实际是首启窗口期缺索引）。
+        insp = inspect(sync_conn)
 
         for table, index_name, column in _ADD_INDEXES:
             if table not in tables:

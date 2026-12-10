@@ -36,8 +36,13 @@ def _level_emoji(level: str) -> str:
     return {"critical": "🔴", "warning": "🟠", "info": "🔵"}.get(level, "⚪")
 
 
-def build_message(event: AlertEvent) -> Tuple[str, str]:
-    """构造 (title, markdown_body)"""
+def build_message(event: AlertEvent, extra_note: Optional[str] = None) -> Tuple[str, str]:
+    """构造 (title, markdown_body)
+
+    `extra_note` 用于在正文末尾追加一段上下文（例如「该告警发生在维护窗口 X 内，
+    窗口结束后补发」）。不写进 `event.message` 是为了让事件记录保持原始事实，
+    补发这件事本身改的是 `notified` 字段，不是把历史文案改掉。
+    """
     lv = _level_text(event.level)
     val = f"{event.metric_value:.4g}" if event.metric_value is not None else "-"
     thr = f"{event.threshold:.4g}" if event.threshold is not None else "-"
@@ -49,6 +54,8 @@ def build_message(event: AlertEvent) -> Tuple[str, str]:
         f"**时间**：{datetime.now(timezone.utc).astimezone().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
         f"**说明**：{event.message or '-'}"
     )
+    if extra_note:
+        body += f"\n\n**补充**：{extra_note}"
     return title, body
 
 
@@ -123,11 +130,12 @@ async def send_to_channel(
         return False, f"请求失败: {type(e).__name__}"
 
 
-async def notify_event(channels: list, event: AlertEvent) -> int:
+async def notify_event(channels: list, event: AlertEvent,
+                       extra_note: Optional[str] = None) -> int:
     """把事件推送到多个渠道，返回成功数量（失败不抛异常）"""
     if not channels:
         return 0
-    title, body = build_message(event)
+    title, body = build_message(event, extra_note)
     ok_count = 0
     for ch in channels:
         ok, _ = await send_to_channel(ch, title, body, event.level)
