@@ -113,7 +113,7 @@
 
           <!-- 未来班次 -->
           <div v-if="s.preview.length" class="mt-2 flex items-stretch gap-1 overflow-x-auto">
-            <div v-for="p in s.preview" :key="p.start"
+            <div v-for="(p, pi) in s.preview" :key="p.start || ('slot-' + pi)"
               class="px-2 py-1 rounded text-[10px] whitespace-nowrap"
               :style="p.state === 'current'
                 ? 'background: rgba(46,213,115,0.12); border: 1px solid rgba(46,213,115,0.3); color: #2ED573'
