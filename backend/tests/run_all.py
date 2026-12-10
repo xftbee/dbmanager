@@ -302,6 +302,14 @@ def build_suites(full: bool) -> List[Dict]:
             "timeout": 90,
         },
         {
+            "name": "alert_quality",
+            "title": "告警质量看板（时延口径 / 误报率分母 / 阈值建议 / 权限收敛）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "alert_quality_regression.py")],
+            "needs": ["mysql"],
+            "timeout": 120,
+        },
+        {
             "name": "m2",
             "title": "健康分分母 + 规则模板（覆盖度/磁盘口径/幂等）",
             "layer": "L2",

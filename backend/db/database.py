@@ -72,6 +72,12 @@ _ADD_COLUMNS = [
     # 行级过滤（JSON）。NULL = 不限行，与改造前语义一致，无需回填。
     ("instance_permissions", "row_filter", "TEXT NULL"),
     ("user_instance_access", "row_filter", "TEXT NULL"),
+    # 误报判定（质量看板）。false_positive 必须可空：NULL = 未判定，
+    # 若给 DEFAULT 0，历史告警会被当成「已判定且真实」，误报率直接失真。
+    ("alert_events", "false_positive", "TINYINT(1) NULL"),
+    ("alert_events", "feedback_note", "TEXT NULL"),
+    ("alert_events", "feedback_by", "INT NULL"),
+    ("alert_events", "feedback_at", "DATETIME NULL"),
 ]
 
 # 放宽可空：SSO 用户没有本地密码

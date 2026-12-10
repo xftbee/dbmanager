@@ -15,6 +15,7 @@
 """
 import json
 import logging
+from datetime import datetime
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -31,7 +32,13 @@ from schemas.alert import (
     AlertChannelCreate, AlertChannelUpdate, AlertChannelResponse,
     MetricTargetResponse,
 )
+from schemas.alert_quality import (
+    AlertQualityResponse, AlertFeedbackRequest, AlertFeedbackResponse,
+)
 from services.alert_service import AlertService
+from services.alert_quality_service import (
+    evaluate_quality, DEFAULT_WINDOW_DAYS, MAX_WINDOW_DAYS,
+)
 from services.instance_service import InstanceService
 from services.notify_service import send_to_channel, mask_url
 
@@ -242,6 +249,75 @@ async def resolve_event(
     await AlertService.resolve_event(db, event_id, current_user.id)
     await db.commit()
     return {"success": True, "message": "已关闭"}
+
+
+# ══════════════════════ 质量看板 ══════════════════════
+
+@router.get("/quality", response_model=AlertQualityResponse,
+            response_model_exclude_none=True)
+async def alert_quality(
+    window_days: int = Query(DEFAULT_WINDOW_DAYS, ge=1, le=MAX_WINDOW_DAYS,
+                             description="统计窗口天数（含今天）"),
+    instance_id: Optional[int] = Query(None, description="只看某实例"),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """告警质量指标：检出/确认/恢复时延、误报率、阈值建议。
+
+    非 admin 自动收敛到有权限的实例集合；无任何权限时返回空看板，
+    **不返回全量数据**（否则统计口径会跨权限泄露其他实例的告警数量）。
+    """
+    instance_ids: Optional[List[int]] = None
+    if instance_id is not None:
+        await _check_instance_access(db, instance_id, current_user)
+        instance_ids = [instance_id]
+    elif current_user.role != "admin":
+        from services.permission_service import PermissionService
+        instance_ids = await PermissionService.get_accessible_instance_ids(db, current_user.id)
+
+    data = await evaluate_quality(db, window_days=window_days, instance_ids=instance_ids)
+    return AlertQualityResponse(**data)
+
+
+@router.post("/events/{event_id}/feedback", response_model=AlertFeedbackResponse)
+async def feedback_event(
+    event_id: int,
+    body: AlertFeedbackRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """误报判定（三态）：true=误报 / false=真实 / null=撤销判定。
+
+    撤销时把 note、feedback_by、feedback_at 一起清空 —— 只清 false_positive
+    会留下「有人说这是误报」的孤儿备注，下一次读的人会误解。
+    """
+    ev = await db.get(AlertEvent, event_id)
+    if not ev:
+        raise HTTPException(status_code=404, detail="告警事件不存在")
+    await _check_instance_access(db, ev.instance_id, current_user)
+
+    if body.false_positive is None:
+        ev.false_positive = None
+        ev.feedback_note = None
+        ev.feedback_by = None
+        ev.feedback_at = None
+        message = "已撤销判定"
+    else:
+        ev.false_positive = bool(body.false_positive)
+        ev.feedback_note = body.note
+        ev.feedback_by = current_user.id
+        ev.feedback_at = datetime.now()
+        message = "已标记为误报" if body.false_positive else "已标记为真实告警"
+
+    await db.commit()
+    await db.refresh(ev)
+    return AlertFeedbackResponse(
+        id=ev.id,
+        false_positive=ev.false_positive,
+        feedback_note=ev.feedback_note,
+        feedback_at=ev.feedback_at.isoformat() if ev.feedback_at else None,
+        message=message,
+    )
 
 
 # ══════════════════════ 渠道 ══════════════════════

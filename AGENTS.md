@@ -12,7 +12,7 @@
 | 技术栈 | Vue 3 + TypeScript + Tailwind CSS v4 / FastAPI + SQLAlchemy 2.0 (async) + MySQL |
 | Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
 | Node | 22.x |
-| 后端 API 路由 | 269 条 /api/v1（35 个 endpoint 模块）+ /metrics + /api/health |
+| 后端 API 路由 | 270 条 /api/v1（35 个 endpoint 模块）+ /metrics + /api/health |
 | Service 服务 | 67 个顶层文件（`services/` 含 metrics 子目录共 99 个 .py） |
 | ORM 模型 | 44 张表（25 个模型文件） |
 | Pydantic Schema | 23 个文件 |
@@ -20,7 +20,7 @@
 | 前端 API 层 | 26 个 TypeScript 文件 |
 | Pinia Store | 4 个 |
 | 采集指标 | 167 个 `dbm_*`（通用 + 各库专属 + 主机） |
-| 回归套件 | 27 套（`tests/run_all.py`）+ 3 个 HTTP 冒烟脚本 |
+| 回归套件 | 28 套（`tests/run_all.py`）+ 3 个 HTTP 冒烟脚本 |
 | 支持数据库类型 | 13 种（M5 新增 Oracle，thin 模式无需 Instant Client） |
 | 知识库文档 | 75 篇（14 种数据库） |
 | 外部依赖进程 | 1 个（VictoriaMetrics:8428，本地二进制）；Docker 仅用于生产容器化 |
@@ -117,7 +117,7 @@ npm run build        # 构建到 dist/
 
 ```bash
 cd dbmanager/backend && source venv/bin/activate
-python tests/run_all.py            # 全量 27 个套件，约 75s（详见「踩坑记录」第 17 条）
+python tests/run_all.py            # 全量 28 个套件，约 75s（详见「踩坑记录」第 17 条）
 
 # 一次性启用 pre-push 钩子（新克隆必做，钩子文件本身随仓库分发）
 git config core.hooksPath .githooks
@@ -147,7 +147,7 @@ flowchart TB
     subgraph BE["后端 FastAPI :8000"]
         direction TB
         MAIN["main.py<br/>lifespan: init_db → admin → knowledge → scheduler<br/>middleware: GZip / CORS / Security Headers"]
-        ROUTER["api/v1/router.py<br/>35 模块 · 269 路由"]
+        ROUTER["api/v1/router.py<br/>35 模块 · 270 路由"]
         SVC["services 67 个<br/>+ metrics/ 13 库适配"]
         MODEL["models 25 文件 · 44 表<br/>schemas 23 文件"]
         DB["db/database.py<br/>SQLAlchemy 2.0 async"]
@@ -196,7 +196,7 @@ ASCII 版（含启动流程与横切关注点）：
 │                                                           │
 │  api/v1/router.py (prefix=/api/v1)                        │
 │      │                                                    │
-│  api/v1/endpoints/ (35 模块, 269 路由)                    │
+│  api/v1/endpoints/ (35 模块, 270 路由)                    │
 │      │                                                    │
 │  services/ (67 服务 + metrics/ 指标框架)                  │
 │      │                                                    │
@@ -1097,6 +1097,35 @@ MCP 对接（Claude Desktop / Cursor）：
 实现：`services/change_service.attach_related_alerts()` 是纯函数，用例在
 `tests/changes_timeline_regression.py`（25 项，含窗口端点、乱序摘要、naive/aware 混比）。
 
+#### 23.2 告警质量看板（时延 / 误报率 / 阈值回灌）
+
+路由：`/ops` → 告警管理 → 「质量看板」页签；接口 `GET /alerts/quality`、
+`POST /alerts/events/{id}/feedback`
+
+判「告警好不好」这件事，每个数字都能算错而不报错，所以口径写死：
+
+| 项 | 做法 | 为什么 |
+|---|---|---|
+| 检出时延 | `fired_at - first_hit_at`，**剔除 0 秒样本**单独计数 | `for_seconds=0` 的事件两者同刻，混进分母会让 MTTD 完美等于 0，看起来「实时检出」 |
+| 确认时延 | `acked_at - fired_at`，`acked_at >= resolved_at` 的补点确认单独计数 | 先自愈再有人点确认，算进响应速度就是虚高 |
+| 恢复时延 | `resolved_at - fired_at`，只认 `status=resolved` | 挂在那没关的事件没有「恢复」可言 |
+| 统计量 | P50 + P90，均值一并返回但不据此下结论 | 一个卡了 3 天的事件能把均值从 5 分钟拉到 40 分钟，中位数不会 |
+| 负时间差 | 丢弃并计入 `invalid_timestamp_samples` | 取绝对值会让统计漂亮，但掩盖写入侧时钟/顺序问题 |
+| 误报率 | 分母 = **已判定数**（`false_positive IS NOT NULL`），未判定单列 | 拿总数当分母，没人看的告警会显得「全判准了」 |
+| 三态字段 | `NULL` 未判定 / `True` 误报 / `False` 真实 | 给 `DEFAULT 0` 会让历史事件瞬间全变「已判定且真实」 |
+| 阈值建议 | `gt` 取误报值 `max × 1.05`、`lt` 取 `min × 0.95`，且只往放宽方向；样本 < 3 不出建议 | 误报值本来必然越过阈值，所以锚点只能是「越过的幅度」；3 条样本的 P95 是噪声不是结论 |
+| 权限 | 非 admin 收敛 `get_accessible_instance_ids`；无权限 → 空看板 | 统计数字本身就是越权面（别实例有几条告警也是信息） |
+
+**边界（页面「口径说明」里照实写）**：检出时延不等于教科书 MTTD —— 它从「指标被看到越界」
+算起，相对故障真实发生还有 0~45s 的固定盲区（采样 15s + 评估周期 30s）。要精确 MTTD
+必须有业务侧故障时间戳，当前不覆盖。
+
+阈值建议只是建议：应用走 `PUT /alerts/rules/{id}` 的人工动作，不自动改规则 ——
+自动调阈值等于让系统自己决定什么算故障。
+
+用例：`tests/alert_quality_regression.py`（64 项，含分位插值、立即触发剔除、负时间差、
+误报率分母、阈值方向、规则删除后的降级、真库阈值建议链路）。
+
 ### 24. 巡检专项（Doris / StarRocks / MGR）
 
 | 对象 | 采集口径 | 坑 |
@@ -1215,7 +1244,7 @@ MCP 对接（Claude Desktop / Cursor）：
 
 ## API 端点列表
 
-后端共 **269 条 `/api/v1` 路由**（224 个不同路径，35 个模块），另有 `/api/health`、`/metrics` 两个根级端点。
+后端共 **270 条 `/api/v1` 路由**（225 个不同路径，35 个模块），另有 `/api/health`、`/metrics` 两个根级端点。
 下表路由数按 `@router.*` 装饰器统计，含根级端点，与 268 的差额来自同路径多方法合并。
 
 | 模块 | 前缀 | 路由数 | 说明 |
@@ -2180,6 +2209,34 @@ TiDB 8.5 的 `SHOW GLOBAL STATUS LIKE 'Questions'` 返回**空集**而不是报�
 **排查时先看这三处，别急着重建存储**：`/health` 是否有响应 → `curl :8428/flags`
 确认 `retentionPeriod` 实际值 → `data/small` 下的分区月份是否覆盖你要的时间范围。
 数据在 `small` 里，`data/big` 常常是空的合并产物，别有「big 是空的就等于数据没了」的误判。
+
+### 55. 「误报率 0%」和「误报率算不出来」在报表上长得一模一样
+
+做质量看板时，最容易的错是把误报率写成 `误报数 / 总事件数`。没人判过的告警会全部落进
+分母，于是「100 条告警一条都没人看过」显示成 0% 误报 —— 一个恰恰相反的好成绩。
+
+修法是两层，缺一层都不够：
+
+1. **字段三态**。`false_positive` 是 `NULL / True / False`，不是 `DEFAULT 0`。
+   给默认值 0 会让迁移那一刻的历史事件全部变成「已判定且真实」，之后所有统计都建立在假前提上。
+2. **分母只算已判定**，未判定单列 `unjudged`，并且把 `judged_coverage_pct` 一起返回 ——
+   「40% 误报率」建立在 5 条还是 500 条样本上，性质完全不同。
+
+对应的空样本约定：算不出来返回 `None`，前端显示「未判定」，**不返回 0**。0 会被读成
+「表现很好」，`None` 只会被读成「还没数据」。
+
+### 56. `for_seconds = 0` 会让 MTTD 恒等于 0 秒
+
+事件创建时 `first_hit_at = fired_at = now`，所以「触发 - 首次越界」直接是 0。
+把这类样本混进检出时延的分母，一个全是立即触发规则的实例会得到「MTTD = 0 秒」——
+报表上看起来检测能力完美，实际只是规则没设抖动门限。
+
+现行做法：0 秒样本单独计 `immediate_triggers`，不进均值/P50/P90 的分母，页面在
+「口径说明」里写明总数。同时把话说全：这个指标相对故障真实发生还有 0~45s 的固定盲区，
+它**不是**教科书 MTTD，精确值需要业务侧故障时间戳。
+
+同理，负的时间差（`fired_at < first_hit_at`，时钟回拨或写入顺序错）直接丢弃并计数
+`invalid_timestamp_samples`。取绝对值能把统计修好看，代价是把写入侧的缺陷永久藏起来。
 
 ---
 

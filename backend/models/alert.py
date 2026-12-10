@@ -121,6 +121,17 @@ class AlertEvent(Base):
     resolved_at = Column(DateTime(timezone=True), nullable=True)
     notified = Column(Boolean, default=False, nullable=False)
 
+    # ── 误报判定（质量看板的数据源，三态）──────────────────────
+    # NULL  = 还没人判过（分母之外，绝不当作「真实告警」计入）
+    # True  = 误报（噪声）
+    # False = 真实告警
+    # 为什么不用默认 False：默认值会让「没人看过」的告警显得都判准了，
+    # 误报率被系统性压低 —— 这是质量看板最容易骗自己的地方。
+    false_positive = Column(Boolean, nullable=True, index=True)
+    feedback_note = Column(Text, nullable=True)
+    feedback_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    feedback_at = Column(DateTime(timezone=True), nullable=True)
+
     __table_args__ = (
         Index("ix_alert_events_dedup_status", "dedup_key", "status"),
     )

@@ -1,7 +1,7 @@
 # DBManager — 企业级数据库管理平台
 
 > 类似阿里云 DMS / 华为云 DAS：SQL 开发、数据治理、工单审批、监控告警、AIOps 一体化。
-> 支持 **13 种数据库**，**269 条 API**、**41 条页面路由**，内置数据权限（表 / 列 / 行 / 脱敏）与
+> 支持 **13 种数据库**，**270 条 API**、**41 条页面路由**，内置数据权限（表 / 列 / 行 / 脱敏）与
 > 智能运维闭环（采集 · 告警 · 初诊 · 诊断 · 处置 · 验证 · 沉淀）。
 
 ![License](https://img.shields.io/badge/license-MIT-blue)
@@ -15,7 +15,7 @@
 
 | 维度 | 数值 |
 |---|---|
-| 后端 API | 269 条（224 个路径 / 35 个模块） |
+| 后端 API | 270 条（225 个路径 / 35 个模块） |
 | ORM 表 | 44 张 |
 | Service | 67 个 |
 | 采集指标 | 167 个 `dbm_*` |
@@ -100,6 +100,7 @@
 | 分析 | SLO | 错误预算、多窗口燃烧率、告警闭环 |
 | 告警 | 去重与收敛 | 指纹去重、风暴合并、按拓扑收敛到根因实例 |
 | 告警 | 变更同轴 | 变更与告警叠在同一条时间轴；变更后 30 分钟内同实例告警标「其后 N 条告警」，只提示因果、不断言 |
+| 告警 | 质量看板 | 检出/确认/恢复时延（P50/P90 + 样本覆盖率）、误报率（分母只算已判定）、按规则/级别/来源分组、基于误报样本反推阈值建议并可一键应用 |
 | 初诊 | 自动初诊 | firing 后自动跑 RCA，冷却期内不重复；失败留痕 |
 | 诊断 | 自然语言诊断 | 多步工具调用 Agent（≤6 轮），答案必须引用工具证据 |
 | 诊断 | 根因分析 | 当前窗口 vs 历史基线 z-score 偏离排序 |
@@ -127,7 +128,7 @@ flowchart LR
         MCP["MCP / ChatOps<br/>Token 调用"]
     end
 
-    subgraph API["FastAPI :8000 · 269 路由"]
+    subgraph API["FastAPI :8000 · 270 路由"]
         direction TB
         A["数据开发"]
         B["数据治理<br/>权限 / 脱敏 / 审计"]
@@ -216,7 +217,7 @@ curl -X POST localhost:8000/api/v1/ai/rag/reindex -H "Authorization: Bearer <tok
 
 ```bash
 cd backend && source venv/bin/activate
-python tests/run_all.py              # 27 套件，全量回归
+python tests/run_all.py              # 28 套件，全量回归
 python tests/run_all.py --offline    # 不连外部实例（CI / 无实验环境）
 python tests/scope_http_smoke.py     # 权限链路真实 HTTP 冒烟（需后端已启动）
 ```
@@ -260,7 +261,7 @@ python-oracledb / dmPython · APScheduler · Fernet · Loguru
 
 ```
 dbmanager/
-├── backend/                 # FastAPI（35 路由模块 / 269 路由 / 44 表 / 67 service）
+├── backend/                 # FastAPI（35 路由模块 / 270 路由 / 44 表 / 67 service）
 │   ├── api/v1/              # 路由层
 │   ├── services/            # 业务逻辑（含 metrics/ 指标适配 13 种库）
 │   ├── models/ schemas/     # ORM（23 文件）与序列化契约（23 文件）

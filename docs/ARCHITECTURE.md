@@ -10,7 +10,7 @@
 
 | 维度 | 数值 | 口径 |
 |---|---|---|
-| 后端 API | **269 条**（224 个不同路径） | `main.app.routes` 中 `/api/*` |
+| 后端 API | **270 条**（225 个不同路径） | `main.app.routes` 中 `/api/*` |
 | 后端模块 | **35 个** endpoint 模块 | `api/v1/router.py` |
 | Service | **67 个**顶层文件 | `services/*.py` |
 | ORM 表 | **44 张** | `models/*.py` 的 `__tablename__` |
@@ -33,7 +33,7 @@ flowchart TB
         TOK["API Token<br/>脚本 / CI 调用"]
     end
 
-    subgraph L2["② 接口层 · FastAPI :8000（269 条路由 / 35 模块）"]
+    subgraph L2["② 接口层 · FastAPI :8000（270 条路由 / 35 模块）"]
         direction LR
         G1["认证域<br/>auth · users · sso · approval"]
         G2["数据域<br/>query · instances · schema_diff · export"]

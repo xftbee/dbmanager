@@ -63,6 +63,9 @@ class AlertEventResponse(BaseModel):
     fired_at: Optional[datetime] = None
     acked_at: Optional[datetime] = None
     resolved_at: Optional[datetime] = None
+    # 三态：None 未判定 / True 误报 / False 真实告警
+    false_positive: Optional[bool] = None
+    feedback_note: Optional[str] = None
 
     model_config = {"from_attributes": True}
 

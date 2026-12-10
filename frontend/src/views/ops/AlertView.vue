@@ -41,7 +41,10 @@
         </button>
       </div>
 
-      <div v-if="loading" class="flex items-center justify-center h-40">
+      <!-- 质量看板自带加载态，不能套在这层 spinner 下面（否则会一直转） -->
+      <AlertQualityPanel v-if="activeTab === 'quality'" />
+
+      <div v-else-if="loading" class="flex items-center justify-center h-40">
         <Loader2 class="w-5 h-5 text-primary animate-spin" />
       </div>
 
@@ -72,7 +75,7 @@
           <table class="w-full border-collapse text-xs">
             <thead>
               <tr style="background: #0d1117; border-bottom: 1px solid rgba(255,255,255,0.07)">
-                <th v-for="h in ['级别', '规则/指标', '实例', '当前值', '阈值', '状态', '触发时间', '操作']" :key="h"
+                <th v-for="h in ['级别', '规则/指标', '实例', '当前值', '阈值', '状态', '触发时间', '误报判定', '操作']" :key="h"
                   class="px-3 py-2.5 text-left text-gray-500 font-semibold whitespace-nowrap">{{ h }}</th>
               </tr>
             </thead>
@@ -99,6 +102,16 @@
                   </span>
                 </td>
                 <td class="px-3 py-2 text-gray-500 font-mono text-[11px]">{{ fmtTime(ev.fired_at) }}</td>
+                <td class="px-3 py-2">
+                  <select :value="fpValue(ev)" @change="onFeedback(ev, $event)"
+                    :disabled="feedbacking === ev.id"
+                    class="px-1.5 py-1 text-[11px] rounded text-gray-300 focus:outline-none appearance-none disabled:opacity-40"
+                    :style="fpSelectStyle(ev)">
+                    <option value="" style="background: #1a2744">未判定</option>
+                    <option value="true" style="background: #1a2744">误报</option>
+                    <option value="false" style="background: #1a2744">真实</option>
+                  </select>
+                </td>
                 <td class="px-3 py-2">
                   <div class="flex items-center gap-1.5">
                     <button v-if="ev.status === 'firing' || ev.status === 'pending'"
@@ -463,6 +476,7 @@ import {
 } from '../../api/alert'
 import { instanceApi } from '../../api/instance'
 import { alertTemplateApi } from '../../api/metrics'
+import AlertQualityPanel from './AlertQualityPanel.vue'
 
 const activeTab = ref('events')
 const loading = ref(false)
@@ -483,6 +497,7 @@ const tabs = [
   { key: 'rules', label: '告警规则' },
   { key: 'templates', label: '规则模板' },
   { key: 'channels', label: '通知渠道' },
+  { key: 'quality', label: '质量看板' },
 ]
 
 // ── 规则模板 ──
@@ -637,6 +652,44 @@ const resolveEvent = async (ev: AlertEvent) => {
     await alertApi.resolveEvent(ev.id)
     await Promise.all([loadEvents(), loadStats()])
   } catch (e: any) { alert('关闭失败: ' + (e?.detail || e?.message)) }
+}
+
+// ── 误报判定（三态）──
+/**
+ * select 的 value 只能是字符串，所以 true/false/null 要自己映射成 "true"/"false"/""。
+ * 直接绑 ev.false_positive 会让「未判定(null)」和「误报」在某些浏览器里落到同一项。
+ */
+const feedbacking = ref<number | null>(null)
+const fpValue = (ev: AlertEvent) =>
+  ev.false_positive === true ? 'true' : ev.false_positive === false ? 'false' : ''
+
+const fpSelectStyle = (ev: AlertEvent) => {
+  const base = 'border: 1px solid '
+  if (ev.false_positive === true) {
+    return base + 'rgba(255,71,87,0.3); background: rgba(255,71,87,0.12); color: #FF4757'
+  }
+  if (ev.false_positive === false) {
+    return base + 'rgba(0,217,165,0.25); background: rgba(0,217,165,0.10); color: #00D9A5'
+  }
+  return base + 'rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #6b7280'
+}
+
+const onFeedback = async (ev: AlertEvent, e: Event) => {
+  const raw = (e.target as HTMLSelectElement).value
+  // '' → null（撤销判定）；其余按字符串转布尔
+  const next: boolean | null = raw === '' ? null : raw === 'true'
+  feedbacking.value = ev.id
+  try {
+    await alertApi.feedbackEvent(ev.id, { false_positive: next })
+    // 就地更新，不重拉列表：重拉会打断正在翻的页/筛选条件
+    ev.false_positive = next
+  } catch (err: any) {
+    alert('判定失败: ' + (err?.detail || err?.message))
+    // 失败时把 select 复原到实际值，避免界面显示成功、库里没变
+    ;(e.target as HTMLSelectElement).value = fpValue(ev)
+  } finally {
+    feedbacking.value = null
+  }
 }
 
 // ── 规则弹窗 ──
