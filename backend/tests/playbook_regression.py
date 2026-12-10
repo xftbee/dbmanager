@@ -300,16 +300,48 @@ async def test_db():
               bool(run.next_due_at) and run.next_due_at > datetime.now(), run.next_due_at)
         await pb.cancel(db, run, user)
 
-        # ── 9. 剧本被删：未完成的 run 不能假装还能跑 ──
+        # ── 9. 剧本运行中被编辑：这条 run 仍按启动时的脚本走 ──
+        book = await _new_book(db, prefix + "edit",
+                               [{"type": "wait", "seconds": 60},
+                                {"type": "wait", "seconds": 60}])
+        run = await pb.create_run(db, book, None, user)
+        # 启动后把剧本改成只剩一步，再推进 run
+        book.steps = json.dumps([{"type": "wait", "seconds": 1}])
+        await db.commit()
+        await db.refresh(run)
+        run = await pb.advance(db, run, T0)
+        check("剧本被编辑后 run 仍按启动时快照执行（步数不变）",
+              run.total_steps == 2, run.total_steps)
+        rows = await _steps_of_run(db, run.id)
+        check("快照执行时后续步骤仍在（没被新定义砍掉）",
+              len(rows) == 2, len(rows))
+        check("快照里的 _steps 不下发给前端",
+              "_steps" not in (pb.serialize_run(run) or {}).get("context", {}),
+              pb.serialize_run(run).get("context"))
+        await pb.cancel(db, run, user)
+
+        # ── 9b. 剧本被删：有快照就能跑完，无快照才 failed ──
         book = await _new_book(db, prefix + "gone", [{"type": "wait", "seconds": 60}])
         run = await pb.create_run(db, book, None, user)
         await db.execute(delete(Playbook).where(Playbook.id == book.id))
         await db.commit()
         await db.refresh(run)
         run = await pb.advance(db, run, T0)
-        check("剧本删除后运行标记 failed", run.status == pb.STATE_FAILED, run.status)
+        check("剧本删除但有快照 → 仍能继续跑",
+              run.status == pb.STATE_WAITING, run.status)
+
+        book = await _new_book(db, prefix + "gone2", [{"type": "wait", "seconds": 60}])
+        run2 = await pb.create_run(db, book, None, user)
+        run2.context = json.dumps({})  # 模拟没有快照的旧数据
+        await db.execute(delete(Playbook).where(Playbook.id == book.id))
+        await db.commit()
+        await db.refresh(run2)
+        run2 = await pb.advance(db, run2, T0)
+        check("剧本删除且无快照 → failed（兼容旧数据）",
+              run2.status == pb.STATE_FAILED, run2.status)
         check("剧本删除后的失败原因可读",
-              "步骤为空" in (run.error or ""), run.error)
+              "步骤为空" in (run2.error or ""), run2.error)
+        await pb.cancel(db, run, user)
 
         # ── 10. scan_once 只捡新建与到期 ──
         b_ok = await _new_book(db, prefix + "scan", [{"type": "wait", "seconds": 5}])

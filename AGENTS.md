@@ -1193,8 +1193,10 @@ MCP 对接（Claude Desktop / Cursor）：
 
 **剧本是模板，运行是实例**：`playbooks.steps` 存定义（JSON），`playbook_runs` 只存状态机
 （`status` / `current_step` / `next_due_at` / `context`），`playbook_step_runs` 逐步留痕。
-定义改了下一次运行才生效，正在跑的 run 用 `_steps_of()` 读的是它启动时的快照思路——
-**同一条 run 不会中途换脚本**，因为「第 3 步突然变成另一个动作」的现场无法复盘。
+`create_run` 把步骤定义**快照**写进 `run.context["_steps"]`，`_steps_of()` 优先读快照、
+旧数据才回落读当前定义 —— **同一条 run 不会中途换脚本**，否则「第 3 步突然变成另一个动作」
+的现场无法复盘，干跑看到的与实际执行的也不是同一份东西。快照键以下划线开头，
+`serialize_run` 会过滤掉，不下发前端。副作用是剧本删除后已在跑的 run 仍能跑完（有快照即可）。
 
 步骤类型全部复用既有能力，不新写执行器：
 
@@ -1218,6 +1220,7 @@ MCP 对接（Claude Desktop / Cursor）：
 | `continue` 跑到最后 | run 标 `succeeded`，`error` 清空；失败事实留在那一步的 `step_runs` | run 的状态只回答「有没有被拦住」，不回答「有几处瑕疵」；否则「成功但有告警」的状态无处可读 |
 | 上下文缺失 | 无 `report_id` 就执行 `remediate` → 抛 `PlaybookError`，按该步 `on_fail` 处理 | 「静默降级成随便挑一条建议」比直接失败危险得多 |
 | 步骤上限 | 20 步；`validate_steps` **整组**校验而非逐行 | 步骤有顺序依赖（先诊断才有报告可处置），允许半截非法组合入库等于把错误推迟到执行时 |
+| 步骤快照 | 启动时把 steps 存进 `run.context["_steps"]`，`_steps_of` 优先读它 | 剧本运行中被编辑，在跑的 run 若读新定义会「中途换脚本」，现场无法复盘，且与干跑看到的不一致 |
 | 自环防御 | `advance` 内 `guard > MAX_STEPS + 2` 即中止并标 `failed` | 状态机写错时不能把定时器转死 |
 | 干跑 | `dry-run` 列出每步将做什么、涉及实例、风险级别，不真正执行 | 高危剧本先让人看一眼再按下去 |
 
@@ -1225,7 +1228,7 @@ MCP 对接（Claude Desktop / Cursor）：
 步骤状态 `pending/running/waiting/done/failed/skipped`。`resume` 只能对 `waiting` 用
 （人工确认型暂停），`cancel` 对 `pending/running/waiting` 可用，未执行的步骤标 `skipped`。
 
-用例：`tests/playbook_regression.py`（44 项，含步骤校验边界、等待续跑、三种失败策略、
+用例：`tests/playbook_regression.py`（48 项，含步骤校验边界、等待续跑、三种失败策略、
 上下文缺失、干跑、权限收敛、真库端到端）。
 
 ### 24. 巡检专项（Doris / StarRocks / MGR）

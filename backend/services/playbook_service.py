@@ -275,7 +275,10 @@ def serialize_run(row: PlaybookRun, steps: Optional[Sequence[PlaybookStepRun]] =
         "finished_at": _dt(row.finished_at),
         "triggered_by": row.triggered_by,
         "error": row.error,
-        "context": _loads(row.context, {}),
+        # 下划线开头的是内部键（如 _steps 快照），不下发：前端要的是 report_id /
+        # action_id 这类可点进去的引用，整份 steps 快照只会撑大响应。
+        "context": {k: v for k, v in (_loads(row.context, {}) or {}).items()
+                    if not str(k).startswith("_")},
     }
     if steps is not None:
         data["steps"] = [serialize_step(s) for s in sorted(steps, key=lambda x: x.step_index)]
@@ -340,6 +343,11 @@ async def create_run(db, playbook: Playbook, event: Optional[AlertEvent],
         total_steps=len(steps),
         triggered_by=user.id,
         started_at=datetime.now(),
+        # 步骤定义在启动时**快照**进 context：剧本运行中被编辑，
+        # 正在跑的这条 run 仍按当初批准的脚本走。
+        # 否则「第 3 步突然变成另一个动作」的现场无法复盘，
+        # 也让「干跑时看到的」与「实际执行的」不是同一份东西。
+        context=_dumps({"_steps": steps}),
     )
     db.add(run)
     await db.flush()
@@ -489,11 +497,18 @@ async def _apply_on_fail(db, run: PlaybookRun, steps: Sequence[Dict[str, Any]],
 
 
 async def _steps_of(db, run: PlaybookRun) -> Optional[str]:
+    # 优先用启动时的快照（run.context["_steps"]）：剧本运行中被改了，
+    # 这条 run 也还在按当初那版脚本执行。
+    # 旧数据没有快照，回落读当前剧本定义（兼容）。
+    ctx = _loads(run.context, {})
+    snapshot = ctx.get("_steps")
+    if isinstance(snapshot, list) and snapshot:
+        return _dumps(snapshot)
     if run.playbook_id:
         pb = await db.get(Playbook, run.playbook_id)
         if pb is not None:
             return pb.steps
-    # 剧本被删：已建好的步骤行仍可描述「跑到哪了」，但无法继续执行
+    # 剧本被删且无快照：已建好的步骤行仍可描述「跑到哪了」，但无法继续执行
     return None
 
 
