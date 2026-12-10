@@ -310,6 +310,14 @@ def build_suites(full: bool) -> List[Dict]:
             "timeout": 120,
         },
         {
+            "name": "oncall_escalation",
+            "title": "值班排班与升级（轮转边界 / 顶班优先 / 停机跨级只发一级 / 确认即停）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "oncall_escalation_regression.py")],
+            "needs": ["mysql"],
+            "timeout": 120,
+        },
+        {
             "name": "maintenance",
             "title": "维护窗口静默（时间边界 / 重复展开 / 级别过滤 / 事后补发 / 风暴父事件）",
             "layer": "L2",

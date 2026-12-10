@@ -52,9 +52,10 @@
 
       <!-- 这两个面板自带加载态与错误态，不能套在外层 spinner 下面（否则会一直转）。
            用一个 template 收敛成链头，避免把下面的 v-else-if 链拆散。 -->
-      <template v-if="activeTab === 'quality' || activeTab === 'maintenance'">
+      <template v-if="activeTab === 'quality' || activeTab === 'maintenance' || activeTab === 'oncall'">
         <AlertQualityPanel v-if="activeTab === 'quality'" />
-        <MaintenanceWindowPanel v-else @changed="reloadAll" />
+        <MaintenanceWindowPanel v-else-if="activeTab === 'maintenance'" @changed="reloadAll" />
+        <OncallPanel v-else @changed="reloadAll" />
       </template>
 
       <div v-else-if="loading" class="flex items-center justify-center h-40">
@@ -116,6 +117,12 @@
                 <td class="px-3 py-2">
                   <span class="px-2 py-0.5 rounded text-[10px]" :style="statusStyle(ev.status)">
                     {{ statusText(ev.status) }}
+                  </span>
+                  <!-- 升级进度：不说清「叫到第几级了」，值班人无法判断这事有没有人在推 -->
+                  <span v-if="ev.escalation_policy_id" class="ml-1 px-1 py-0.5 rounded text-[10px] font-mono"
+                    :style="escalationBadgeStyle(ev.escalation_state)"
+                    :title="ESCALATION_STATE_TEXT[ev.escalation_state || ''] || '升级'">
+                    {{ escalationBadgeText(ev) }}
                   </span>
                 </td>
                 <td class="px-3 py-2 text-gray-500 font-mono text-[11px]">{{ fmtTime(ev.fired_at) }}</td>
@@ -183,7 +190,18 @@
             <tbody>
               <tr v-for="r in rules" :key="r.id"
                 style="border-bottom: 1px solid rgba(255,255,255,0.04)" class="hover:bg-white/[0.02]">
-                <td class="px-3 py-2 text-gray-300">{{ r.name }}</td>
+                <td class="px-3 py-2 text-gray-300">
+                  {{ r.name }}
+                  <!-- 规则有没有绑升级策略，必须在这里能看出来：
+                       「半夜没人接电话」最常见的原因就是规则根本没配升级 -->
+                  <span v-if="r.escalation_policy_id"
+                    class="ml-1.5 px-1 py-0.5 rounded text-[10px]"
+                    style="background: rgba(30,144,255,0.12); color: #6CB4FF">
+                    ⬆ {{ policyName(r.escalation_policy_id) }}
+                  </span>
+                  <span v-else class="ml-1.5 px-1 py-0.5 rounded text-[10px]"
+                    style="background: rgba(255,255,255,0.04); color: #6b7280">不升级</span>
+                </td>
                 <td class="px-3 py-2 font-mono text-gray-400">
                   {{ metricLabel(r.metric) }} {{ opLabel(r.operator) }} {{ r.threshold }}
                 </td>
@@ -424,6 +442,24 @@
                 <span v-if="!channels.length" class="text-[11px] text-gray-600">尚未配置渠道，事件只会留在平台内</span>
               </div>
             </div>
+            <div>
+              <label class="text-[11px] text-gray-500 block mb-1">
+                升级策略
+                <span class="text-gray-700">— 没人确认就按策略逐级通知，不选则不升级</span>
+              </label>
+              <select :value="ruleForm.escalation_policy_id ?? 0"
+                @change="ruleForm.escalation_policy_id = Number(($event.target as HTMLSelectElement).value) || null"
+                class="w-full px-3 py-1.5 text-xs rounded-lg text-gray-300 focus:outline-none appearance-none"
+                style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1)">
+                <option :value="0" style="background: #1a2744">不升级</option>
+                <option v-for="p in policies" :key="p.id" :value="p.id" style="background: #1a2744">
+                  {{ p.name }}{{ p.steps.length ? '（' + p.steps.length + ' 级）' : '' }}
+                </option>
+              </select>
+              <p v-if="!policies.length" class="text-[10px] mt-1" style="color: #FFA502">
+                还没有升级策略，可在「值班升级」页签创建
+              </p>
+            </div>
           </div>
 
           <div class="flex justify-end gap-2 mt-5">
@@ -496,6 +532,8 @@ import { alertTemplateApi } from '../../api/metrics'
 import { maintenanceApi, type ActiveWindow } from '../../api/maintenance'
 import AlertQualityPanel from './AlertQualityPanel.vue'
 import MaintenanceWindowPanel from './MaintenanceWindowPanel.vue'
+import OncallPanel from './OncallPanel.vue'
+import { oncallApi, ESCALATION_STATE_TEXT, type EscalationPolicy } from '../../api/oncall'
 
 const activeTab = ref('events')
 const loading = ref(false)
@@ -507,6 +545,7 @@ const events = ref<AlertEvent[]>([])
 const eventTotal = ref(0)
 const rules = ref<AlertRule[]>([])
 const channels = ref<AlertChannel[]>([])
+const policies = ref<EscalationPolicy[]>([])
 const stats = ref<AlertStats>({ pending: 0, firing: 0, ack: 0, resolved: 0, active_rules: 0 })
 
 const eventFilter = reactive({ status: '', level: '', page: 1, page_size: 20 })
@@ -517,6 +556,7 @@ const tabs = [
   { key: 'templates', label: '规则模板' },
   { key: 'channels', label: '通知渠道' },
   { key: 'maintenance', label: '维护窗口' },
+  { key: 'oncall', label: '值班升级' },
   { key: 'quality', label: '质量看板' },
 ]
 
@@ -614,6 +654,34 @@ const statusStyle = (st: string) => ({
 const statusText = (st: string) =>
   ({ firing: '触发中', pending: '待确认', ack: '已确认', resolved: '已恢复' }[st] ?? st)
 
+// ── 升级徽标 ──
+const policyName = (id?: number | null) =>
+  (policies.value.find(p => p.id === id)?.name ?? `策略#${id}`)
+
+const escalationBadgeText = (ev: AlertEvent) => {
+  const st = ev.escalation_state
+  if (st === 'running') return `⬆ ${ev.escalation_step ?? 0}/${escalationTotal(ev)}`
+  if (st === 'stopped_ack') return '⬆ 已停(确认)'
+  if (st === 'stopped_resolved') return '⬆ 已停(恢复)'
+  if (st === 'stopped_silenced') return '⬆ 静默未升级'
+  if (st === 'exhausted') return `⬆ 已到末级 ${ev.escalation_step ?? 0}/${escalationTotal(ev)}`
+  if (st === 'policy_unavailable') return '⬆ 策略不可用'
+  return '⬆ 未开始'
+}
+
+const escalationTotal = (ev: AlertEvent) =>
+  policies.value.find(p => p.id === ev.escalation_policy_id)?.steps.length ?? 0
+
+const escalationBadgeStyle = (st?: string | null) => {
+  if (st === 'running') return 'background: rgba(255,165,2,0.15); color: #FFA502'
+  if (st === 'stopped_ack' || st === 'stopped_resolved')
+    return 'background: rgba(46,213,115,0.12); color: #2ED573'
+  if (st === 'stopped_silenced' || st === 'policy_unavailable')
+    return 'background: rgba(255,255,255,0.05); color: #9ca3af'
+  if (st === 'exhausted') return 'background: rgba(255,71,87,0.12); color: #FF4757'
+  return 'background: rgba(255,255,255,0.05); color: #6b7280'
+}
+
 const opLabel = (op: string) => OPERATOR_OPTIONS.find(o => o.key === op)?.label ?? op
 
 const fmtNum = (v: number | null | undefined) =>
@@ -661,6 +729,13 @@ const loadChannels = async () => {
   } catch (e) { console.error('加载渠道失败', e) }
 }
 
+const loadPolicies = async () => {
+  try {
+    const res: any = await oncallApi.listPolicies()
+    policies.value = Array.isArray(res) ? res : (res?.data ?? [])
+  } catch (e) { console.error('加载升级策略失败', e) }
+}
+
 const loadStats = async () => {
   try {
     const res: any = await alertApi.getStats()
@@ -671,7 +746,7 @@ const loadStats = async () => {
 const reloadAll = async () => {
   loading.value = true
   await Promise.all([loadInstances(), loadRules(), loadChannels(), loadStats(),
-                     loadActiveWindows()])
+                     loadActiveWindows(), loadPolicies()])
   await loadEvents()
   loading.value = false
 }
@@ -739,6 +814,7 @@ const showRuleModal = ref(false)
 const ruleForm = reactive<Partial<AlertRule>>({
   name: '', instance_id: 0, metric: 'connection_usage_pct', operator: 'gt',
   threshold: 80, for_seconds: 0, level: 'warning', channel_ids: [], cooldown_minutes: 30,
+  escalation_policy_id: null,
 })
 
 const openRuleModal = (rule?: AlertRule) => {
@@ -749,6 +825,7 @@ const openRuleModal = (rule?: AlertRule) => {
       id: undefined, name: '', instance_id: instances.value[0]?.id ?? 0,
       metric: 'connection_usage_pct', operator: 'gt', threshold: 80,
       for_seconds: 0, level: 'warning', channel_ids: [], cooldown_minutes: 30,
+      escalation_policy_id: null,
     })
   }
   showRuleModal.value = true

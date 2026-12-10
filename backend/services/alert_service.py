@@ -150,6 +150,9 @@ class AlertService:
         ev.status = "ack"
         ev.acked_by = user_id
         ev.acked_at = datetime.now()
+        # 有人接手就不再往上叫 —— 「已经处理了还在给上级打电话」是升级最招人烦的失效模式
+        from services.escalation_service import STATE_STOP_ACK, stop_state
+        stop_state(ev, STATE_STOP_ACK)
         await db.flush()
         return ev
 
@@ -165,6 +168,8 @@ class AlertService:
         if ev.acked_by is None:
             ev.acked_by = user_id
             ev.acked_at = ev.resolved_at
+        from services.escalation_service import STATE_STOP_RESOLVED, stop_state
+        stop_state(ev, STATE_STOP_RESOLVED)
         await db.flush()
         return ev
 

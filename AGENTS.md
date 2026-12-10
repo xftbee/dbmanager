@@ -12,7 +12,7 @@
 | 技术栈 | Vue 3 + TypeScript + Tailwind CSS v4 / FastAPI + SQLAlchemy 2.0 (async) + MySQL |
 | Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
 | Node | 22.x |
-| 后端 API 路由 | 276 条 /api/v1（36 个 endpoint 模块）+ /metrics + /api/health |
+| 后端 API 路由 | 290 条 /api/v1（38 个 endpoint 模块）+ /metrics + /api/health |
 | Service 服务 | 67 个顶层文件（`services/` 含 metrics 子目录共 99 个 .py） |
 | ORM 模型 | 44 张表（25 个模型文件） |
 | Pydantic Schema | 23 个文件 |
@@ -147,7 +147,7 @@ flowchart TB
     subgraph BE["后端 FastAPI :8000"]
         direction TB
         MAIN["main.py<br/>lifespan: init_db → admin → knowledge → scheduler<br/>middleware: GZip / CORS / Security Headers"]
-        ROUTER["api/v1/router.py<br/>36 模块 · 276 路由"]
+        ROUTER["api/v1/router.py<br/>38 模块 · 290 路由"]
         SVC["services 67 个<br/>+ metrics/ 13 库适配"]
         MODEL["models 25 文件 · 44 表<br/>schemas 23 文件"]
         DB["db/database.py<br/>SQLAlchemy 2.0 async"]
@@ -196,7 +196,7 @@ ASCII 版（含启动流程与横切关注点）：
 │                                                           │
 │  api/v1/router.py (prefix=/api/v1)                        │
 │      │                                                    │
-│  api/v1/endpoints/ (36 模块, 276 路由)                    │
+│  api/v1/endpoints/ (38 模块, 290 路由)                    │
 │      │                                                    │
 │  services/ (67 服务 + metrics/ 指标框架)                  │
 │      │                                                    │
@@ -1151,6 +1151,38 @@ MCP 对接（Claude Desktop / Cursor）：
 每日/每周展开、跨零点拒绝、级别过滤、最具体优先、并列取早结束、权限收敛、
 补发只发一次、resolved 不补发、风暴父事件静默）。
 
+#### 23.4 值班排班与多级升级
+
+路由：`/ops` → 告警管理 → 「值班升级」页签；接口 `GET/POST/PUT/DELETE
+/alerts/oncall/schedules`、`/overrides`、`/policies`，`GET /alerts/oncall/current`，
+`GET /alerts/events/{id}/escalations`、`POST /alerts/events/{id}/escalate`。
+
+排班用 `members`（有序数组）+ `rotation` + `anchor_at` 表达，不预生成班次表：**排班是规则，
+班次是规则的求值结果**，落表就必然要处理「改了规则旧班次怎么办」。
+
+| 项 | 做法 | 为什么 |
+|---|---|---|
+| 轮转求值 | `rotation_index = floor((now - anchor_at) / 周期)`，`slot = index % len(members)` | 纯函数，任意时刻都能算，不依赖有没有跑过定时任务 |
+| anchor 未到 | `anchor_at > now` 返回 `None`（无人在班）而非回退到第 0 人 | 回退等于凭空宣布「未来的值班表已经生效」 |
+| 顶班 | `OncallOverride` 按 `[start_at, end_at)` 命中即覆盖轮转结果 | 请假/换班的真实频率远高于改排班表，改表会让历史无法复盘 |
+| 实例专属 | `instance_ids` 非空的排班优先于全局排班 | 「谁最懂这套库」比「谁这周轮值」更能决定叫醒谁 |
+| 升级时钟 | 按 `started_at` 的**绝对时刻**算应处级别，不是按「扫描时发现该升级了」 | 进程重启/机器休眠后按增量推进会导致级别永久落后，恢复瞬间连发 |
+| 停机跨级 | 只发**最新一级**，中间各级记 `missed` 日志（不补发） | 停 40 分钟后补发 4 条「该升级了」是噪音，人只需要知道「现在到第几级」 |
+| 重复打扰 | 同一目标（`_last_target_label` 记录上次解析结果）不重发，标 `duplicate_target` | 渠道发失败不代表该换人 —— 靠升级解决渠道问题只会把同一条消息发给更多人 |
+| 停止条件 | ack → `stopped_ack`；resolve → `stopped_resolved`；静默 → `stopped_silenced` | 告警已经有人接管，继续升级就是在惩罚先响应的人 |
+| 静默 × 升级 | 静默事件不升级；补发时重置 `escalation_started_at` 重新起算 | 否则窗口结束时第一秒就把整条升级链一次走完 |
+| 策略缺失 | `attach` 时策略已被删除 → 清空 `escalation_policy_id` + 标 `policy_unavailable` | 留悬空外键会让扫描器每 30s 抛一次，且没人知道为什么这条告警不升级 |
+| 延迟校验 | 步骤 `delay_seconds` 必须**严格递增** | 相等会在同一轮里被判成「同时到点」，直接跳级 |
+| 权限 | 排班/顶班/策略写操作限 admin；读（含当前值班人）对全员开放 | 「今天谁值班」是全员都要查的信息，不是管理动作 |
+| 覆盖范围 | 升级只挂在**阈值规则**上（`alert_rules.escalation_policy_id`）；基线异常 `rule_id=None`，不升级 | 基线异常是「趋势偏离」而非「越红线」，且当前本就不走通知；给它配升级会先暴露「发了才想起没配渠道」 |
+
+升级尝试逐次落 `alert_escalation_logs`（`outcome` = `sent` / `no_channel` / `send_failed` /
+`duplicate_target` / `unresolved_target` / `missed`），`notified_channels` 与 `target_label`
+一并快照 —— 「当时到底发给了谁」不能靠事后重算。
+
+用例：`tests/oncall_escalation_regression.py`（73 项，含轮转边界、顶班优先、anchor 未到、
+实例专属优先、绝对时刻与 missed、真库三级升级链路、权限收敛）。
+
 ### 24. 巡检专项（Doris / StarRocks / MGR）
 
 | 对象 | 采集口径 | 坑 |
@@ -1212,10 +1244,10 @@ MCP 对接（Claude Desktop / Cursor）：
 ---
 
 ## 数据库表结构
-共 **44 张表**，元数据库 MySQL。建表以 `models/` 为准，启动时 `create_all` 建缺失表、
+共 **49 张表**，元数据库 MySQL。建表以 `models/` 为准，启动时 `create_all` 建缺失表、
 `db/database.py` 的 `_ADD_COLUMNS` 给老库补列（`init_db.sql` 是 2026-05 的历史快照，仅 38 张）。
 按用途分组：身份与权限 6 · 资产与元数据 5 · 查询与审计 4 · 工单 2 · 数据安全 1 ·
-运维任务 7 · 告警与 SLO 5 · AIOps 诊断 7 · 知识库 4 · 指标 2 · ChatOps 1
+运维任务 7 · 告警与 SLO 6 · 值班与升级 4 · AIOps 诊断 7 · 知识库 4 · 指标 2 · ChatOps 1
 （分组视图见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) 第八节）。
 
 | 表名 | ORM 模型 | 说明 |
@@ -1264,13 +1296,18 @@ MCP 对接（Claude Desktop / Cursor）：
 | `alert_rule_templates` | AlertRuleTemplate | 按库类型的默认告警规则集（幂等 seed / apply） |
 | `switchover_tasks` | SwitchoverTask | 切换编排任务（MySQL 主从 / MGR / Oracle DG，含回滚门禁） |
 | `tablespace_snapshots` | TablespaceSnapshot | 表空间日快照（实例+库+表+日期唯一，同日覆盖），增长预测的历史来源 |
+| `maintenance_windows` | MaintenanceWindow | 维护窗口静默（实例/指标/级别 + 单次或每日每周重复） |
+| `oncall_schedules` | OncallSchedule | 值班排班（有序成员 + 轮转周期 + anchor_at + 实例范围） |
+| `oncall_overrides` | OncallOverride | 临时顶班（[start_at, end_at) 覆盖轮转结果） |
+| `escalation_policies` | EscalationPolicy | 升级策略（steps JSON：延迟 + 目标 + 渠道） |
+| `alert_escalation_logs` | AlertEscalationLog | 升级尝试留痕（outcome / 已发渠道 / 目标快照） |
 
 ---
 
 ## API 端点列表
 
-后端共 **276 条 `/api/v1` 路由**（229 个不同路径，36 个模块），另有 `/api/health`、`/metrics` 两个根级端点。
-下表路由数按 `@router.*` 装饰器统计，含根级端点，与 268 的差额来自同路径多方法合并。
+后端共 **290 条 `/api/v1` 路由**（238 个不同路径，38 个模块），另有 `/api/health`、`/metrics` 两个根级端点。
+下表路由数按 `@router.*` 装饰器统计（合计 293 条，含根级端点），与 290 的差额来自同路径多方法合并。
 
 | 模块 | 前缀 | 路由数 | 说明 |
 |------|------|--------|------|
@@ -1293,7 +1330,7 @@ MCP 对接（Claude Desktop / Cursor）：
 | knowledge | `/knowledge` | 8 | 分类 / 文章 / 搜索 / 详情 |
 | sensitive_data | `/sensitive-data` | 2 | 敏感数据扫描 |
 | backup | `/backup` | 12 | 备份 CRUD + 定时备份 + 恢复 |
-| alerts | `/alerts` | 15 | 规则 CRUD + 事件流 + ack/resolve + 渠道 + 测试推送 |
+| alerts | `/alerts` | 17 | 规则 CRUD + 事件流 + ack/resolve + 渠道 + 测试推送 + **质量看板 / 误报判定** |
 | **aiops** | `/aiops` | **21** | **诊断 / RCA / 容量 / 慢SQL归因 / 变更风险 / 处置动作 / 巡检 / status / tools** |
 | **chatops** | `/chatops` | **5** | **webhook 回调 / 绑定 CRUD / 测试** |
 | **changes** | `/changes` | **3** | **变更时间轴：列表 / 来源枚举 / 人工登记** |
@@ -1309,6 +1346,8 @@ MCP 对接（Claude Desktop / Cursor）：
 | **switchover** | `/switchover` | **7** | **切换编排：预检 / 执行 / 任务列表 / 回滚门禁** |
 | **approval** | `/approval` | **6** | **审批策略模板 CRUD / 路由预览** |
 | **sso** | `/sso` | **8** | **SSO 提供商 CRUD / 测试连接 / LDAP·OIDC 登录** |
+| **maintenance** | `/alerts/maintenance-windows` | **6** | **维护窗口 CRUD / 提前结束 / 生效列表（顶部横幅）** |
+| **oncall** | `/alerts/oncall` | **14** | **排班·顶班·升级策略 CRUD / 当前值班人 / 升级轨迹 / 手动升级** |
 | **health** | `/api/health` | **1** | **健康检查（根级）** |
 | **metrics** | `/metrics` | **1** | **Prometheus 抓取端点（根级，Token + IP 白名单）** |
 
@@ -2288,6 +2327,41 @@ TiDB 8.5 的 `SHOW GLOBAL STATUS LIKE 'Questions'` 返回**空集**而不是报�
 这类错在清理脚本里最危险：它只影响「验证清理」这一步，不影响清理本身，
 所以看到的数字永远像是环境问题。
 
+### 59. 升级按「发现该升级了」推进，会让级别永久落后
+
+第一版扫描器是增量的：每 30s 看一次 `escalation_step`，到点就 +1 并发消息。
+机器休眠 40 分钟再醒来，这一轮只会从第 1 级走到第 2 级——**告警已经烧了 40 分钟，
+值班人收到的却是「第一级：提醒一下」**。进程重启同理，`due_at` 早就过了，
+但没人知道它过了多久。
+
+修法是把升级定义成**绝对时刻的函数**：`due(step) = started_at + step.delay`，
+每轮扫到就把「按现在该在第几级」算出来，与已执行级数取差。这样休眠、重启、
+时钟跳变都只是「本轮差得多一点」，不会累积成永久偏移。
+
+跨多级时只发**最新一级**，中间各级写 `outcome=missed` 日志。停机 40 分钟醒来补发
+4 条「该升级了」是纯噪音——用户需要的唯一信息是「现在到第几级、该谁处理」。
+
+### 60. 「同一目标」的判定不能用「上次发送成功」
+
+重复打扰保护最初写成「如果上次 `outcome=sent` 且目标相同，则跳过」。看起来合理，
+实际上把渠道故障和人员重复混成了一件：webhook 超时（`send_failed`）时上次不算成功，
+于是下一级继续发给**同一个**值班人，只是换了个渠道。
+
+判定基准应该是「上次有没有解析到目标」，`sent / send_failed / no_channel` 都算解析到了；
+只有 `unresolved_target`（策略指向的用户被删了、排班当期无人）才允许下一级接手。
+渠道问题要靠渠道解决，靠升级解决只会把同一条消息推给更多无关的人。
+
+### 61. 只 import 单个模型模块，跑测试会 `NoReferencedTableError: users`
+
+`models/alert.py` 里的 `ForeignKey("users.id")` 需要 `User` 这个模型先被导入注册，
+否则 SQLAlchemy 在 `mapper` 配置阶段找不到 `users` 表，报的不是「缺外键」而是
+`NoReferencedTableError`，且堆栈指向完全无关的行。
+
+以前各测试都是 `import models` 顺带把整包加载了，所以从没暴露。写
+`oncall_escalation_regression.py` 时为了少加载，只 `from models.alert import AlertEvent`，
+立刻炸。修法是让 `models/__init__.py` 显式导入全部模型（顺带解决 `create_all` 漏表）。
+测试里请一律 `import models`，不要图快只导子模块。
+
 ---
 
-*最后更新：2026-12-10（维护窗口静默：评估链路 + 窗口后补发 + 重复窗口停用语义）*
+*最后更新：2026-12-10（值班排班 + 多级升级：绝对时刻推进 / 跨级只发最新 / 同目标不重复）*

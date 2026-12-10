@@ -66,6 +66,7 @@ def _rule_to_response(rule: AlertRule) -> AlertRuleResponse:
         enabled=bool(rule.enabled),
         channel_ids=AlertService.parse_channel_ids(rule.channel_ids),
         cooldown_minutes=rule.cooldown_minutes or 30,
+        escalation_policy_id=rule.escalation_policy_id,
         created_at=rule.created_at,
     )
 
@@ -119,6 +120,7 @@ async def create_rule(
         enabled=body.enabled,
         channel_ids=json.dumps(body.channel_ids or []),
         cooldown_minutes=body.cooldown_minutes,
+        escalation_policy_id=body.escalation_policy_id,
         created_by=current_user.id,
     )
     db.add(rule)
@@ -161,6 +163,10 @@ async def update_rule(
         rule.channel_ids = json.dumps(body.channel_ids)
     if body.cooldown_minutes is not None:
         rule.cooldown_minutes = body.cooldown_minutes
+    if body.escalation_policy_id is not None:
+        # 传 0 表示解绑（前端下拉的「不升级」用一个确定的 0，而不是 null ——
+        # null 会被当成「这个字段不修改」，改不掉已绑定的策略）
+        rule.escalation_policy_id = body.escalation_policy_id or None
 
     await db.commit()
     await db.refresh(rule)

@@ -6,14 +6,14 @@
 
 ---
 
-## 一、规模（2026-12-01 实测，非估算）
+## 一、规模（2026-12-10 实测，非估算）
 
 | 维度 | 数值 | 口径 |
 |---|---|---|
-| 后端 API | **276 条**（229 个不同路径） | `main.app.routes` 中 `/api/*` |
-| 后端模块 | **35 个** endpoint 模块 | `api/v1/router.py` |
-| Service | **67 个**顶层文件 | `services/*.py` |
-| ORM 表 | **44 张** | `models/*.py` 的 `__tablename__` |
+| 后端 API | **290 条**（238 个不同路径） | `main.app.routes` 中 `/api/*` |
+| 后端模块 | **38 个** endpoint 模块 | `api/v1/router.py` |
+| Service | **76 个**顶层文件 | `services/*.py` |
+| ORM 表 | **49 张** | `models/*.py` 的 `__tablename__` |
 | 指标规格 | **167 个** `dbm_*` 指标 | `services/metrics/specs/` |
 | 支持数据库 | **13 种** | 连接表单下拉，见第五节 |
 | 前端路由 | **41 条**（38 业务页 + 登录 + 2 条兼容旧链接） | `frontend/src/router/index.ts` |
@@ -33,7 +33,7 @@ flowchart TB
         TOK["API Token<br/>脚本 / CI 调用"]
     end
 
-    subgraph L2["② 接口层 · FastAPI :8000（276 条路由 / 36 模块）"]
+    subgraph L2["② 接口层 · FastAPI :8000（290 条路由 / 38 模块）"]
         direction LR
         G1["认证域<br/>auth · users · sso · approval"]
         G2["数据域<br/>query · instances · schema_diff · export"]
@@ -42,7 +42,7 @@ flowchart TB
         G5["AIOps 域<br/>aiops · alert · slo · cases · triage"]
     end
 
-    subgraph L3["③ 服务层（67 个 service）"]
+    subgraph L3["③ 服务层（76 个 service）"]
         direction LR
         POL["DataAccessPolicy<br/>表列 + 行过滤 + 脱敏"]
         EXEC["db_executor<br/>13 种库适配"]
@@ -54,7 +54,7 @@ flowchart TB
 
     subgraph L4["④ 存储层"]
         direction LR
-        META[("元数据库 MySQL<br/>44 张表")]
+        META[("元数据库 MySQL<br/>49 张表")]
         BIZ[("业务库 13 种<br/>被管实例")]
         TSDB[("VictoriaMetrics :8428<br/>时序指标")]
     end
@@ -245,7 +245,7 @@ flowchart TB
 
 ---
 
-## 八、数据模型（44 张表）分组
+## 八、数据模型（49 张表）分组
 
 | 组 | 张数 | 表 |
 |---|---|---|
@@ -255,7 +255,8 @@ flowchart TB
 | 工单与审批 | 2 | `sql_workflows` `workflow_approvals` |
 | 数据安全 | 1 | `masking_rules` |
 | 运维任务 | 7 | `scheduled_tasks` `task_executions` `scheduled_backups` `backup_tasks` `switchover_tasks` `change_events` `tablespace_snapshots` |
-| 告警与 SLO | 5 | `alert_channels` `alert_rules` `alert_events` `alert_rule_templates` `alert_triage_reports` |
+| 告警与 SLO | 6 | `alert_channels` `alert_rules` `alert_events` `alert_rule_templates` `alert_triage_reports` `maintenance_windows` |
+| 值班与升级 | 4 | `oncall_schedules` `oncall_overrides` `escalation_policies` `alert_escalation_logs` |
 | AIOps 诊断 | 7 | `ai_diagnosis_reports` `ai_remediation_actions` `ai_action_verifications` `ai_inspection_reports` `ai_conversations` `ai_messages` `incident_cases` |
 | 知识库 | 4 | `kb_articles` `kb_categories` `kb_sections` `kb_embeddings` |
 | 指标与 SLO | 2 | `metric_targets` `slo_definitions` |

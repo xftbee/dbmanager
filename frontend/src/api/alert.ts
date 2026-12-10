@@ -22,6 +22,8 @@ export interface AlertRule {
   enabled: boolean
   channel_ids: number[]
   cooldown_minutes: number
+  /** 升级策略 id；null/undefined = 不升级 */
+  escalation_policy_id?: number | null
   created_at?: string
 }
 
@@ -48,6 +50,11 @@ export interface AlertEvent {
   silenced?: boolean
   silence_window_id?: number | null
   silence_reason?: string | null
+  /** 升级：policy 为空表示该事件不升级 */
+  escalation_policy_id?: number | null
+  escalation_step?: number
+  escalation_state?: string | null
+  escalation_due_at?: string | null
 }
 
 export interface AlertEventList {

@@ -31,6 +31,7 @@ from sqlalchemy import select
 
 from models.alert import AlertRule, AlertChannel, AlertEvent, MetricTarget
 from services.alert_service import AlertService
+from services.escalation_service import EscalationService, STATE_STOP_SILENCED, stop_state
 from services.maintenance_service import (
     apply_silence, find_active_window, is_still_silenced, load_enabled_windows,
 )
@@ -215,8 +216,14 @@ class RuleEvaluator:
             act["created"] = 1
             if immediate:
                 act["fired"] = 1
+                # 升级只对「真的通知出去了」的事件起算。静默事件挂上状态再立刻停掉，
+                # 是为了让「这条事件本来配了升级、被窗口压住了」这件事可查。
+                if rule.escalation_policy_id:
+                    await EscalationService.attach(db, event, rule.escalation_policy_id, now)
                 if silenced:
                     act["silenced"] = 1
+                    if rule.escalation_policy_id:
+                        stop_state(event, STATE_STOP_SILENCED)
                     logger.info("规则 %s 触发但被维护窗口静默（事件 #%s 仍已落库）",
                                 rule.id, event.id)
                 else:
@@ -237,8 +244,12 @@ class RuleEvaluator:
                 )
                 await db.flush()
                 act["fired"] = 1
+                if rule.escalation_policy_id:
+                    await EscalationService.attach(db, active, rule.escalation_policy_id, now)
                 if silenced:
                     act["silenced"] = 1
+                    if rule.escalation_policy_id:
+                        stop_state(active, STATE_STOP_SILENCED)
                     logger.info("规则 %s 转 firing 但被维护窗口静默（事件 #%s）", rule.id, active.id)
                 else:
                     to_notify.append((rule, active))
@@ -331,6 +342,11 @@ class RuleEvaluator:
                     f"窗口结束后补发")
             ok = await cls._notify(db, rule, ev, extra_note=note)
             ev.notified = True
+            # 补发就是「第 0 级刚刚通知过」：升级从这里重新起算，
+            # 否则窗口期间攒下的几级延迟会一次性到期，补发完立刻连跳两级。
+            if ev.escalation_policy_id:
+                await EscalationService.attach(db, ev, ev.escalation_policy_id, now,
+                                               already_notified=True)
             if ok:
                 sent += 1
                 logger.info("维护窗口结束后补发事件 #%s（规则 %s）", ev.id, rule.id)

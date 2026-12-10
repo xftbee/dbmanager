@@ -36,17 +36,21 @@ def _level_emoji(level: str) -> str:
     return {"critical": "🔴", "warning": "🟠", "info": "🔵"}.get(level, "⚪")
 
 
-def build_message(event: AlertEvent, extra_note: Optional[str] = None) -> Tuple[str, str]:
+def build_message(event: AlertEvent, extra_note: Optional[str] = None,
+                  title_prefix: Optional[str] = None) -> Tuple[str, str]:
     """构造 (title, markdown_body)
 
     `extra_note` 用于在正文末尾追加一段上下文（例如「该告警发生在维护窗口 X 内，
     窗口结束后补发」）。不写进 `event.message` 是为了让事件记录保持原始事实，
     补发这件事本身改的是 `notified` 字段，不是把历史文案改掉。
+
+    `title_prefix` 用于升级通知的标题前缀（如「⬆️ [升级 2/3]」）：升级是同一
+    事件的新消息，标题不区分级别的话，值班人从锁屏通知上根本看不出这是第几次喊。
     """
     lv = _level_text(event.level)
     val = f"{event.metric_value:.4g}" if event.metric_value is not None else "-"
     thr = f"{event.threshold:.4g}" if event.threshold is not None else "-"
-    title = f"{_level_emoji(event.level)} [{lv}] {event.rule_name or event.metric}"
+    title = f"{title_prefix or ''}{_level_emoji(event.level)} [{lv}] {event.rule_name or event.metric}"
     body = (
         f"**实例**：{event.instance_name or event.instance_id}\n\n"
         f"**指标**：{event.metric}\n\n"
@@ -131,11 +135,12 @@ async def send_to_channel(
 
 
 async def notify_event(channels: list, event: AlertEvent,
-                       extra_note: Optional[str] = None) -> int:
+                       extra_note: Optional[str] = None,
+                       title_prefix: Optional[str] = None) -> int:
     """把事件推送到多个渠道，返回成功数量（失败不抛异常）"""
     if not channels:
         return 0
-    title, body = build_message(event, extra_note)
+    title, body = build_message(event, extra_note, title_prefix)
     ok_count = 0
     for ch in channels:
         ok, _ = await send_to_channel(ch, title, body, event.level)

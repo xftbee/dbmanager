@@ -107,6 +107,15 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"⚠️ 自动初诊启动失败（不影响主服务）: {e}")
 
+    # 启动告警升级（值班人没确认就逐级往上叫）
+    try:
+        from services.escalation_service import EscalationService
+        from db.database import AsyncSessionLocal as EscSessionFactory
+        if EscalationService.start(EscSessionFactory):
+            logger.info(f"✅ 告警升级已启动（每 {settings.ESCALATION_INTERVAL_SECONDS}s）")
+    except Exception as e:
+        logger.warning(f"⚠️ 告警升级启动失败（不影响主服务）: {e}")
+
     # 启动处置后验证（每 60s 扫一次到期的待验证动作）
     try:
         from services.verification_service import VerificationService

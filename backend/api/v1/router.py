@@ -1,5 +1,5 @@
 from fastapi import APIRouter
-from .endpoints import auth, users, connections, instances, query, audit, permissions, monitor, knowledge, ops, workflow, masking, dashboard, tablespace, lock, scheduler, ai, sensitive_data, backup, alert, aiops, chatops, changes, topology, slo, cases, triage, verifications, metric_catalog, alert_templates, schema_diff, sql_rules, switchover, approval, sso, maintenance
+from .endpoints import auth, users, connections, instances, query, audit, permissions, monitor, knowledge, ops, workflow, masking, dashboard, tablespace, lock, scheduler, ai, sensitive_data, backup, alert, aiops, chatops, changes, topology, slo, cases, triage, verifications, metric_catalog, alert_templates, schema_diff, sql_rules, switchover, approval, sso, maintenance, oncall
 
 api_router = APIRouter(prefix="/api/v1")
 
@@ -39,5 +39,6 @@ api_router.include_router(switchover.router)     # 切换编排（主从切换 /
 api_router.include_router(approval.router)       # 审批策略（多级审批模板与路由预览）
 api_router.include_router(sso.router)            # SSO（LDAP / OIDC）
 api_router.include_router(maintenance.router)    # 维护窗口（计划内静默）
+api_router.include_router(oncall.router)         # 值班排班与告警升级
 
 

@@ -41,7 +41,7 @@ async def init_db():
     from models import (user, connection, instance, permission, audit_log, query_favorite,
                         slow_query, knowledge, workflow, masking_rule, alert, ai, change,
                         topology, slo, case, triage, verification, sql_rule, switchover,
-                        access, tablespace)
+                        access, tablespace, oncall)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await _apply_light_migrations(conn)
@@ -84,6 +84,15 @@ _ADD_COLUMNS = [
     ("alert_events", "silenced", "TINYINT(1) NOT NULL DEFAULT 0"),
     ("alert_events", "silence_window_id", "INT NULL"),
     ("alert_events", "silence_reason", "VARCHAR(255) NULL"),
+    # 升级状态。escalation_step 给 DEFAULT 0 是安全的：0 就是「一步都没发」，
+    # 老事件也确实没有升级过；escalation_state 留 NULL 表示「这个事件压根不升级」，
+    # 与 'running'（配了策略、正在等）是两件事，不能合并成一个值。
+    ("alert_rules", "escalation_policy_id", "INT NULL"),
+    ("alert_events", "escalation_policy_id", "INT NULL"),
+    ("alert_events", "escalation_step", "INT NOT NULL DEFAULT 0"),
+    ("alert_events", "escalation_due_at", "DATETIME NULL"),
+    ("alert_events", "escalation_started_at", "DATETIME NULL"),
+    ("alert_events", "escalation_state", "VARCHAR(20) NULL"),
 ]
 
 # 放宽可空：SSO 用户没有本地密码
@@ -95,6 +104,8 @@ _ADD_INDEXES = [
     ("db_instances", "ix_db_instances_env", "env"),
     ("users", "ix_users_external_id", "external_id"),
     ("alert_events", "ix_alert_events_silenced", "silenced"),
+    ("alert_events", "ix_alert_events_escalation_due_at", "escalation_due_at"),
+    ("alert_events", "ix_alert_events_escalation_state", "escalation_state"),
 ]
 
 

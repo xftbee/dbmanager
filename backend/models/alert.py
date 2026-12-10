@@ -9,6 +9,9 @@
     metric_targets     指标采集清单（开关 / 间隔 / 失败计数）
     maintenance_windows 维护窗口（计划内静默：不通知，但事件照常落库）
 
+排班与升级在 models/oncall.py（oncall_schedules / oncall_overrides /
+escalation_policies / alert_escalation_logs）。
+
 设计要点：
 - 规则与事件分离：规则是"条件"，事件是"某次满足条件的事实"，
   这样同一规则的多次触发历史可追溯，且 ack/resolve 只作用于事件。
@@ -48,6 +51,10 @@ class AlertRule(Base):
 
     # 通知渠道 id 列表（JSON 数组字符串，如 "[1,2]"）
     channel_ids = Column(Text, default="[]")
+    # 升级策略（NULL = 不升级）。策略是「多久没人理就叫下一个人」，
+    # 与 channel_ids 是两件事：前者管「叫谁」，后者管「从哪个渠道叫」。
+    escalation_policy_id = Column(Integer, ForeignKey("escalation_policies.id", ondelete="SET NULL"),
+                                  nullable=True)
     # 冷却期内同 dedup_key 不重复触发
     cooldown_minutes = Column(Integer, default=30, nullable=False)
 
@@ -143,6 +150,22 @@ class AlertEvent(Base):
                                nullable=True)
     # 窗口名的快照：窗口被删掉后，这条事件仍然能说清「当时被哪个窗口压住了」
     silence_reason = Column(String(255), nullable=True)
+
+    # ── 升级（值班人没响应就叫下一级）────────────────────────────
+    # 策略在事件创建时**快照到事件上**：之后规则改了策略，这条正在升级的
+    # 事件仍按当时的配置走完，不会中途换一套步骤。
+    escalation_policy_id = Column(Integer, ForeignKey("escalation_policies.id", ondelete="SET NULL"),
+                                  nullable=True)
+    # 已执行到的步骤下标（0 = 一步都还没发）
+    escalation_step = Column(Integer, default=0, nullable=False)
+    # 下一步的到期时刻（绝对时刻，= started_at + steps[i].delay_minutes）
+    escalation_due_at = Column(DateTime, nullable=True, index=True)
+    # 升级的时间基准：正常事件 = fired_at；静默后补发的事件 = 补发时刻。
+    # 单独存一列是为了「窗口结束后才真正通知到人」这件事不把前几级的
+    # 延迟白白消耗掉。
+    escalation_started_at = Column(DateTime, nullable=True)
+    # running / done / exhausted / stopped_ack / stopped_resolved / stopped_silenced
+    escalation_state = Column(String(20), nullable=True, index=True)
 
     __table_args__ = (
         Index("ix_alert_events_dedup_status", "dedup_key", "status"),

@@ -16,6 +16,8 @@ class AlertRuleCreate(BaseModel):
     enabled: bool = True
     channel_ids: List[int] = Field(default_factory=list)
     cooldown_minutes: int = Field(30, ge=0, le=1440)
+    # 升级策略（None = 不升级）。策略管「叫谁」，channel_ids 管「从哪个渠道叫」
+    escalation_policy_id: Optional[int] = None
 
 
 class AlertRuleUpdate(BaseModel):
@@ -28,6 +30,7 @@ class AlertRuleUpdate(BaseModel):
     enabled: Optional[bool] = None
     channel_ids: Optional[List[int]] = None
     cooldown_minutes: Optional[int] = Field(None, ge=0, le=1440)
+    escalation_policy_id: Optional[int] = None
 
 
 class AlertRuleResponse(BaseModel):
@@ -42,6 +45,7 @@ class AlertRuleResponse(BaseModel):
     enabled: bool
     channel_ids: List[int] = Field(default_factory=list)
     cooldown_minutes: int
+    escalation_policy_id: Optional[int] = None
     created_at: Optional[datetime] = None
 
     model_config = {"from_attributes": True}
@@ -70,6 +74,11 @@ class AlertEventResponse(BaseModel):
     silenced: bool = False
     silence_window_id: Optional[int] = None
     silence_reason: Optional[str] = None
+    # 升级：policy 为空 = 这条事件不升级；state 取值见 escalation_service
+    escalation_policy_id: Optional[int] = None
+    escalation_step: int = 0
+    escalation_state: Optional[str] = None
+    escalation_due_at: Optional[datetime] = None
 
     model_config = {"from_attributes": True}
 
