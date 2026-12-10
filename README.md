@@ -205,7 +205,7 @@ npm run dev -- --port 5173
 ### 4. AIOps 组件（可选）
 
 ```bash
-./scripts/start-vm.sh                 # VictoriaMetrics :8428，数据落 .data/
+./scripts/start-vm.sh -d              # VictoriaMetrics :8428，后台运行（-d 省略则前台）
 ollama serve && ollama pull bge-m3:latest
 curl -X POST localhost:8000/api/v1/ai/rag/reindex -H "Authorization: Bearer <token>"
 ```

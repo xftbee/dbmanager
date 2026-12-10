@@ -69,7 +69,9 @@ cp dbmanager/backend/.env.example dbmanager/backend/.env
 
 ```bash
 # 1. 时序库（趋势图/告警/健康分/容量预测都依赖它，不启动则该部分数据为空）
-./scripts/start-vm.sh          # VictoriaMetrics :8428，数据在 .data/victoriametrics
+./scripts/start-vm.sh -d       # VictoriaMetrics :8428，后台运行（-d 省略则前台）
+                               # 数据目录默认 /opt/homebrew/var/victoriametrics-data，
+                               # 可用 VM_DATA_PATH=... 覆盖；保留期 12 个月
 
 # 2. 本地 LLM（可选，不装则诊断/巡检走纯规则路径）
 ollama serve
@@ -2148,6 +2150,37 @@ TiDB 8.5 的 `SHOW GLOBAL STATUS LIKE 'Questions'` 返回**空集**而不是报�
 同时：`include_alerts` 关闭时关联计数必须一并归零。只关渲染不关数字，
 是那种「看起来坏了一半」的 bug —— 界面干净了，徽标还在。
 
+### 54. VictoriaMetrics 的保留期默认只有 1 个月，而且它「静默地删」
+
+`-retentionPeriod` 默认值是 `1`（月），且**每过一次保留期就自动删除过期分区**，
+日志只在 debug 级别留一句。后果不是报错，是三个月后打开容量预测，
+发现所有实例都显示「历史数据不足，无法预测」—— 而人会以为是指标没在采。
+
+同时它**删文件删得很凶**：分区过期时 rename 成 `<dir>.delete-this-dir` 再整棵删除，
+启动时还会清空 `tmp/searchResults`。在受限环境里跑，这些 unlink/rename 会被拒，
+表现是启动几秒后 `panic: FATAL: cannot remove ...`，看起来像存储损坏，其实数据完好
+（本机实测：同样的 data 目录，放开权限后 `rowsCount: 91660466` 正常打开）。
+
+现行口径（2026-12-10 定）：
+
+| 项 | 值 | 理由 |
+|---|---|---|
+| 数据目录 | `/opt/homebrew/var/victoriametrics-data` | 12-01 以来的活数据都在这里（含 2026_11/2026_12）；`dbmanager/.data/victoriametrics` 是 10—11 月的旧目录，已停用 |
+| 保留期 | `12` 个月 | 容量预测看 30/90 天，季节性检测要 3-6 个月同环比；按当前量级约 400MB/年 |
+| 去重 | `-dedup.minScrapeInterval=15s` | 必须与 `scrape.yml` 的抓取间隔一致，否则重复抓取被当两个样本，`rate()` 直接翻倍 |
+| 启动 | `./scripts/start-vm.sh -d`（或 LaunchAgent 登录拉起） | 见下 |
+
+**为什么保留脚本启停、没有只靠 brew services / launchd**：
+本机 `launchctl bootstrap` 对**任何** plist 都返回
+`Bootstrap failed: 5: Input/output error`（拿系统自带的 `com.apple.screencapture.plist`
+试过，同样失败），是整套 gui domain 拒绝新注册，与配置写法无关；`brew services`
+走同一条路径，必然同错。所以：`~/Library/LaunchAgents/local.dbm.victoriametrics.plist`
+负责下次登录自动拉起，脚本负责「现在就起来」。
+
+**排查时先看这三处，别急着重建存储**：`/health` 是否有响应 → `curl :8428/flags`
+确认 `retentionPeriod` 实际值 → `data/small` 下的分区月份是否覆盖你要的时间范围。
+数据在 `small` 里，`data/big` 常常是空的合并产物，别有「big 是空的就等于数据没了」的误判。
+
 ---
 
-*最后更新：2026-12-09（变更时间轴叠加告警 + 因果窗口口径）*
+*最后更新：2026-12-10（VictoriaMetrics 托管口径：保留期 12 个月 + 启动脚本）*
