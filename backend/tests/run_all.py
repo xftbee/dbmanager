@@ -318,6 +318,14 @@ def build_suites(full: bool) -> List[Dict]:
             "timeout": 120,
         },
         {
+            "name": "playbook",
+            "title": "剧本多步编排（步骤校验 / 等待续跑 / 失败策略 / 上下文缺失）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "playbook_regression.py")],
+            "needs": ["mysql"],
+            "timeout": 180,
+        },
+        {
             "name": "maintenance",
             "title": "维护窗口静默（时间边界 / 重复展开 / 级别过滤 / 事后补发 / 风暴父事件）",
             "layer": "L2",

@@ -52,10 +52,11 @@
 
       <!-- 这两个面板自带加载态与错误态，不能套在外层 spinner 下面（否则会一直转）。
            用一个 template 收敛成链头，避免把下面的 v-else-if 链拆散。 -->
-      <template v-if="activeTab === 'quality' || activeTab === 'maintenance' || activeTab === 'oncall'">
+      <template v-if="activeTab === 'quality' || activeTab === 'maintenance' || activeTab === 'oncall' || activeTab === 'playbook'">
         <AlertQualityPanel v-if="activeTab === 'quality'" />
         <MaintenanceWindowPanel v-else-if="activeTab === 'maintenance'" @changed="reloadAll" />
-        <OncallPanel v-else @changed="reloadAll" />
+        <OncallPanel v-else-if="activeTab === 'oncall'" @changed="reloadAll" />
+        <PlaybookPanel v-else :event-id="playbookEventId" @changed="reloadAll" />
       </template>
 
       <div v-else-if="loading" class="flex items-center justify-center h-40">
@@ -146,7 +147,12 @@
                       @click="resolveEvent(ev)" class="text-[11px] px-2 py-0.5 rounded text-emerald-400 hover:bg-emerald-400/10">
                       关闭
                     </button>
-                    <span v-else class="text-[11px] text-gray-700">已闭环</span>
+                    <!-- 处置剧本只从事件入口触发：没有事件就没有「治什么」的上下文 -->
+                    <button v-if="ev.status !== 'resolved'" @click="gotoCrew(ev)"
+                      class="text-[11px] px-2 py-0.5 rounded text-primary hover:bg-primary/10">
+                      剧本
+                    </button>
+                    <span v-if="ev.status === 'resolved'" class="text-[11px] text-gray-700">已闭环</span>
                   </div>
                 </td>
               </tr>
@@ -533,7 +539,9 @@ import { maintenanceApi, type ActiveWindow } from '../../api/maintenance'
 import AlertQualityPanel from './AlertQualityPanel.vue'
 import MaintenanceWindowPanel from './MaintenanceWindowPanel.vue'
 import OncallPanel from './OncallPanel.vue'
+import PlaybookPanel from './PlaybookPanel.vue'
 import { oncallApi, ESCALATION_STATE_TEXT, type EscalationPolicy } from '../../api/oncall'
+import { playbookApi, type Playbook } from '../../api/playbook'
 
 const activeTab = ref('events')
 const loading = ref(false)
@@ -557,6 +565,7 @@ const tabs = [
   { key: 'channels', label: '通知渠道' },
   { key: 'maintenance', label: '维护窗口' },
   { key: 'oncall', label: '值班升级' },
+  { key: 'playbook', label: '剧本编排' },
   { key: 'quality', label: '质量看板' },
 ]
 
@@ -623,6 +632,14 @@ const applyTemplates = async () => {
 const switchTab = (key: string) => {
   activeTab.value = key
   if (key === 'templates' && tplInstanceId.value) loadTemplates()
+}
+
+// 从事件流跳「剧本编排」：把事件号带过去，面板挂载时预填到启动表单，
+// 免得人工再翻一遍事件 ID（翻错了跑起来是本实例之外的剧本）。
+const playbookEventId = ref<number | null>(null)
+const gotoCrew = (ev: AlertEvent) => {
+  playbookEventId.value = ev.id
+  switchTab('playbook')
 }
 
 const statCards = computed(() => [

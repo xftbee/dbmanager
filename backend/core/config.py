@@ -130,6 +130,11 @@ class Settings(BaseSettings):
     ESCALATION_ENABLED: bool = True
     ESCALATION_INTERVAL_SECONDS: int = 30   # 扫描间隔（与评估器同频，避免两级都慢半拍）
 
+    # AIOps · 剧本编排：人工触发后按步骤推进（诊断→处置→等待→验证→通知）
+    # 关闭后已创建的运行不再自动推进，但历史记录与手动续跑仍可用
+    PLAYBOOK_ENABLED: bool = True
+    PLAYBOOK_INTERVAL_SECONDS: int = 10     # 等待型步骤的续跑粒度
+
     # AIOps · 处置后验证（Step 28）：动作执行成功后 N 分钟回采同一指标判定效果
     # 关闭后不再自动排期，手动 recheck 接口仍可用
     VERIFY_ENABLED: bool = True

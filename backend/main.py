@@ -116,6 +116,15 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"⚠️ 告警升级启动失败（不影响主服务）: {e}")
 
+    # 启动剧本执行器（等待型步骤靠它续跑）
+    try:
+        from services.playbook_service import PlaybookRunner
+        from db.database import AsyncSessionLocal as PbSessionFactory
+        if PlaybookRunner.start(PbSessionFactory):
+            logger.info(f"✅ 剧本执行器已启动（每 {settings.PLAYBOOK_INTERVAL_SECONDS}s）")
+    except Exception as e:
+        logger.warning(f"⚠️ 剧本执行器启动失败（不影响主服务）: {e}")
+
     # 启动处置后验证（每 60s 扫一次到期的待验证动作）
     try:
         from services.verification_service import VerificationService

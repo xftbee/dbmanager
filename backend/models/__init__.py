@@ -31,6 +31,7 @@ from models import (  # noqa: F401
     masking_rule,
     oncall,
     permission,
+    playbook,
     query_favorite,
     scheduled_task,
     slow_query,

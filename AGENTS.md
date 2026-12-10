@@ -12,7 +12,7 @@
 | 技术栈 | Vue 3 + TypeScript + Tailwind CSS v4 / FastAPI + SQLAlchemy 2.0 (async) + MySQL |
 | Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
 | Node | 22.x |
-| 后端 API 路由 | 290 条 /api/v1（38 个 endpoint 模块）+ /metrics + /api/health |
+| 后端 API 路由 | 304 条 /api/v1（39 个 endpoint 模块）+ /metrics + /api/health |
 | Service 服务 | 67 个顶层文件（`services/` 含 metrics 子目录共 99 个 .py） |
 | ORM 模型 | 44 张表（25 个模型文件） |
 | Pydantic Schema | 23 个文件 |
@@ -147,7 +147,7 @@ flowchart TB
     subgraph BE["后端 FastAPI :8000"]
         direction TB
         MAIN["main.py<br/>lifespan: init_db → admin → knowledge → scheduler<br/>middleware: GZip / CORS / Security Headers"]
-        ROUTER["api/v1/router.py<br/>38 模块 · 290 路由"]
+        ROUTER["api/v1/router.py<br/>39 模块 · 304 路由"]
         SVC["services 67 个<br/>+ metrics/ 13 库适配"]
         MODEL["models 25 文件 · 44 表<br/>schemas 23 文件"]
         DB["db/database.py<br/>SQLAlchemy 2.0 async"]
@@ -196,7 +196,7 @@ ASCII 版（含启动流程与横切关注点）：
 │                                                           │
 │  api/v1/router.py (prefix=/api/v1)                        │
 │      │                                                    │
-│  api/v1/endpoints/ (38 模块, 290 路由)                    │
+│  api/v1/endpoints/ (39 模块, 304 路由)                    │
 │      │                                                    │
 │  services/ (67 服务 + metrics/ 指标框架)                  │
 │      │                                                    │
@@ -1183,6 +1183,51 @@ MCP 对接（Claude Desktop / Cursor）：
 用例：`tests/oncall_escalation_regression.py`（73 项，含轮转边界、顶班优先、anchor 未到、
 实例专属优先、绝对时刻与 missed、真库三级升级链路、权限收敛）。
 
+#### 23.5 处置剧本（Playbook 多步编排）
+
+路由：`/ops` → 告警管理 → 「剧本编排」页签；事件行「剧本」按钮带 `event_id` 跳转并预填。
+接口 `GET /playbooks`、`POST/PUT/DELETE /playbooks/{id}`、`GET /playbooks/step-types`、
+`POST /playbooks/validate`、`POST /playbooks/{id}/dry-run`、`POST /playbooks/{id}/runs`、
+`GET /playbooks/runs`、`GET /playbooks/runs/{id}`、`POST /playbooks/runs/{id}/resume|cancel`、
+`GET /playbooks/by-event/{event_id}/runs`。
+
+**剧本是模板，运行是实例**：`playbooks.steps` 存定义（JSON），`playbook_runs` 只存状态机
+（`status` / `current_step` / `next_due_at` / `context`），`playbook_step_runs` 逐步留痕。
+定义改了下一次运行才生效，正在跑的 run 用 `_steps_of()` 读的是它启动时的快照思路——
+**同一条 run 不会中途换脚本**，因为「第 3 步突然变成另一个动作」的现场无法复盘。
+
+步骤类型全部复用既有能力，不新写执行器：
+
+| 步骤 | 复用 | 要点 |
+|---|---|---|
+| `diagnose` | `TriageService.trigger` | 必须有 `event_id`；产出 `report_id` 写进 run.context 供后续步骤取 |
+| `remediate` | `RemediationService.create_from_report` + `submit` | 从诊断报告取第 `action_index` 条建议（0~2）；`auto_submit=false` 只生成待审批动作 |
+| `wait` | 无（纯计时） | 1~3600 秒；到期由定时器续跑 |
+| `verify` | `VerificationService` | `wait_for_execution=true` 时先等动作执行完；`max_wait_minutes` 1~1440 |
+| `notify` | `notify_service.notify_event` | 至少一个渠道 |
+
+关键取舍：
+
+| 项 | 做法 | 为什么 |
+|---|---|---|
+| 触发方式 | **只允许从事件手动触发**，不做自动触发 | 自动跑处置动作需要前置校验与熔断，当前没有；先把「人工确认后可复用」这条路走通 |
+| 等待型步骤 | 立刻返回 `waiting` + `next_due_at`，由 10s 定时器续跑 | `await asyncio.sleep()` 会占住事件循环，且进程重启后进度直接丢 |
+| 审批不绕过 | `remediate` 走 `submit` 进审批流，剧本没有「跳过审批」开关 | 剧本是省手工，不是省管控；否则它就成了绕过风险的快捷方式 |
+| 失败策略 | `stop`（默认）/ `continue` / `abort` 三态 | `continue` 用于「这步失败不影响后面的验证」；`abort` 用「已经确定方向错了，后面的别跑」 |
+| `abort` 语义 | 除改 run 状态外，**必须把后续步骤标 `skipped`** | 只改 run 状态时页面剩下的步骤一直显示「待执行」，看起来像还会自己跑下去 |
+| `continue` 跑到最后 | run 标 `succeeded`，`error` 清空；失败事实留在那一步的 `step_runs` | run 的状态只回答「有没有被拦住」，不回答「有几处瑕疵」；否则「成功但有告警」的状态无处可读 |
+| 上下文缺失 | 无 `report_id` 就执行 `remediate` → 抛 `PlaybookError`，按该步 `on_fail` 处理 | 「静默降级成随便挑一条建议」比直接失败危险得多 |
+| 步骤上限 | 20 步；`validate_steps` **整组**校验而非逐行 | 步骤有顺序依赖（先诊断才有报告可处置），允许半截非法组合入库等于把错误推迟到执行时 |
+| 自环防御 | `advance` 内 `guard > MAX_STEPS + 2` 即中止并标 `failed` | 状态机写错时不能把定时器转死 |
+| 干跑 | `dry-run` 列出每步将做什么、涉及实例、风险级别，不真正执行 | 高危剧本先让人看一眼再按下去 |
+
+运行状态 `pending/running/waiting/succeeded/failed/aborted/cancelled`；
+步骤状态 `pending/running/waiting/done/failed/skipped`。`resume` 只能对 `waiting` 用
+（人工确认型暂停），`cancel` 对 `pending/running/waiting` 可用，未执行的步骤标 `skipped`。
+
+用例：`tests/playbook_regression.py`（44 项，含步骤校验边界、等待续跑、三种失败策略、
+上下文缺失、干跑、权限收敛、真库端到端）。
+
 ### 24. 巡检专项（Doris / StarRocks / MGR）
 
 | 对象 | 采集口径 | 坑 |
@@ -1244,10 +1289,10 @@ MCP 对接（Claude Desktop / Cursor）：
 ---
 
 ## 数据库表结构
-共 **49 张表**，元数据库 MySQL。建表以 `models/` 为准，启动时 `create_all` 建缺失表、
+共 **52 张表**，元数据库 MySQL。建表以 `models/` 为准，启动时 `create_all` 建缺失表、
 `db/database.py` 的 `_ADD_COLUMNS` 给老库补列（`init_db.sql` 是 2026-05 的历史快照，仅 38 张）。
 按用途分组：身份与权限 6 · 资产与元数据 5 · 查询与审计 4 · 工单 2 · 数据安全 1 ·
-运维任务 7 · 告警与 SLO 6 · 值班与升级 4 · AIOps 诊断 7 · 知识库 4 · 指标 2 · ChatOps 1
+运维任务 7 · 告警与 SLO 6 · 值班与升级 4 · 剧本编排 3 · AIOps 诊断 7 · 知识库 4 · 指标 2 · ChatOps 1
 （分组视图见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) 第八节）。
 
 | 表名 | ORM 模型 | 说明 |
@@ -1301,13 +1346,16 @@ MCP 对接（Claude Desktop / Cursor）：
 | `oncall_overrides` | OncallOverride | 临时顶班（[start_at, end_at) 覆盖轮转结果） |
 | `escalation_policies` | EscalationPolicy | 升级策略（steps JSON：延迟 + 目标 + 渠道） |
 | `alert_escalation_logs` | AlertEscalationLog | 升级尝试留痕（outcome / 已发渠道 / 目标快照） |
+| `playbooks` | Playbook | 处置剧本（steps JSON + 适用实例范围，人工从事件触发） |
+| `playbook_runs` | PlaybookRun | 单次运行（状态机 + 当前步 + 上下文 event_id/instance_id） |
+| `playbook_step_runs` | PlaybookStepRun | 每步执行留痕（状态 / 输出 / 关联的处置动作或诊断报告） |
 
 ---
 
 ## API 端点列表
 
-后端共 **290 条 `/api/v1` 路由**（238 个不同路径，38 个模块），另有 `/api/health`、`/metrics` 两个根级端点。
-下表路由数按 `@router.*` 装饰器统计（合计 293 条，含根级端点），与 290 的差额来自同路径多方法合并。
+后端共 **304 条 `/api/v1` 路由**（249 个不同路径，39 个模块），另有 `/api/health`、`/metrics` 两个根级端点。
+下表路由数按 `@router.*` 装饰器统计（合计 307 条，含根级端点），与 290 的差额来自同路径多方法合并。
 
 | 模块 | 前缀 | 路由数 | 说明 |
 |------|------|--------|------|
@@ -1348,6 +1396,7 @@ MCP 对接（Claude Desktop / Cursor）：
 | **sso** | `/sso` | **8** | **SSO 提供商 CRUD / 测试连接 / LDAP·OIDC 登录** |
 | **maintenance** | `/alerts/maintenance-windows` | **6** | **维护窗口 CRUD / 提前结束 / 生效列表（顶部横幅）** |
 | **oncall** | `/alerts/oncall` | **14** | **排班·顶班·升级策略 CRUD / 当前值班人 / 升级轨迹 / 手动升级** |
+| **playbook** | `/playbooks` | **14** | **剧本 CRUD / 步骤类型 / 整组校验 / 干跑 / 启动运行 / 运行列表与详情 / 续跑·取消** |
 | **health** | `/api/health` | **1** | **健康检查（根级）** |
 | **metrics** | `/metrics` | **1** | **Prometheus 抓取端点（根级，Token + IP 白名单）** |
 
@@ -2362,6 +2411,25 @@ TiDB 8.5 的 `SHOW GLOBAL STATUS LIKE 'Questions'` 返回**空集**而不是报�
 立刻炸。修法是让 `models/__init__.py` 显式导入全部模型（顺带解决 `create_all` 漏表）。
 测试里请一律 `import models`，不要图快只导子模块。
 
+### 62. `on_fail=continue` 里 `return` 早了，下一步永远不跑
+
+失败策略分支最初写成「处理完当前步 → `return run`」：`stop`/`abort` 这样收尾没问题，
+但 `continue` 的本意是「记下失败继续往下」，`return` 之后 `advance()` 的 `while` 循环
+再也进不去 —— 页面表现是运行卡在 `running`、`current_step` 已经加一、下一步一直 `pending`。
+修法是把 `_apply_on_fail` 改成返回 `bool`（是否继续），调用点按 `if keep_going: continue` 分流。
+
+同一个函数里还有第二处：`abort` 只改了 run 的状态，没把后续步骤标 `skipped`，
+于是界面剩下的步骤全显示「待执行」，看起来随时会自己跑起来。
+**状态机里「终止」这个词必须落到两个层面：run 停 + 剩余步骤有终态**，只做一半等于骗人。
+
+### 63. 剧本的等待步骤不能用 `asyncio.sleep`
+
+最直观的写法是 `await asyncio.sleep(300)`，代价是：占住事件循环（同一进程的接口全部变慢）、
+进程重启后计时归零（等 300 秒的步骤永远等不完）、无法取消。
+做法是把等待拆成「状态 + 下次到期时间」：`step_runs.status=waiting` +
+`runs.next_due_at`，`await` 立刻返回，由 10s 一次的扫描器 `scan_once()` 续跑。
+`wait` 和 `verify` 都要走这条路径，`verify` 的续跑里再复查条件（`_resume_waiting`）。
+
 ---
 
-*最后更新：2026-12-10（值班排班 + 多级升级：绝对时刻推进 / 跨级只发最新 / 同目标不重复）*
+*最后更新：2026-12-10（处置剧本：状态机续跑 / 失败策略三态 / 干跑预演）*
