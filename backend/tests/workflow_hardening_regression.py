@@ -1,0 +1,664 @@
+"""工单执行加固回归（CHG-2026-12-18-01 批次①②）
+
+守的是「以为修好了，其实并发下还是能双跑 / 进程死了永远卡 EXECUTING」：
+
+A. 内容指纹（纯函数）：sql / 实例 / 库任一变化指纹都变
+B. 建单：sql_hash 落库
+C. 正常执行：CAS 成功 → attempt 落库 → 终态 → 释放租约 → 响应带 attempts
+D. 状态机与并发：非 APPROVED 拒绝；EXECUTING 409；两请求并发只跑一次
+E. 哈希不一致：直接作废、不执行、留 failed attempt
+F. 实例租约：被占 409 且状态回退 APPROVED；过期可抢占；结束释放；
+   只能续/释放自己的 token；并发抢租约只有一个成功
+G. 非 MySQL 实例：明确拒绝并留痕（不再静默丢给 MySQLExecutor）
+H. 超时扫描 + 人工对账：转 RESULT_UNKNOWN、保留租约；对账权限/非空说明/
+   幂等/状态离开 RESULT_UNKNOWN；核对后释放租约
+I. 老工单（sql_hash=NULL）兼容：跳过哈希校验仍可执行
+J. 处置动作 SQL_ACTIONS 收口：走统一执行入口（有 attempt、不再直接调执行器）
+K. 多 worker 选主：抢/续/抢过期租约/释放；双 LeaderGuard 只有一个成为 leader
+
+测试数据统一 `__wh_` 前缀，跑完自清理（含 lease 与 attempt；审计日志保留不删）。
+
+运行：
+    cd backend && source venv/bin/activate && python tests/workflow_hardening_regression.py
+"""
+import asyncio
+import logging
+import os
+import sys
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+
+os.environ["DEBUG"] = "false"
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+logging.disable(logging.CRITICAL)
+
+import httpx  # noqa: E402
+from httpx import ASGITransport  # noqa: E402
+from sqlalchemy import delete, select, text  # noqa: E402
+
+import main  # noqa: E402
+from core.config import settings  # noqa: E402
+from db.database import AsyncSessionLocal  # noqa: E402
+from models import (  # noqa: E402, F401
+    access, ai, alert, audit_log, case as case_model, change, connection,
+    instance, knowledge, lease as lease_model, masking_rule, oncall, permission,
+    playbook, query_favorite, slow_query, slo, topology, triage, user, verification,
+    workflow as workflow_model,
+)
+from models.access import WorkflowApproval  # noqa: E402
+from models.instance import DbInstance  # noqa: E402
+from models.lease import SchedulerLease  # noqa: E402
+from models.user import User  # noqa: E402
+from models.workflow import (  # noqa: E402
+    InstanceExecutionLease, SqlWorkflow, WorkflowExecutionAttempt,
+)
+from services import leader_service as leader  # noqa: E402
+from services import workflow_service as wf_svc  # noqa: E402
+from services.db_executor import MySQLExecutor  # noqa: E402
+from services.remediation_service import RemediationService  # noqa: E402
+
+TAG = "__wh_"
+PASS, FAIL = [], []
+ADMIN = None          # type: User
+INST_MYSQL = None     # type: DbInstance
+INST_PG = None        # type: DbInstance
+CLIENT = None         # type: httpx.AsyncClient
+AUTH = None           # type: dict
+
+
+def check(name: str, cond, detail: str = "") -> None:
+    ok = bool(cond)
+    (PASS if ok else FAIL).append(name)
+    print(f"  {'PASS' if ok else 'FAIL'}  {name:58s} {str(detail)[:70]}")
+
+
+def eq(name: str, got, expect) -> None:
+    check(name, got == expect, f"got={got} expect={expect}")
+
+
+class _PatchExecutor:
+    """替换 MySQLExecutor.execute_query：记账 / 可注入延迟，退出还原。"""
+
+    def __init__(self, result=None, delay: float = 0.0):
+        self.calls = 0
+        self.delay = delay
+        self.result = result if result is not None else {"affected_rows": 1}
+        self._orig = None
+
+    async def __aenter__(self):
+        self._orig = MySQLExecutor.execute_query
+        outer = self
+
+        async def fake(conn, password, database, sql, limit=1000):
+            outer.calls += 1
+            if outer.delay:
+                await asyncio.sleep(outer.delay)
+            return dict(outer.result)
+
+        MySQLExecutor.execute_query = fake
+        return self
+
+    async def __aexit__(self, *exc):
+        MySQLExecutor.execute_query = self._orig
+
+
+# ── 数据准备与清理 ────────────────────────────────────────────────────────
+
+async def _cleanup() -> None:
+    async with AsyncSessionLocal() as db:
+        wf_ids = [r[0] for r in (await db.execute(
+            select(SqlWorkflow.id).where(SqlWorkflow.title.like(TAG + "%")))).all()]
+        inst_ids = [r[0] for r in (await db.execute(
+            select(DbInstance.id).where(DbInstance.name.like(TAG + "%")))).all()]
+        if wf_ids:
+            await db.execute(delete(WorkflowExecutionAttempt).where(
+                WorkflowExecutionAttempt.workflow_id.in_(wf_ids)))
+            await db.execute(delete(WorkflowApproval).where(
+                WorkflowApproval.workflow_id.in_(wf_ids)))
+            await db.execute(delete(InstanceExecutionLease).where(
+                InstanceExecutionLease.workflow_id.in_(wf_ids)))
+            await db.execute(delete(SqlWorkflow).where(SqlWorkflow.id.in_(wf_ids)))
+        if inst_ids:
+            await db.execute(delete(InstanceExecutionLease).where(
+                InstanceExecutionLease.instance_id.in_(inst_ids)))
+            await db.execute(delete(DbInstance).where(DbInstance.id.in_(inst_ids)))
+        await db.execute(delete(SchedulerLease).where(
+            SchedulerLease.name == leader.LEASE_NAME))
+        await db.commit()
+
+
+async def _mk_inst(db, name: str, db_type: str) -> DbInstance:
+    inst = DbInstance(
+        name=f"{TAG}{name}", db_type=db_type, host="127.0.0.1",
+        port=3306 if db_type == "mysql" else 5432,
+        username="root", password_encrypted="", database="dbmanager",
+        env="dev", created_by=ADMIN.id, limit=200,
+    )
+    db.add(inst)
+    await db.commit()
+    await db.refresh(inst)
+    return inst
+
+
+async def _mk_wf(inst, *, sql: str = "SELECT 1", status: str = "APPROVED",
+                 sql_hash="auto", database: str = "dbmanager",
+                 title: str = None) -> int:
+    if sql_hash == "auto":
+        sql_hash = wf_svc.compute_sql_hash(sql, inst.id, database)
+    async with AsyncSessionLocal() as db:
+        wf = SqlWorkflow(
+            title=title or f"{TAG}wf", sql_content=sql, sql_type="SELECT",
+            risk_level="LOW", instance_id=inst.id, database_name=database,
+            status=status, applicant_id=ADMIN.id, env="dev", sql_hash=sql_hash,
+        )
+        db.add(wf)
+        await db.commit()
+        await db.refresh(wf)
+        return wf.id
+
+
+async def _load_wf(wf_id: int) -> SqlWorkflow:
+    async with AsyncSessionLocal() as db:
+        wf = await db.get(SqlWorkflow, wf_id)
+        await db.refresh(wf)
+        return wf
+
+
+async def _attempts(wf_id: int):
+    async with AsyncSessionLocal() as db:
+        return list((await db.execute(
+            select(WorkflowExecutionAttempt)
+            .where(WorkflowExecutionAttempt.workflow_id == wf_id)
+            .order_by(WorkflowExecutionAttempt.attempt_no)
+        )).scalars().all())
+
+
+async def _leases(instance_id: int):
+    async with AsyncSessionLocal() as db:
+        return list((await db.execute(
+            select(InstanceExecutionLease)
+            .where(InstanceExecutionLease.instance_id == instance_id)
+        )).scalars().all())
+
+
+# ── A. 内容指纹 ──────────────────────────────────────────────────────────
+
+def test_hash():
+    h1 = wf_svc.compute_sql_hash("SELECT 1", 1, "db1")
+    h2 = wf_svc.compute_sql_hash("SELECT 1", 1, "db1")
+    eq("指纹确定性", h1, h2)
+    check("指纹为 64 位 hex", len(h1) == 64 and all(c in "0123456789abcdef" for c in h1), h1[:12])
+    check("SQL 变化指纹变化", h1 != wf_svc.compute_sql_hash("SELECT 2", 1, "db1"))
+    check("实例变化指纹变化", h1 != wf_svc.compute_sql_hash("SELECT 1", 2, "db1"))
+    check("库名变化指纹变化", h1 != wf_svc.compute_sql_hash("SELECT 1", 1, "db2"))
+
+
+# ── B. 建单落 hash ───────────────────────────────────────────────────────
+
+async def test_create():
+    from schemas.workflow import WorkflowCreate
+    async with AsyncSessionLocal() as db:
+        body = WorkflowCreate(title=f"{TAG}create", sql_content="SELECT 1",
+                              instance_id=INST_MYSQL.id, database_name="dbmanager")
+        wf = await wf_svc.WorkflowService.create_workflow(db, body, ADMIN.id)
+        await db.commit()
+        await db.refresh(wf)
+        eq("建单落 sql_hash", wf.sql_hash,
+           wf_svc.compute_sql_hash("SELECT 1", INST_MYSQL.id, "dbmanager"))
+        eq("建单状态 PENDING", wf.status, "PENDING")
+
+
+# ── C. 正常执行链路 ──────────────────────────────────────────────────────
+
+async def test_execute_ok():
+    wf_id = await _mk_wf(INST_MYSQL, sql="SELECT 1")
+    async with _PatchExecutor({"affected_rows": 2}) as ex:
+        r = await CLIENT.post(f"/api/v1/workflow/{wf_id}/execute", headers=AUTH)
+    eq("执行成功返回 200", r.status_code, 200)
+    body = r.json()
+    eq("响应状态 SUCCESS", body.get("status"), "SUCCESS")
+    eq("执行器只调用一次", ex.calls, 1)
+    wf = await _load_wf(wf_id)
+    eq("落库状态 SUCCESS", wf.status, "SUCCESS")
+    check("结果记录影响行数", "影响行数: 2" in (wf.execution_result or ""), wf.execution_result)
+    ats = await _attempts(wf_id)
+    eq("只有 1 条 attempt", len(ats), 1)
+    if ats:
+        eq("attempt outcome=succeeded", ats[0].outcome, "succeeded")
+        eq("attempt 记影响行数", ats[0].affected_rows, 2)
+        eq("attempt 执行人", ats[0].executor_id, ADMIN.id)
+        eq("attempt 带哈希", ats[0].sql_hash, wf.sql_hash)
+        check("attempt 有 started/finished", ats[0].started_at is not None and ats[0].finished_at is not None)
+    eq("执行结束释放租约", len(await _leases(INST_MYSQL.id)), 0)
+    r2 = await CLIENT.get(f"/api/v1/workflow/{wf_id}", headers=AUTH)
+    det = r2.json()
+    eq("详情返回 sql_hash", det.get("sql_hash"), wf.sql_hash)
+    eq("详情返回 attempts", len(det.get("attempts") or []), 1)
+    eq("详情 attempts[0] 状态", (det.get("attempts") or [{}])[0].get("outcome"), "succeeded")
+
+
+# ── D. 状态机与并发 ───────────────────────────────────────────────────────
+
+async def test_state_and_concurrency():
+    pending_id = await _mk_wf(INST_MYSQL, status="PENDING")
+    async with _PatchExecutor() as ex:
+        r = await CLIENT.post(f"/api/v1/workflow/{pending_id}/execute", headers=AUTH)
+    eq("PENDING 工单执行返回 400", r.status_code, 400)
+    eq("PENDING 工单未调用执行器", ex.calls, 0)
+
+    executing_id = await _mk_wf(INST_MYSQL, status="EXECUTING")
+    async with _PatchExecutor() as ex:
+        r = await CLIENT.post(f"/api/v1/workflow/{executing_id}/execute", headers=AUTH)
+    eq("EXECUTING 工单执行返回 409", r.status_code, 409)
+    eq("EXECUTING 工单未调用执行器", ex.calls, 0)
+
+    wf_id = await _mk_wf(INST_MYSQL)
+    async with _PatchExecutor(delay=0.4) as ex:
+        r1, r2 = await asyncio.gather(
+            CLIENT.post(f"/api/v1/workflow/{wf_id}/execute", headers=AUTH),
+            CLIENT.post(f"/api/v1/workflow/{wf_id}/execute", headers=AUTH),
+        )
+    codes = sorted([r1.status_code, r2.status_code])
+    eq("并发两请求：一个 200 一个 409", codes, [200, 409])
+    eq("并发下执行器只跑一次", ex.calls, 1)
+    eq("并发下只有 1 条 attempt", len(await _attempts(wf_id)), 1)
+    eq("并发后终态 SUCCESS", (await _load_wf(wf_id)).status, "SUCCESS")
+
+
+# ── E. 哈希不一致 ─────────────────────────────────────────────────────────
+
+async def test_hash_mismatch():
+    wf_id = await _mk_wf(INST_MYSQL, sql="SELECT 1")
+    async with AsyncSessionLocal() as db:
+        await db.execute(text("UPDATE sql_workflows SET sql_content='SELECT 2' WHERE id=:i"),
+                         {"i": wf_id})
+        await db.commit()
+    async with _PatchExecutor() as ex:
+        r = await CLIENT.post(f"/api/v1/workflow/{wf_id}/execute", headers=AUTH)
+    eq("哈希不一致返回 409", r.status_code, 409)
+    check("错误文案说明不一致", "不一致" in str(r.json().get("detail")), str(r.json())[:60])
+    eq("哈希不一致不执行 SQL", ex.calls, 0)
+    wf = await _load_wf(wf_id)
+    eq("哈希不一致工单作废 FAILED", wf.status, "FAILED")
+    ats = await _attempts(wf_id)
+    check("哈希不一致留 failed attempt", len(ats) == 1 and ats[0].outcome == "failed",
+          [(a.attempt_no, a.outcome) for a in ats])
+    eq("哈希不一致不留租约", len(await _leases(INST_MYSQL.id)), 0)
+
+
+# ── F. 实例租约 ──────────────────────────────────────────────────────────
+
+async def test_instance_lease():
+    # 1) 被占 → 409 + 状态回退 APPROVED
+    holder_wf = await _mk_wf(INST_MYSQL, status="SUCCESS")
+    wf_id = await _mk_wf(INST_MYSQL)
+    async with AsyncSessionLocal() as db:
+        db.add(InstanceExecutionLease(
+            instance_id=INST_MYSQL.id, lease_token="other-token", workflow_id=holder_wf,
+            owner_user_id=ADMIN.id, acquired_at=datetime.now(),
+            expires_at=datetime.now() + timedelta(minutes=10),
+        ))
+        await db.commit()
+    async with _PatchExecutor() as ex:
+        r = await CLIENT.post(f"/api/v1/workflow/{wf_id}/execute", headers=AUTH)
+    eq("租约被占返回 409", r.status_code, 409)
+    check("409 文案带占用工单号", f"#{holder_wf}" in str(r.json().get("detail")),
+          str(r.json().get("detail"))[:70])
+    eq("租约被占不执行 SQL", ex.calls, 0)
+    eq("租约被占状态回退 APPROVED", (await _load_wf(wf_id)).status, "APPROVED")
+    eq("租约被占不产生 attempt", len(await _attempts(wf_id)), 0)
+
+    # 2) 租约过期 → 可抢占并完成
+    async with AsyncSessionLocal() as db:
+        await db.execute(text(
+            "UPDATE instance_execution_leases SET expires_at=:t WHERE instance_id=:i"),
+            {"t": datetime.now() - timedelta(seconds=5), "i": INST_MYSQL.id})
+        await db.commit()
+    async with _PatchExecutor() as ex:
+        r = await CLIENT.post(f"/api/v1/workflow/{wf_id}/execute", headers=AUTH)
+    eq("过期租约可被抢占执行", r.status_code, 200)
+    eq("抢占后执行器被调用", ex.calls, 1)
+    eq("执行完释放占用者的旧租约", len(await _leases(INST_MYSQL.id)), 0)
+
+    # 3) 租约原语：只能续/释放自己的 token
+    async with AsyncSessionLocal() as db:
+        ok, holder = await wf_svc.acquire_instance_lease(
+            db, INST_MYSQL.id, 9001, ADMIN.id, "tok-a", datetime.now(), 300)
+        await db.commit()
+        eq("空租约首次获取成功", ok, True)
+        check("首次获取无 holder", holder is None)
+        ok2, h2 = await wf_svc.acquire_instance_lease(
+            db, INST_MYSQL.id, 9002, ADMIN.id, "tok-b", datetime.now(), 300)
+        await db.commit()
+        eq("被占后获取失败", ok2, False)
+        eq("返回占用工单号", (h2 or {}).get("workflow_id"), 9001)
+        eq("错误 token 不能续租",
+           await wf_svc.renew_instance_lease(db, INST_MYSQL.id, "tok-b", 300), False)
+        eq("正确 token 可续租",
+           await wf_svc.renew_instance_lease(db, INST_MYSQL.id, "tok-a", 300), True)
+        eq("错误 token 不能释放",
+           await wf_svc.release_instance_lease(db, INST_MYSQL.id, token="tok-b"), 0)
+        eq("正确 token 可释放",
+           await wf_svc.release_instance_lease(db, INST_MYSQL.id, token="tok-a"), 1)
+        await db.commit()
+        eq("释放后租约为空", len(await _leases(INST_MYSQL.id)), 0)
+
+        # 4) 并发抢同一实例：只有一个拿得到
+        async def _grab(owner: str, wid: int):
+            async with AsyncSessionLocal() as s:
+                ok, _ = await wf_svc.acquire_instance_lease(
+                    s, INST_MYSQL.id, wid, ADMIN.id, owner, datetime.now(), 300)
+                await s.commit()
+                return ok
+        # 不同工单并发抢同一实例：只能有一个成功（同工单允许重入是设计内）
+        res = await asyncio.gather(_grab("tok-c1", 9100), _grab("tok-c2", 9101))
+        eq("并发抢租约只有一个成功", sum(1 for x in res if x), 1)
+        await db.execute(delete(InstanceExecutionLease).where(
+            InstanceExecutionLease.workflow_id.in_([9100, 9101])))
+        await db.commit()
+
+
+# ── G. 非 MySQL 实例明确拒绝 ─────────────────────────────────────────────
+
+async def test_non_mysql_rejected():
+    wf_id = await _mk_wf(INST_PG, sql="SELECT 1")
+    async with _PatchExecutor() as ex:
+        r = await CLIENT.post(f"/api/v1/workflow/{wf_id}/execute", headers=AUTH)
+    eq("非 MySQL 实例执行返回 400", r.status_code, 400)
+    check("文案明确未开放自动执行", "暂未开放工单自动执行" in str(r.json().get("detail")),
+          str(r.json().get("detail"))[:70])
+    eq("非 MySQL 不调执行器", ex.calls, 0)
+    wf = await _load_wf(wf_id)
+    eq("非 MySQL 工单 FAILED", wf.status, "FAILED")
+    ats = await _attempts(wf_id)
+    check("非 MySQL 留 failed attempt", len(ats) == 1 and ats[0].outcome == "failed",
+          [(a.attempt_no, a.outcome) for a in ats])
+    eq("非 MySQL 失败后释放租约", len(await _leases(INST_PG.id)), 0)
+
+
+# ── H. 超时扫描 + 人工对账 ────────────────────────────────────────────────
+
+async def test_stale_and_reconcile():
+    wf_id = await _mk_wf(INST_MYSQL, status="EXECUTING")
+    old = datetime.now() - timedelta(seconds=settings.EXECUTION_STALE_SECONDS + 120)
+    async with AsyncSessionLocal() as db:
+        db.add(WorkflowExecutionAttempt(
+            workflow_id=wf_id, attempt_no=1, executor_id=ADMIN.id,
+            sql_hash=wf_svc.compute_sql_hash("SELECT 1", INST_MYSQL.id, "dbmanager"),
+            started_at=old, outcome="running",
+        ))
+        db.add(InstanceExecutionLease(
+            instance_id=INST_MYSQL.id, lease_token="crashed-token", workflow_id=wf_id,
+            owner_user_id=ADMIN.id, acquired_at=old, expires_at=old + timedelta(hours=1),
+        ))
+        await db.commit()
+
+    stats = await wf_svc.WorkflowService.scan_stale_executions(AsyncSessionLocal)
+    check("扫描器发现超时 attempt", stats.get("scanned", 0) >= 1, stats)
+    check("扫描器标记 RESULT_UNKNOWN", stats.get("marked", 0) >= 1, stats)
+    wf = await _load_wf(wf_id)
+    eq("超时工单变 RESULT_UNKNOWN", wf.status, "RESULT_UNKNOWN")
+    ats = await _attempts(wf_id)
+    eq("超时 attempt 变 result_unknown", ats[0].outcome if ats else None, "result_unknown")
+    eq("未知态保留租约", len(await _leases(INST_MYSQL.id)), 1)
+
+    # 未超时的 running attempt 不该被扫
+    fresh_id = await _mk_wf(INST_MYSQL, status="EXECUTING")
+    async with AsyncSessionLocal() as db:
+        db.add(WorkflowExecutionAttempt(
+            workflow_id=fresh_id, attempt_no=1, executor_id=ADMIN.id,
+            sql_hash=wf_svc.compute_sql_hash("SELECT 1", INST_MYSQL.id, "dbmanager"),
+            started_at=datetime.now(), outcome="running",
+        ))
+        await db.commit()
+    await wf_svc.WorkflowService.scan_stale_executions(AsyncSessionLocal)
+    eq("未超时 attempt 不被误转", (await _load_wf(fresh_id)).status, "EXECUTING")
+    # 清理 fresh 的 running 状态避免影响后续
+    async with AsyncSessionLocal() as db:
+        await db.execute(update_status(stmt_wf(fresh_id), "FAILED"))
+        await db.execute(delete(WorkflowExecutionAttempt).where(
+            WorkflowExecutionAttempt.workflow_id == fresh_id))
+        await db.commit()
+
+    # 对账：非执行人且非管理员 → 403
+    async with AsyncSessionLocal() as db:
+        other = SimpleNamespace(id=99999999, role="user", username="other")
+        try:
+            await wf_svc.WorkflowService.reconcile_workflow(db, wf_id, other, "succeeded", "x")
+            check("非执行人非管理员对账被拒", False, "未抛异常")
+        except wf_svc.WorkflowError as e:
+            eq("非执行人非管理员对账 403", e.status_code, 403)
+
+    # 空说明 → 400
+    async with AsyncSessionLocal() as db:
+        try:
+            await wf_svc.WorkflowService.reconcile_workflow(db, wf_id, ADMIN, "succeeded", "   ")
+            check("对账空说明被拒", False, "未抛异常")
+        except wf_svc.WorkflowError as e:
+            eq("对账空说明 400", e.status_code, 400)
+
+    # 非法 outcome → 400
+    async with AsyncSessionLocal() as db:
+        try:
+            await wf_svc.WorkflowService.reconcile_workflow(db, wf_id, ADMIN, "ok", "x")
+            check("对账非法 outcome 被拒", False, "未抛异常")
+        except wf_svc.WorkflowError as e:
+            eq("对账非法 outcome 400", e.status_code, 400)
+
+    # 正常对账成功
+    r = await CLIENT.post(f"/api/v1/workflow/{wf_id}/reconcile", headers=AUTH,
+                          json={"outcome": "succeeded", "note": "已查 binlog 确认执行成功"})
+    eq("对账接口返回 200", r.status_code, 200)
+    wf = await _load_wf(wf_id)
+    eq("对账后状态 SUCCESS", wf.status, "SUCCESS")
+    check("对账结果带人工核对标记", "人工核对：" in (wf.execution_result or ""), wf.execution_result)
+    ats = await _attempts(wf_id)
+    eq("对账后 attempt=succeeded", ats[0].outcome, "succeeded")
+    eq("对账后释放租约", len(await _leases(INST_MYSQL.id)), 0)
+
+    # 幂等：同结论再调一次仍 200
+    r2 = await CLIENT.post(f"/api/v1/workflow/{wf_id}/reconcile", headers=AUTH,
+                           json={"outcome": "succeeded", "note": "重复核对"})
+    eq("同结论重复对账幂等 200", r2.status_code, 200)
+    # 不同结论再调 → 409
+    r3 = await CLIENT.post(f"/api/v1/workflow/{wf_id}/reconcile", headers=AUTH,
+                           json={"outcome": "failed", "note": "改判"})
+    eq("不同结论重复对账 409", r3.status_code, 409)
+    # 非未知态工单对账 → 409
+    r4 = await CLIENT.post(f"/api/v1/workflow/{fresh_id}/reconcile", headers=AUTH,
+                           json={"outcome": "succeeded", "note": "x"})
+    check("非 RESULT_UNKNOWN 工单对账被拒", r4.status_code in (400, 409), r4.status_code)
+
+
+def update_status(stmt, status):
+    """构造 UPDATE status 的简易包装（避免在测试里重复 import update）。"""
+    from sqlalchemy import update
+    return stmt.values(status=status)
+
+
+def stmt_wf(wf_id: int):
+    from sqlalchemy import update
+    return update(SqlWorkflow).where(SqlWorkflow.id == wf_id).execution_options(
+        synchronize_session=False)
+
+
+# ── I. 老工单兼容 ─────────────────────────────────────────────────────────
+
+async def test_legacy_null_hash():
+    wf_id = await _mk_wf(INST_MYSQL, sql="SELECT 1", sql_hash=None)
+    async with _PatchExecutor({"affected_rows": 0}) as ex:
+        r = await CLIENT.post(f"/api/v1/workflow/{wf_id}/execute", headers=AUTH)
+    eq("老工单 sql_hash=NULL 仍可执行", r.status_code, 200)
+    eq("老工单执行器被调用", ex.calls, 1)
+    wf = await _load_wf(wf_id)
+    eq("老工单执行成功", wf.status, "SUCCESS")
+    eq("老工单 hash 不被补造", wf.sql_hash, None)
+
+
+# ── J. 处置动作 SQL_ACTIONS 收口 ──────────────────────────────────────────
+
+async def test_remediation_routes_through_workflow():
+    ddl = "ANALYZE TABLE `db_instances`"
+    wf_id = await _mk_wf(INST_MYSQL, sql=ddl)
+    action = SimpleNamespace(
+        action_type="custom_sql", command=ddl, workflow_id=wf_id,
+        approved_by=ADMIN.id, created_by=ADMIN.id, title=f"{TAG}act",
+        instance_id=INST_MYSQL.id,
+    )
+    orig_exec = RemediationService._exec_sql
+    async def _boom(*a, **k):
+        raise AssertionError("SQL_ACTIONS 不应再直接调 _exec_sql")
+    RemediationService._exec_sql = staticmethod(_boom)
+    try:
+        async with AsyncSessionLocal() as db:
+            async with _PatchExecutor({"affected_rows": 1}) as ex:
+                res = await RemediationService._run(
+                    action, INST_MYSQL, None, {}, db, ADMIN)
+        eq("处置动作走统一执行入口", ex.calls, 1)
+        eq("处置结果带 workflow_id", res.get("workflow_id"), wf_id)
+        eq("工单状态回写 SUCCESS", (await _load_wf(wf_id)).status, "SUCCESS")
+        eq("处置动作也留 attempt", len(await _attempts(wf_id)), 1)
+    except AssertionError as e:
+        check("处置动作收口到统一执行入口", False, str(e))
+    finally:
+        RemediationService._exec_sql = orig_exec
+
+
+# ── K. 多 worker 选主 ────────────────────────────────────────────────────
+
+async def test_leader_election():
+    await leader.release(AsyncSessionLocal, "wh-owner-a")
+    eq("抢到空租约", await leader.try_acquire(AsyncSessionLocal, "wh-owner-a"), True)
+    eq("他人不能抢", await leader.try_acquire(AsyncSessionLocal, "wh-owner-b"), False)
+    eq("持有者续租成功", await leader.try_acquire(AsyncSessionLocal, "wh-owner-a"), True)
+    await leader.release(AsyncSessionLocal, "wh-owner-b")
+    eq("非持有者释放无效", await leader.try_acquire(AsyncSessionLocal, "wh-owner-b"), False)
+    await leader.release(AsyncSessionLocal, "wh-owner-a")
+    eq("释放后他人可抢", await leader.try_acquire(AsyncSessionLocal, "wh-owner-b"), True)
+    await leader.release(AsyncSessionLocal, "wh-owner-b")
+
+    # 过期租约可被接管
+    t0 = datetime.now()
+    eq("先租给 A", await leader.try_acquire(AsyncSessionLocal, "wh-owner-a", t0, 10), True)
+    eq("未过期 B 抢不到", await leader.try_acquire(AsyncSessionLocal, "wh-owner-b", t0, 10), False)
+    eq("过期后 B 可接管",
+       await leader.try_acquire(AsyncSessionLocal, "wh-owner-b", t0 + timedelta(seconds=11), 10), True)
+    eq("被接管后 A 不再是持有者",
+       await leader.try_acquire(AsyncSessionLocal, "wh-owner-a", t0 + timedelta(seconds=12), 10), False)
+    await leader.release(AsyncSessionLocal, "wh-owner-b")
+
+    # 并发抢：只有一个成功
+    res = await asyncio.gather(
+        leader.try_acquire(AsyncSessionLocal, "wh-owner-c"),
+        leader.try_acquire(AsyncSessionLocal, "wh-owner-d"),
+    )
+    eq("并发抢主只有一个成功", sum(1 for x in res if x), 1)
+    await leader.release(AsyncSessionLocal, "wh-owner-c")
+    await leader.release(AsyncSessionLocal, "wh-owner-d")
+
+    # 两个 LeaderGuard：只有 leader 启动任务；leader 退出后 follower 接管
+    called = {"a": 0, "b": 0}
+
+    async def cb_a():
+        called["a"] += 1
+
+    async def cb_b():
+        called["b"] += 1
+
+    old_renew = settings.LEADER_RENEW_SECONDS
+    settings.LEADER_RENEW_SECONDS = 2
+    ga = leader.LeaderGuard(AsyncSessionLocal, cb_a, owner="wh-guard-a")
+    gb = leader.LeaderGuard(AsyncSessionLocal, cb_b, owner="wh-guard-b")
+    try:
+        await ga.start()
+        await gb.start()
+        check("先启动者成为 leader", ga.is_leader and not gb.is_leader,
+              f"a={ga.is_leader} b={gb.is_leader}")
+        eq("leader 启动任务一次", called["a"], 1)
+        eq("follower 不启动任务", called["b"], 0)
+        await ga.stop()
+        eq("leader 停止后释放租约", await leader.try_acquire(AsyncSessionLocal, "wh-probe"),
+           True)
+        await leader.release(AsyncSessionLocal, "wh-probe")
+        # 等 follower 下一轮续租周期（2s）抢到
+        for _ in range(12):
+            await asyncio.sleep(0.5)
+            if gb.is_leader and called["b"] >= 1:
+                break
+        check("leader 退出后 follower 接管", gb.is_leader and called["b"] == 1,
+              f"leader={gb.is_leader} called={called['b']}")
+    finally:
+        settings.LEADER_RENEW_SECONDS = old_renew
+        await ga.stop()
+        await gb.stop()
+
+
+# ── 主流程 ───────────────────────────────────────────────────────────────
+
+async def main_async():
+    global ADMIN, INST_MYSQL, INST_PG, CLIENT, AUTH
+    print("═" * 78)
+    print("工单执行加固回归（CHG-2026-12-18-01）")
+    print("═" * 78)
+
+    async with AsyncSessionLocal() as db:
+        ADMIN = (await db.execute(
+            select(User).where(User.role == "admin").limit(1))).scalars().first()
+    if ADMIN is None:
+        check("找到管理员账号", False, "users 表无 admin")
+        return 1
+
+    await _cleanup()
+    async with AsyncSessionLocal() as db:
+        INST_MYSQL = await _mk_inst(db, "inst_mysql", "mysql")
+        INST_PG = await _mk_inst(db, "inst_pg", "postgresql")
+
+    CLIENT = httpx.AsyncClient(transport=ASGITransport(app=main.app),
+                               base_url="http://test", timeout=60.0)
+    try:
+        lr = await CLIENT.post("/api/v1/auth/login", json={
+            "username": "admin", "password": "Admin@123456"})
+        tok = lr.json().get("access_token")
+        AUTH = {"Authorization": f"Bearer {tok}"}
+        check("管理员登录拿到 token", bool(tok), f"HTTP {lr.status_code}")
+
+        test_hash()
+        await test_create()
+        await test_execute_ok()
+        await test_state_and_concurrency()
+        await test_hash_mismatch()
+        await test_instance_lease()
+        await test_non_mysql_rejected()
+        await test_stale_and_reconcile()
+        await test_legacy_null_hash()
+        await test_remediation_routes_through_workflow()
+        await test_leader_election()
+    except Exception as e:  # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+        check("套件执行未抛未捕获异常", False, f"{type(e).__name__}: {e}")
+    finally:
+        try:
+            await CLIENT.aclose()
+        except Exception:  # noqa: BLE001
+            pass
+        await _cleanup()
+        try:
+            from db.database import engine
+            await engine.dispose()
+        except Exception:  # noqa: BLE001
+            pass
+
+    print("\n" + "═" * 78)
+    print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项")
+    if FAIL:
+        print("\n失败明细：")
+        for f in FAIL:
+            print(f"  ✗ {f}")
+    print("═" * 78)
+    return 0 if not FAIL else 1
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main_async()))

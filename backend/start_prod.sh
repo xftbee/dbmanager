@@ -13,13 +13,12 @@ if [ -f .env ]; then
     export $(grep -v '^#' .env | xargs)
 fi
 
-# Worker 数量：命令行参数 > 环境变量 > 默认(CPU核数*2+1，最少2)
-WORKERS=${1:-${WORKERS_COUNT:-}}
-if [ -z "$WORKERS" ]; then
-    CPU_CORES=$(python3 -c "import os; print(os.cpu_count() or 2)")
-    WORKERS=$((CPU_CORES * 2 + 1))
-    if [ "$WORKERS" -lt 2 ]; then WORKERS=2; fi
-fi
+# Worker 数量：命令行参数 > 环境变量 > 默认 1
+# 默认 1：以前按 CPU 核数起多 worker，每个 worker 的 lifespan 都会启动一套后台任务
+# （告警评估/升级/巡检/剧本/工单执行扫描…）→ 告警被重复评估、重复通知。
+# 现在多 worker 下由 scheduler_leases 选主只让一个 worker 跑后台任务，
+# 但每个 worker 仍各自持有连接池与规则内存快照，除非明确需要否则保持 1。
+WORKERS=${1:-${WORKERS_COUNT:-1}}
 
 PORT=${PORT:-8000}
 HOST=${HOST:-0.0.0.0}

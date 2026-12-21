@@ -252,6 +252,9 @@ def test_next_and_state():
 
 # ── H. 真库链路 ────────────────────────────────────────────
 
+INST_NAME = "__mw_inst__"
+
+
 async def test_db():
     print("\nH. 真库：事后补发只发一次 / 风暴父事件同步静默")
     from sqlalchemy import delete, select
@@ -262,21 +265,32 @@ async def test_db():
     from models.topology import InstanceTopology
     # FK 指向 users（created_by / feedback_by），不 import 会让 metadata 里
     # 找不到目标表，报 NoReferencedTableError 而不是缺表 —— 排查时很绕。
-    import models.user  # noqa: F401
+    from models.user import User
     from services.alert_service import AlertService
     from services.rule_evaluator import RuleEvaluator
+    from sqlalchemy import delete as _delete
 
     async with AsyncSessionLocal() as db:
-        inst = (await db.execute(select(DbInstance).order_by(DbInstance.id))).scalars().first()
-        if inst is None:
-            check("真库用例需要至少一个实例", False, "无实例")
-            return
+        # 风暴合并聚合的是「该实例近 10 分钟全部 firing 事件」。用真实实例时，
+        # 后台评估器完全可能在此期间打出一条真实告警（自测并发抢锁会抬升死锁率），
+        # 它 silenced=False 就把「子事件全静默」直接判失败 —— 用例变成看后台心情。
+        # 改为专用临时实例：只有本用例造的事件，且没有启用规则指向它。
+        await db.execute(_delete(DbInstance).where(DbInstance.name == INST_NAME))
+        await db.commit()
+        owner_id = (await db.execute(select(User.id).order_by(User.id))).scalars().first()
+        inst = DbInstance(
+            name=INST_NAME, db_type="mysql", host="127.0.0.1", port=1,
+            username="root", password_encrypted="", database="dbmanager",
+            env="dev", created_by=owner_id, limit=200,
+        )
+        db.add(inst)
+        await db.commit()
+        await db.refresh(inst)
         iid = inst.id
 
         # 上一轮被中途打断时，遗留的事件会污染风暴合并的「子事件全静默」判定：
         # 多出来一条 silenced=False 的旧事件，父事件就不再静默，测试变成看运气。
         # 这里按**显式规则名**预清理（不用 like '__mw%' —— 下划线是通配符）。
-        from sqlalchemy import delete as _delete
         await db.execute(_delete(AlertEvent).where(
             AlertEvent.rule_name.in_(["__mw_test__", "__mw_storm__", "__mw_done__"])))
         await db.commit()
@@ -419,9 +433,14 @@ async def test_db():
             if ids:
                 await db.execute(delete(AlertEvent).where(AlertEvent.id.in_(ids)))
             await db.execute(delete(MaintenanceWindow).where(
-                MaintenanceWindow.name.like("__mw_%")))
+                MaintenanceWindow.name.like("__mw\\_%")))
             await db.execute(delete(AlertRule).where(AlertRule.name == "__mw_test__"))
             await db.commit()
+            try:
+                await db.execute(_delete(DbInstance).where(DbInstance.name == INST_NAME))
+                await db.commit()
+            except Exception:  # noqa: BLE001 - 实例被后台任务挂了引用时不阻塞用例结果
+                await db.rollback()
 
 
 # ── main ───────────────────────────────────────────────────

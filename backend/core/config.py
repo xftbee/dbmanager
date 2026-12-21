@@ -142,6 +142,19 @@ class Settings(BaseSettings):
     VERIFY_DELAY_MINUTES: int = 5        # 执行后多久回采（也是告警链路恢复的常见量级）
     VERIFY_MAX_PER_ROUND: int = 10       # 每轮最多验证条数
 
+    # AIOps · 工单执行加固（CHG-2026-12-18-01 4.1）
+    EXECUTION_STALE_SECONDS: int = 900          # running attempt 超期阈值 → RESULT_UNKNOWN
+    EXECUTION_LEASE_TTL_SECONDS: int = 1800     # 实例执行租约 TTL
+    EXECUTION_LEASE_HEARTBEAT_SECONDS: int = 60  # 执行期间续租间隔
+    EXECUTION_WATCHDOG_ENABLED: bool = True
+    EXECUTION_WATCHDOG_INTERVAL_SECONDS: int = 60
+
+    # 后台任务选主（多 worker 下只让一个进程注册调度器/评估器/升级/巡检等）
+    # 关闭后每个 worker 都会启动后台任务 —— 只在明确单 worker 部署时关闭
+    LEADER_ELECTION_ENABLED: bool = True
+    LEADER_LEASE_TTL_SECONDS: int = 60
+    LEADER_RENEW_SECONDS: int = 15
+
     # 容量预测阈值（无磁盘总量指标，用绝对占用预警）
     CAPACITY_WARN_MB: float = 20480.0    # 20GB
     CAPACITY_CRIT_MB: float = 51200.0    # 50GB

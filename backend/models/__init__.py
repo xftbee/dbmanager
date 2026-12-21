@@ -28,6 +28,7 @@ from models import (  # noqa: F401
     connection,
     instance,
     knowledge,
+    lease,
     masking_rule,
     oncall,
     permission,

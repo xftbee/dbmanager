@@ -19,49 +19,12 @@ from db.database import init_db, AsyncSessionLocal
 from core.logger import logger
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    logger.info("🚀 DBManager 启动中...")
-    await init_db()
-    # Create default admin user & init knowledge base
-    async with AsyncSessionLocal() as db:
-        from services.user_service import UserService
-        from services.knowledge_service import init_knowledge_data
-        await UserService.ensure_admin_exists(db)
-        await init_knowledge_data(db)
-        await db.commit()
-    logger.info("✅ 数据库初始化完成")
+async def _start_background_jobs():
+    """启动全部进程内后台任务（调度器/评估器/升级/剧本/巡检/表空间/工单执行扫描）。
 
-    # 告警规则模板：幂等 seed（表空则插入，已有则按代码里的阈值更新）。
-    # 单独 try：模板是「内容」不是「结构」，seed 失败不该阻断服务启动 ——
-    # 没有模板时 apply 会返回明确提示，而不是让整个平台起不来。
-    try:
-        from services.rule_template_service import seed_templates
-        from db.database import AsyncSessionLocal as TplSessionFactory
-        async with TplSessionFactory() as db:
-            stats = await seed_templates(db)
-            await db.commit()
-        if stats["inserted"] or stats["updated"]:
-            logger.info("✅ 告警规则模板已同步: %s", stats)
-    except Exception as e:
-        logger.warning(f"⚠️ 告警规则模板初始化失败（不影响主服务）: {e}")
-    # SQL 审核规则：内置规则幂等 seed + 载入内存快照。
-    # 单独 try：规则是「策略」不是「结构」。seed 失败时判定链会回落到内置规则集
-    # （sql_rule_service._current_rules），拦截面不降级，所以不该阻断启动。
-    try:
-        from services.sql_rule_service import seed_builtin_rules, reload_rules
-        async with AsyncSessionLocal() as db:
-            stats = await seed_builtin_rules(db)
-            await db.commit()
-            snap = await reload_rules(db, force=True)
-        logger.info("✅ SQL 审核规则就绪：新增 %s 条 / 已存在 %s 条，生效 %s 条%s",
-                    stats["inserted"], stats["kept"], len(snap.rules),
-                    "（内置兜底）" if snap.fallback_used else "")
-    except Exception as e:
-        logger.warning(f"⚠️ SQL 审核规则初始化失败（判定将使用内置规则集）: {e}")
-
-    os.makedirs("logs", exist_ok=True)
-
+    多 worker 部署下只由选主成功的 leader 进程调用（见 services/leader_service.py）；
+    这里假定调度器已就绪 —— LeaderGuard.start() 在启动任务前调用本函数。
+    """
     # 启动 APScheduler（定时任务）
     try:
         from services.scheduler_service import SchedulerService
@@ -156,6 +119,75 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning(f"⚠️ 表空间快照任务启动失败（不影响主服务）: {e}")
 
+
+    # 工单执行超时扫描（EXECUTING 超期 → RESULT_UNKNOWN，等人工核对，不自动重试）
+    try:
+        from services.execution_watchdog import ExecutionWatchdog
+        from db.database import AsyncSessionLocal as ExecWatchSessionFactory
+        if ExecutionWatchdog.start(ExecWatchSessionFactory):
+            logger.info(
+                "✅ 工单执行超时扫描已启动（每 %ss，超时阈值 %ss）",
+                settings.EXECUTION_WATCHDOG_INTERVAL_SECONDS,
+                settings.EXECUTION_STALE_SECONDS,
+            )
+    except Exception as e:
+        logger.warning(f"⚠️ 工单执行超时扫描启动失败（不影响主服务）: {e}")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    logger.info("🚀 DBManager 启动中...")
+    await init_db()
+    # Create default admin user & init knowledge base
+    async with AsyncSessionLocal() as db:
+        from services.user_service import UserService
+        from services.knowledge_service import init_knowledge_data
+        await UserService.ensure_admin_exists(db)
+        await init_knowledge_data(db)
+        await db.commit()
+    logger.info("✅ 数据库初始化完成")
+
+    # 告警规则模板：幂等 seed（表空则插入，已有则按代码里的阈值更新）。
+    # 单独 try：模板是「内容」不是「结构」，seed 失败不该阻断服务启动 ——
+    # 没有模板时 apply 会返回明确提示，而不是让整个平台起不来。
+    try:
+        from services.rule_template_service import seed_templates
+        from db.database import AsyncSessionLocal as TplSessionFactory
+        async with TplSessionFactory() as db:
+            stats = await seed_templates(db)
+            await db.commit()
+        if stats["inserted"] or stats["updated"]:
+            logger.info("✅ 告警规则模板已同步: %s", stats)
+    except Exception as e:
+        logger.warning(f"⚠️ 告警规则模板初始化失败（不影响主服务）: {e}")
+    # SQL 审核规则：内置规则幂等 seed + 载入内存快照。
+    # 单独 try：规则是「策略」不是「结构」。seed 失败时判定链会回落到内置规则集
+    # （sql_rule_service._current_rules），拦截面不降级，所以不该阻断启动。
+    try:
+        from services.sql_rule_service import seed_builtin_rules, reload_rules
+        async with AsyncSessionLocal() as db:
+            stats = await seed_builtin_rules(db)
+            await db.commit()
+            snap = await reload_rules(db, force=True)
+        logger.info("✅ SQL 审核规则就绪：新增 %s 条 / 已存在 %s 条，生效 %s 条%s",
+                    stats["inserted"], stats["kept"], len(snap.rules),
+                    "（内置兜底）" if snap.fallback_used else "")
+    except Exception as e:
+        logger.warning(f"⚠️ SQL 审核规则初始化失败（判定将使用内置规则集）: {e}")
+
+    os.makedirs("logs", exist_ok=True)
+
+    # 后台任务选主：多 worker 时只有 leader 注册调度器/评估器/升级/巡检等，
+    # 否则每个 worker 各跑一份 → 告警评估 N 次、升级推进 N 次、同事件通知 N 次。
+    leader_guard = None
+    try:
+        from services.leader_service import LeaderGuard
+        from db.database import AsyncSessionLocal as LeaderSessionFactory
+        leader_guard = LeaderGuard(LeaderSessionFactory, on_leader=_start_background_jobs)
+        await leader_guard.start()
+    except Exception as e:
+        logger.error(f"❌ 后台任务选主失败，后台任务未启动（请检查数据库/配置）: {e}")
+
     yield
 
     # 停止告警评估器与调度器
@@ -189,6 +221,11 @@ async def lifespan(app: FastAPI):
         SchedulerService.stop()
     except Exception:
         pass
+    if leader_guard is not None:
+        try:
+            await leader_guard.stop()
+        except Exception:
+            pass
     logger.info("👋 DBManager 关闭")
 
 

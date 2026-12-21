@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional
 from datetime import datetime
 
@@ -14,6 +14,22 @@ class WorkflowCreate(BaseModel):
 class WorkflowApprove(BaseModel):
     action: str  # "approve" | "reject"
     comment: Optional[str] = None
+
+
+class WorkflowReconcile(BaseModel):
+    outcome: str            # "succeeded" | "failed"
+    note: str = ""          # 人工核对说明（必填，服务侧校验非空）
+
+
+class WorkflowAttemptInfo(BaseModel):
+    id: int
+    attempt_no: int
+    executor_id: int
+    outcome: str
+    affected_rows: int = 0
+    error_message: Optional[str] = None
+    started_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
 
 
 class WorkflowResponse(BaseModel):
@@ -38,6 +54,9 @@ class WorkflowResponse(BaseModel):
     current_level: Optional[int] = None
     total_levels: Optional[int] = None
     template_id: Optional[int] = None
+    # 审批时内容指纹；老工单为 None（不校验）。attempts 只返回最近 10 条
+    sql_hash: Optional[str] = None
+    attempts: list[WorkflowAttemptInfo] = Field(default_factory=list)
     created_at: Optional[datetime]
     updated_at: Optional[datetime]
 

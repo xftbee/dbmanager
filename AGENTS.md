@@ -12,7 +12,7 @@
 | 技术栈 | Vue 3 + TypeScript + Tailwind CSS v4 / FastAPI + SQLAlchemy 2.0 (async) + MySQL |
 | Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
 | Node | 22.x |
-| 后端 API 路由 | 304 条 /api/v1（39 个 endpoint 模块）+ /metrics + /api/health |
+| 后端 API 路由 | 305 条 /api/v1（39 个 endpoint 模块）+ /metrics + /api/health |
 | Service 服务 | 67 个顶层文件（`services/` 含 metrics 子目录共 99 个 .py） |
 | ORM 模型 | 44 张表（25 个模型文件） |
 | Pydantic Schema | 23 个文件 |
@@ -147,7 +147,7 @@ flowchart TB
     subgraph BE["后端 FastAPI :8000"]
         direction TB
         MAIN["main.py<br/>lifespan: init_db → admin → knowledge → scheduler<br/>middleware: GZip / CORS / Security Headers"]
-        ROUTER["api/v1/router.py<br/>39 模块 · 304 路由"]
+        ROUTER["api/v1/router.py<br/>39 模块 · 305 路由"]
         SVC["services 67 个<br/>+ metrics/ 13 库适配"]
         MODEL["models 25 文件 · 44 表<br/>schemas 23 文件"]
         DB["db/database.py<br/>SQLAlchemy 2.0 async"]
@@ -196,7 +196,7 @@ ASCII 版（含启动流程与横切关注点）：
 │                                                           │
 │  api/v1/router.py (prefix=/api/v1)                        │
 │      │                                                    │
-│  api/v1/endpoints/ (39 模块, 304 路由)                    │
+│  api/v1/endpoints/ (39 模块, 305 路由)                    │
 │      │                                                    │
 │  services/ (67 服务 + metrics/ 指标框架)                  │
 │      │                                                    │
@@ -788,7 +788,8 @@ dbmanager/
 - 高危 SQL 自动识别（DROP / TRUNCATE / DELETE 全表 / ALTER）
 - SQL 规范化检测（去注释/大小写），绕过审批防护
 - 禁止自审批（applicant_id == current_user.id 拒绝）
-- 状态流转：pending → approved → executed / rejected
+- 状态流转：pending → approved → executing → success / failed（执行加固详见 23.6）
+- 执行闭环：CAS 抢单 / `sql_hash` 复核 / 实例级租约 / attempt 留痕 / 超时转 `RESULT_UNKNOWN` 人工核对
 
 ### 7. 数据脱敏
 
@@ -1231,6 +1232,33 @@ MCP 对接（Claude Desktop / Cursor）：
 用例：`tests/playbook_regression.py`（48 项，含步骤校验边界、等待续跑、三种失败策略、
 上下文缺失、干跑、权限收敛、真库端到端）。
 
+#### 23.6 工单执行加固 + 多 worker 调度选主
+
+对应 `docs/WORKFLOW-HARDENING-CHANGE-2026-12-18.md` 的 4.1 / 4.4（4.2 回滚单、4.3 审核快照尚未实施）。
+接口：`POST /workflow/{id}/execute`（新增 409：执行中 / 哈希不一致 / 实例被占）、
+`POST /workflow/{id}/reconcile`（仅 `RESULT_UNKNOWN`）、`GET /workflow/{id}` 增 `sql_hash` 与最近 10 条 `attempts`。
+
+| 项 | 做法 | 为什么 |
+|---|---|---|
+| 抢单 | `UPDATE sql_workflows SET status='EXECUTING' WHERE id=? AND status='APPROVED'`，`rowcount != 1` → 409 | 原先「读状态 → 改状态」两次执行可同时通过，双击/重试就双跑 |
+| 内容指纹 | `sql_hash = sha256(sql \x00 instance_id \x00 database_name)` 建单时落库、执行前复核；不一致直接 `FAILED` + 409 | 审批人批的 SQL 与真正跑的 SQL 必须是同一份；老工单 NULL 不校验也不补造 |
+| 实例租约 | `instance_execution_leases`（`instance_id` 主键一行）+ 单条 `INSERT ... ON DUPLICATE KEY UPDATE` 原子抢占；TTL 30min + 60s 心跳续租；终态按 token 释放 | 同实例两张已批准工单并发跑 DDL 会互相锁表；先 INSERT IGNORE 再 UPDATE 在并发下会 S→X 死锁（1213） |
+| 租约被占 | 状态回退 `APPROVED`，409 带占用工单号/到期时间；未执行任何 SQL | 租约失败发生在执行前，不能让工单卡在 EXECUTING |
+| attempt | 调执行器**之前**落 `workflow_execution_attempts(outcome=running)` 并 commit | 进程被杀时 DB 里必须已有「这次开始了」的记录，否则只能看到 EXECUTING，分不清跑没跑 |
+| 未知态 | 60s 扫描器：running attempt 超过 `EXECUTION_STALE_SECONDS` → attempt `result_unknown` + 工单 `RESULT_UNKNOWN`；**保留租约**、不自动重试 | 未知态只回答「不知道」；自动重放 SQL 可能造成双写 |
+| 人工对账 | `POST /reconcile {outcome, note}`：仅执行人或 admin、说明必填、仅 `RESULT_UNKNOWN`；确认后释放租约 + 写审计；同结论重复调用幂等，不同结论 409 | 核对只改结论标签，不执行 SQL；结果串带「人工核对：」标记供幂等识别 |
+| 非 MySQL | `EXECUTABLE_DB_TYPES` 之外的实例明确 400「暂未开放工单自动执行」+ 留 failed attempt | 原先一律丢给 MySQLExecutor，报的是协议怪错；其余 12 种库目前只开放查询/采集 |
+| 处置收口 | `remediation_service` 的 `SQL_ACTIONS` 不再直接 `_exec_sql` 改状态，改调 `WorkflowService.execute_workflow(record_change=False)`；已 SUCCESS 的工单不再重跑 | 否则 CAS/哈希/租约/attempt 可被「AI 处置动作」整条绕过 |
+| 多 worker 选主 | `scheduler_leases` + `LeaderGuard`：lifespan 只在抢到租约的 worker 启动调度器/评估/升级/剧本/巡检/表空间/工单超时扫描；follower 每 15s 重试；Dockerfile 与 `start_prod.sh` 默认 `--workers 1` | 原来每个 worker 各启一套后台任务 → 告警评估 N 次、升级推进 N 次、同事件通知 N 次；进程内 `max_instances` 只在单进程内有效 |
+
+配置：`EXECUTION_STALE_SECONDS=900` / `EXECUTION_LEASE_TTL_SECONDS=1800` /
+`EXECUTION_LEASE_HEARTBEAT_SECONDS=60` / `EXECUTION_WATCHDOG_INTERVAL_SECONDS=60` /
+`LEADER_LEASE_TTL_SECONDS=60` / `LEADER_RENEW_SECONDS=15`（`LEADER_ELECTION_ENABLED=false` 时退回每 worker 启动）。
+
+用例：`tests/workflow_hardening_regression.py`（101 项：指纹 / 建单落 hash / 正常链路 / 并发单跑 /
+哈希不一致 / 租约被占回退·过期抢占·并发唯一 / 非 MySQL 拒绝 / 超时扫描与对账权限·幂等 /
+老单 NULL / 处置收口 / 选主与 leader 退出后接管）。
+
 ### 24. 巡检专项（Doris / StarRocks / MGR）
 
 | 对象 | 采集口径 | 坑 |
@@ -1292,9 +1320,9 @@ MCP 对接（Claude Desktop / Cursor）：
 ---
 
 ## 数据库表结构
-共 **52 张表**，元数据库 MySQL。建表以 `models/` 为准，启动时 `create_all` 建缺失表、
+共 **55 张表**，元数据库 MySQL。建表以 `models/` 为准，启动时 `create_all` 建缺失表、
 `db/database.py` 的 `_ADD_COLUMNS` 给老库补列（`init_db.sql` 是 2026-05 的历史快照，仅 38 张）。
-按用途分组：身份与权限 6 · 资产与元数据 5 · 查询与审计 4 · 工单 2 · 数据安全 1 ·
+按用途分组：身份与权限 6 · 资产与元数据 5 · 查询与审计 4 · 工单 5 · 数据安全 1 ·
 运维任务 7 · 告警与 SLO 6 · 值班与升级 4 · 剧本编排 3 · AIOps 诊断 7 · 知识库 4 · 指标 2 · ChatOps 1
 （分组视图见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) 第八节）。
 
@@ -1340,6 +1368,9 @@ MCP 对接（Claude Desktop / Cursor）：
 | `sso_providers` | SsoProvider | SSO 配置（LDAP / OIDC，凭据加密，组→角色映射） |
 | `approval_templates` | ApprovalTemplate | 多级审批模板（按环境/权限级别算级数，支持会签） |
 | `workflow_approvals` | WorkflowApproval | 工单各级审批记录 + 计划快照 |
+| `workflow_execution_attempts` | WorkflowExecutionAttempt | 工单执行尝试（running/succeeded/failed/result_unknown，先落库再执行） |
+| `instance_execution_leases` | InstanceExecutionLease | 单实例执行租约（一实例一行；TTL + 心跳，未知态期间保留） |
+| `scheduler_leases` | SchedulerLease | 后台任务选主租约（多 worker 只有一个 leader 跑后台任务） |
 | `sql_audit_rules` | SqlAuditRule | SQL 审核规则（动作 + 作用对象 + 正则/长度上限） |
 | `alert_rule_templates` | AlertRuleTemplate | 按库类型的默认告警规则集（幂等 seed / apply） |
 | `switchover_tasks` | SwitchoverTask | 切换编排任务（MySQL 主从 / MGR / Oracle DG，含回滚门禁） |
@@ -1357,8 +1388,8 @@ MCP 对接（Claude Desktop / Cursor）：
 
 ## API 端点列表
 
-后端共 **304 条 `/api/v1` 路由**（249 个不同路径，39 个模块），另有 `/api/health`、`/metrics` 两个根级端点。
-下表路由数按 `@router.*` 装饰器统计（合计 307 条，含根级端点），与 290 的差额来自同路径多方法合并。
+后端共 **305 条 `/api/v1` 路由**（250 个不同路径，39 个模块），另有 `/api/health`、`/metrics` 两个根级端点。
+下表路由数按 `@router.*` 装饰器统计（合计 308 条，含根级端点），与 305 的差额来自同路径多方法合并。
 
 | 模块 | 前缀 | 路由数 | 说明 |
 |------|------|--------|------|
@@ -1372,7 +1403,7 @@ MCP 对接（Claude Desktop / Cursor）：
 | monitor | `/monitor` | 10 | 概览 / 进程 / 会话 / 慢查询 / 事务 / 锁 / 死锁 / 诊断 / **trend** / **vm-status** |
 | dashboard | `/dashboard` | 3 | 监控大盘聚合数据 |
 | ops | `/ops` | 19 | DDL / 归档 / Binlog / 复制 / 诊断 |
-| workflow | `/workflow` | 8 | 工单提交 / 多级审批 / 执行 / 详情 |
+| workflow | `/workflow` | 9 | 工单提交 / 多级审批 / 执行 / **人工核对未知态** / 详情 |
 | masking | `/masking` | 5 | 规则管理 + 应用脱敏 |
 | tablespace | `/tablespace` | 6 | 表空间分析 / 快照采集 / 增长预测 / 单表历史 / 库表汇总 |
 | lock | `/lock` | 2 | 锁等待链 / 死锁 |
@@ -2433,6 +2464,34 @@ TiDB 8.5 的 `SHOW GLOBAL STATUS LIKE 'Questions'` 返回**空集**而不是报�
 `runs.next_due_at`，`await` 立刻返回，由 10s 一次的扫描器 `scan_once()` 续跑。
 `wait` 和 `verify` 都要走这条路径，`verify` 的续跑里再复查条件（`_resume_waiting`）。
 
+### 64. 并发抢租约不能「INSERT IGNORE 再 UPDATE」——直接死锁 1213
+
+第一版 `acquire_instance_lease`：先 `INSERT IGNORE`（撞唯一键时持 S 锁），没插进去再
+条件 `UPDATE`（要 S→X 升级）。两个请求同时抢同一行实例：互相持有 S 锁又都要 X 锁，
+MySQL 直接回 `1213 Deadlock found`。
+改成单条 `INSERT ... ON DUPLICATE KEY UPDATE`，条件写在每列的 `IF(expires_at <= :now OR workflow_id = :wid, 新值, 旧值)` 里。
+**赋值顺序有讲究**：MySQL 从左到右求值，改过的列后续 `IF` 会读到新值 ——
+- 实例租约：条件里出现 `workflow_id`，所以先改 `lease_token`（不在条件里），`workflow_id` 之后改不会出错；
+- 选主租约（`leader_service._SQL_ACQUIRE`）：条件里出现 `owner_token`，就必须**先**改 `owner_token`，
+  后面的 `IF(owner_token = :owner …)` 才能对自己为真、对别人为假。
+判「是否抢到」不看 rowcount，而是更新后 `SELECT` 回来比对 token/owner。
+
+### 65. 人工对账的幂等标记，写和查必须是同一句话
+
+服务写进 `execution_result` 的是 `执行成功（人工核对：…；操作人 admin）`，而幂等判断最初查的是
+`"[人工核对]"` —— 字面不一致，于是「同结论重复核对」永远进 409 分支，幂等形同虚设，测试直接抓出来。
+教训：凡是靠字符串标记做状态判定的地方，抽成常量或至少让写和查共用同一个片段；否则改文案就坏逻辑。
+
+### 66. 多 worker 下「进程内锁 + 唯一键」兜不住后台任务
+
+`Dockerfile` 原来 `--workers 2`，`start_prod.sh` 按 `CPU核数*2+1` 起 worker；每个 worker 的 lifespan
+都会 `RuleEvaluator.start / EscalationService.start / PlaybookRunner.start / …` 全套注册一遍。
+APScheduler 的 `max_instances=1` 只是**进程内**限制，跨进程无效；唯一键也只保佑少数表 ——
+告警评估会跑 N 遍、升级会被 N 个进程各推一步、同一事件可能通知 N 次。
+做法：`scheduler_leases` 表 + `LeaderGuard` 选主，只有 leader 调 `_start_background_jobs()`；
+follower 定期重试抢，leader 挂了（TTL 60s 过期）follower 接管。部署默认同时改成单 worker 兜底。
+边界写明：租约丢失时不自动停掉已在跑的任务（丢租约通常意味着数据库不可达），日志报错要重启确认。
+
 ---
 
-*最后更新：2026-12-10（处置剧本：状态机续跑 / 失败策略三态 / 干跑预演）*
+*最后更新：2026-12-20（工单执行加固 + 多 worker 选主：CAS / 哈希 / 租约 / attempt / 未知态对账 / leader 租约）*

@@ -41,7 +41,7 @@ async def init_db():
     from models import (user, connection, instance, permission, audit_log, query_favorite,
                         slow_query, knowledge, workflow, masking_rule, alert, ai, change,
                         topology, slo, case, triage, verification, sql_rule, switchover,
-                        access, tablespace, oncall)
+                        access, tablespace, oncall, playbook, lease)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await _apply_light_migrations(conn)
@@ -65,6 +65,8 @@ _ADD_COLUMNS = [
     ("sql_workflows", "total_levels", "INT DEFAULT 0"),
     ("sql_workflows", "template_id", "INT NULL"),
     ("sql_workflows", "env", "VARCHAR(20) NULL"),
+    # 工单执行内容指纹（sha256(sql+实例+库)）：执行前复核，老单 NULL = 不校验
+    ("sql_workflows", "sql_hash", "VARCHAR(64) NULL"),
     # 表级 / 列级授权范围（JSON）。NULL = 库级授权（全表全列），
     # 老数据全是 NULL，语义正好等价于「改造前就有的库级权限」，无需回填。
     ("instance_permissions", "table_scope", "TEXT NULL"),

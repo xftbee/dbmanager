@@ -3,8 +3,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from typing import Optional
 from db.database import get_db
-from schemas.workflow import WorkflowCreate, WorkflowApprove, WorkflowResponse, WorkflowListResponse
-from services.workflow_service import WorkflowService
+from schemas.workflow import (WorkflowCreate, WorkflowApprove, WorkflowReconcile,
+                             WorkflowResponse, WorkflowListResponse,
+                             WorkflowAttemptInfo)
+from services.workflow_service import WorkflowService, WorkflowError
 from services.audit_service import AuditService
 from core.security import get_current_user
 from models.user import User
@@ -211,7 +213,31 @@ async def execute_workflow(
     try:
         wf = await WorkflowService.execute_workflow(db, workflow_id, current_user.id)
         await db.commit()
-        return {"message": "执行完成", "status": wf.status, "result": wf.execution_result}
+        return {"message": "执行完成", "status": wf.status, "result": wf.execution_result,
+                "sql_hash": wf.sql_hash}
+    except WorkflowError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/{workflow_id}/reconcile")
+async def reconcile_workflow(
+    workflow_id: int,
+    body: WorkflowReconcile,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """人工核对 RESULT_UNKNOWN 工单（只改结论，不执行任何 SQL）。
+
+    仅执行人或管理员；随时限执行人与管理员（非管理员且非本单申请人时由服务层 403 拦）。
+    """
+    try:
+        wf = await WorkflowService.reconcile_workflow(
+            db, workflow_id, current_user, body.outcome, body.note)
+        return {"message": "核对完成", "status": wf.status, "result": wf.execution_result}
+    except WorkflowError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -229,7 +255,7 @@ def _get_risk_message(risk_level: str) -> str:
 
 
 async def _build_response(db: AsyncSession, wf: any) -> WorkflowResponse:
-    """构建工单响应，补充用户名"""
+    """构建工单响应，补充用户名、最近执行尝试"""
     applicant_name = None
     approver_name = None
     if wf.applicant_id:
@@ -240,6 +266,22 @@ async def _build_response(db: AsyncSession, wf: any) -> WorkflowResponse:
         r = await db.execute(select(User).where(User.id == wf.approver_id))
         u = r.scalar_one_or_none()
         approver_name = u.username if u else None
+
+    from models.workflow import WorkflowExecutionAttempt
+    attempt_rows = list((await db.execute(
+        select(WorkflowExecutionAttempt)
+        .where(WorkflowExecutionAttempt.workflow_id == wf.id)
+        .order_by(WorkflowExecutionAttempt.attempt_no.desc()).limit(10)
+    )).scalars().all())
+    attempts = [
+        WorkflowAttemptInfo(
+            id=a.id, attempt_no=a.attempt_no, executor_id=a.executor_id,
+            outcome=a.outcome, affected_rows=a.affected_rows or 0,
+            error_message=a.error_message, started_at=a.started_at,
+            finished_at=a.finished_at,
+        )
+        for a in attempt_rows
+    ]
 
     return WorkflowResponse(
         id=wf.id,
@@ -262,6 +304,8 @@ async def _build_response(db: AsyncSession, wf: any) -> WorkflowResponse:
         current_level=getattr(wf, "current_level", None),
         total_levels=getattr(wf, "total_levels", None),
         template_id=getattr(wf, "template_id", None),
+        sql_hash=getattr(wf, "sql_hash", None),
+        attempts=attempts,
         created_at=wf.created_at,
         updated_at=wf.updated_at,
     )

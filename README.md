@@ -1,7 +1,7 @@
 # DBManager — 企业级数据库管理平台
 
 > 类似阿里云 DMS / 华为云 DAS：SQL 开发、数据治理、工单审批、监控告警、AIOps 一体化。
-> 支持 **13 种数据库**，**304 条 API**、**41 条页面路由**，内置数据权限（表 / 列 / 行 / 脱敏）与
+> 支持 **13 种数据库**，**305 条 API**、**41 条页面路由**，内置数据权限（表 / 列 / 行 / 脱敏）与
 > 智能运维闭环（采集 · 告警 · 初诊 · 诊断 · 处置 · 验证 · 沉淀）。
 
 ![License](https://img.shields.io/badge/license-MIT-blue)
@@ -15,8 +15,8 @@
 
 | 维度 | 数值 |
 |---|---|
-| 后端 API | 304 条（249 个路径 / 39 个模块） |
-| ORM 表 | 52 张 |
+| 后端 API | 305 条（250 个路径 / 39 个模块） |
+| ORM 表 | 55 张 |
 | Service | 76 个 |
 | 采集指标 | 167 个 `dbm_*` |
 | 支持数据库 | 13 种 |
@@ -82,7 +82,7 @@
 | 多级审批 | 按环境与权限级别算级数，支持会签，**计划快照**固定审批时的执行内容 |
 | SSO | LDAP / OIDC，组→角色映射，凭据加密存储 |
 | API Token | 脚本 / CI 调用，可限库与有效期，撤销即失效 |
-| 工单 | 提交 → 审批 → 执行，禁止自审批，计划快照防「批的和跑的不一样」 |
+| 工单 | 提交 → 审批 → 执行，禁止自审批，计划快照防「批的和跑的不一样」；执行走 **CAS 抢单 + 内容哈希复核 + 实例租约 + attempt 留痕**，中断超时转 `RESULT_UNKNOWN` 等人工核对（不自动重试） |
 | ChatOps | 飞书 / 企微 / 钉钉回调，`open_id` 白名单，指令：状态 / 告警 / 诊断 / 查 SQL |
 | MCP Server | stdio JSON-RPC 2.0，9 个只读工具，可接 Claude Desktop / Cursor |
 
@@ -131,7 +131,7 @@ flowchart LR
         MCP["MCP / ChatOps<br/>Token 调用"]
     end
 
-    subgraph API["FastAPI :8000 · 304 路由"]
+    subgraph API["FastAPI :8000 · 305 路由"]
         direction TB
         A["数据开发"]
         B["数据治理<br/>权限 / 脱敏 / 审计"]
@@ -139,7 +139,7 @@ flowchart LR
         D["AIOps"]
     end
 
-    subgraph SVC["服务层 · 77 service"]
+    subgraph SVC["服务层 · 79 service"]
         direction TB
         P["DataAccessPolicy"]
         X["db_executor<br/>13 种库"]
@@ -220,7 +220,7 @@ curl -X POST localhost:8000/api/v1/ai/rag/reindex -H "Authorization: Bearer <tok
 
 ```bash
 cd backend && source venv/bin/activate
-python tests/run_all.py              # 31 套件，全量回归
+python tests/run_all.py              # 32 套件，全量回归
 python tests/run_all.py --offline    # 不连外部实例（CI / 无实验环境）
 python tests/scope_http_smoke.py     # 权限链路真实 HTTP 冒烟（需后端已启动）
 ```
@@ -264,11 +264,11 @@ python-oracledb / dmPython · APScheduler · Fernet · Loguru
 
 ```
 dbmanager/
-├── backend/                 # FastAPI（39 路由模块 / 304 路由 / 52 表 / 77 service）
+├── backend/                 # FastAPI（39 路由模块 / 305 路由 / 55 表 / 79 service）
 │   ├── api/v1/              # 路由层
 │   ├── services/            # 业务逻辑（含 metrics/ 指标适配 13 种库）
 │   ├── models/ schemas/     # ORM（23 文件）与序列化契约（23 文件）
-│   ├── tests/               # 31 套回归 + HTTP 冒烟
+│   ├── tests/               # 32 套回归 + HTTP 冒烟
 │   ├── mcp_server.py        # MCP Server（stdio）
 │   └── init_db.sql
 ├── frontend/                # Vue 3（41 条路由 / 29 个 API 模块 / 4 store）

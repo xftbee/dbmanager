@@ -326,6 +326,14 @@ def build_suites(full: bool) -> List[Dict]:
             "timeout": 180,
         },
         {
+            "name": "workflow_hardening",
+            "title": "工单执行加固（CAS 抢单 / 哈希复核 / 实例租约 / 未知态对账 / 调度选主）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "workflow_hardening_regression.py")],
+            "needs": ["mysql"],
+            "timeout": 180,
+        },
+        {
             "name": "maintenance",
             "title": "维护窗口静默（时间边界 / 重复展开 / 级别过滤 / 事后补发 / 风暴父事件）",
             "layer": "L2",

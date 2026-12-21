@@ -226,16 +226,19 @@ class RemediationService:
                 raise RemediationError("SQL 类动作缺少 command 内容")
             cls.validate_sql(sql)
             if not row.workflow_id:
+                from services.workflow_service import compute_sql_hash
+                wf_db = (cls._loads(row.params, {}) or {}).get("database") or "unknown"
                 wf = SqlWorkflow(
                     title=f"[AI处置] {row.title}"[:250],
                     sql_content=sql,
                     sql_type="OTHER",
                     risk_level="HIGH" if row.risk_level in ("high", "critical") else "MEDIUM",
                     instance_id=row.instance_id,
-                    database_name=(cls._loads(row.params, {}) or {}).get("database") or "unknown",
+                    database_name=wf_db,
                     estimated_affected_rows=0,
                     status="PENDING",
                     applicant_id=user.id,
+                    sql_hash=compute_sql_hash(sql, row.instance_id, wf_db),
                 )
                 db.add(wf)
                 await db.flush()
@@ -314,7 +317,7 @@ class RemediationService:
 
         started = datetime.now()
         try:
-            detail = await cls._run(row, inst, password, params, db)
+            detail = await cls._run(row, inst, password, params, db, user)
             row.status = "succeeded"
             row.result = cls._dumps(detail)[:4000]
             row.executed_at = datetime.now()
@@ -367,7 +370,7 @@ class RemediationService:
 
     @classmethod
     async def _run(cls, row: AIRemediationAction, inst: Any, password: Optional[str],
-                   params: Dict[str, Any], db: AsyncSession) -> Dict[str, Any]:
+                   params: Dict[str, Any], db: AsyncSession, user: Any = None) -> Dict[str, Any]:
         action_type = row.action_type
 
         if action_type == "kill_session":
@@ -419,22 +422,28 @@ class RemediationService:
             return {"sql": sql}
 
         if action_type in SQL_ACTIONS:
-            # 双闸门：工单必须已审批
+            # 收口到统一执行入口（CHG-2026-12-18-01 4.1）：
+            # 这里不再直接调执行器改状态 —— 否则 CAS、sql_hash、实例租约、
+            # attempt 留痕全部可被处置动作绕过。
             if not row.workflow_id:
                 raise RemediationError("SQL 类动作缺少关联工单")
             wf = await db.get(SqlWorkflow, row.workflow_id)
-            if not wf or wf.status not in ("APPROVED", "SUCCESS"):
-                raise RemediationError(f"关联工单未审批通过（当前 {getattr(wf, 'status', 'N/A')}）")
-            sql = (row.command or "").strip()
-            cls.validate_sql(sql)
-            database = str(params.get("database") or wf.database_name or "").strip()
-            if database and not re.match(r"^[A-Za-z0-9_$]+$", database):
-                raise RemediationError("database 非法")
-            result = await cls._exec_sql(inst, password, database or "information_schema", sql)
-            wf.status = "SUCCESS"
-            wf.executed_at = datetime.now()
-            wf.execution_result = cls._dumps(result)[:2000]
-            return {"sql": sql, "result": result}
+            if not wf:
+                raise RemediationError("关联工单不存在")
+            if wf.status == "SUCCESS":
+                # 已成功执行过：不再重跑 SQL（旧逻辑会再执行一遍）
+                return {"sql": wf.sql_content, "result": wf.execution_result}
+            if wf.status != "APPROVED":
+                raise RemediationError(f"关联工单未审批通过（当前 {wf.status}）")
+            cls.validate_sql(row.command or "")
+            from services.workflow_service import WorkflowService
+            executor_id = getattr(user, "id", None) or row.approved_by or row.created_by or 1
+            wf = await WorkflowService.execute_workflow(
+                db, wf.id, int(executor_id), record_change=False)
+            if wf.status != "SUCCESS":
+                raise RemediationError(f"工单执行失败：{wf.execution_result}")
+            return {"sql": wf.sql_content, "result": wf.execution_result,
+                    "workflow_id": wf.id}
 
         raise RemediationError(f"不支持的动作类型: {action_type}")
 

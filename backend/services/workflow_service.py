@@ -15,12 +15,20 @@ SQL 前）不能为了判定规则加一次 DB 往返。代价是规则变更最
 `sql_rule_service.TTL_SECONDS`；需要立即生效的调用方用 `evaluate_rules()`。
 """
 
-from typing import Optional, Dict, Any
+import asyncio
+import hashlib
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Optional, Dict, Any, Tuple
 
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func
+from sqlalchemy import delete, func, select, text, update
 
-from models.workflow import SqlWorkflow
+from models.workflow import (
+    InstanceExecutionLease,
+    SqlWorkflow,
+    WorkflowExecutionAttempt,
+)
 from schemas.workflow import WorkflowCreate
 from services import sql_rule_service as rule_engine
 
@@ -80,6 +88,131 @@ def approval_detail(analysis: Dict[str, Any], action: str = "require_approval") 
     }
 
 
+#: 允许工单自动执行的 db_type —— 走 MySQL 协议执行器（含 MySQL 系兼容库）。
+#: 其他库必须显式拒绝：静默丢给 MySQLExecutor 只会连到错误的协议上报个怪错。
+EXECUTABLE_DB_TYPES = {"mysql", "mariadb", "tidb", "oceanbase", "doris", "starrocks"}
+
+ATTEMPT_RUNNING = "running"
+ATTEMPT_SUCCEEDED = "succeeded"
+ATTEMPT_FAILED = "failed"
+ATTEMPT_RESULT_UNKNOWN = "result_unknown"
+
+
+class WorkflowError(ValueError):
+    """带 HTTP 状态码的工单错误（端点据此区分 400/403/404/409）。"""
+
+    def __init__(self, message: str, status_code: int = 400):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def compute_sql_hash(sql_content: str, instance_id: int, database_name: str) -> str:
+    """审批/执行共用的内容指纹：覆盖「内容 + 目标实例 + 目标库」三要素。"""
+    raw = f"{sql_content}\x00{instance_id}\x00{database_name}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+async def acquire_instance_lease(
+    db: AsyncSession, instance_id: int, workflow_id: int, user_id: int,
+    token: str, now: datetime, ttl_seconds: int,
+) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    """原子抢占单实例执行租约。
+
+    返回 (是否拿到, 占用者信息)。
+
+    用单条 `INSERT ... ON DUPLICATE KEY UPDATE` 完成，而不是「INSERT IGNORE 再
+    UPDATE」：后者两个事务同时撞唯一键时会各持 S 锁再申请 X 锁，直接死锁
+    （1213）。赋值顺序有讲究 —— 先改 lease_token 之外、条件里要用的列要在
+    条件求值之后才被改；这里条件只看 expires_at 与 workflow_id，所以
+    lease_token 先改、workflow_id 后改（它变了以后后续 IF 的条件仍用旧判断会错，
+    故每条 IF 都重新写完整条件并在同一表达式里用新值自洽）。
+    简化做法：只让「一条语句更新所有列的条件一致」——先用同一个条件判断，
+    再把四列都按该条件是否成立赋值。
+    """
+    exp = now + timedelta(seconds=int(ttl_seconds))
+    # MySQL 的 ON DUPLICATE KEY UPDATE 从左到右求值，改过的列后续可用新值；
+    # 这里条件里只出现 expires_at / workflow_id，所以先改 lease_token 不会
+    # 影响条件；而 workflow_id 一旦在第二行更新成功，第三行的条件
+    # `workflow_id = :wid` 会变成真（本身就是抢到的那一方），自洽。
+    params = {"iid": instance_id, "tok": token, "wid": workflow_id,
+              "uid": user_id, "now": now, "exp": exp}
+    await db.execute(text(
+        "INSERT INTO instance_execution_leases "
+        "(instance_id, lease_token, workflow_id, owner_user_id, acquired_at, expires_at, updated_at) "
+        "VALUES (:iid, :tok, :wid, :uid, :now, :exp, :now) "
+        "ON DUPLICATE KEY UPDATE "
+        "lease_token = IF(expires_at <= :now OR workflow_id = :wid, :tok, lease_token), "
+        "workflow_id = IF(expires_at <= :now OR workflow_id = :wid, :wid, workflow_id), "
+        "owner_user_id = IF(expires_at <= :now OR workflow_id = :wid, :uid, owner_user_id), "
+        "acquired_at = IF(expires_at <= :now OR workflow_id = :wid, :now, acquired_at), "
+        "expires_at = IF(expires_at <= :now OR workflow_id = :wid, :exp, expires_at), "
+        "updated_at = IF(expires_at <= :now OR workflow_id = :wid, :now, updated_at)"
+    ), params)
+    row = (await db.execute(text(
+        "SELECT lease_token, workflow_id, owner_user_id, expires_at "
+        "FROM instance_execution_leases WHERE instance_id = :iid"
+    ), {"iid": instance_id})).first()
+    if row is None or row[0] != token:
+        holder = ({"workflow_id": row[1], "owner_user_id": row[2], "expires_at": row[3]}
+                  if row else None)
+        return False, holder
+    return True, None
+
+
+async def renew_instance_lease(db: AsyncSession, instance_id: int, token: str,
+                               ttl_seconds: int, now: Optional[datetime] = None) -> bool:
+    """续租：只续自己的租约（token 不符返回 False）。"""
+    now = now or datetime.now()
+    exp = now + timedelta(seconds=int(ttl_seconds))
+    res = await db.execute(
+        update(InstanceExecutionLease)
+        .where(InstanceExecutionLease.instance_id == instance_id,
+               InstanceExecutionLease.lease_token == token)
+        .values(expires_at=exp, updated_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    return (res.rowcount or 0) == 1
+
+
+async def release_instance_lease(db: AsyncSession, instance_id: int, *,
+                                 token: Optional[str] = None,
+                                 workflow_id: Optional[int] = None) -> int:
+    """释放租约。token / workflow_id 至少给一个，保证只能释放自己持有的那一份。"""
+    stmt = delete(InstanceExecutionLease).where(
+        InstanceExecutionLease.instance_id == instance_id)
+    if token is not None:
+        stmt = stmt.where(InstanceExecutionLease.lease_token == token)
+    if workflow_id is not None:
+        stmt = stmt.where(InstanceExecutionLease.workflow_id == workflow_id)
+    res = await db.execute(stmt)
+    return int(res.rowcount or 0)
+
+
+async def _lease_heartbeat(instance_id: int, token: str, interval: float,
+                           ttl_seconds: int, stop: asyncio.Event) -> None:
+    """执行期间的后台续租。用独立 session，避免和主流程共用连接。
+
+    心跳失败只告警不打断执行：SQL 已经在数据库侧跑，此时打断反而失去结果；
+    真丢租约由 TTL 兜底。
+    """
+    from core.logger import logger
+    from db.database import AsyncSessionLocal
+
+    while not stop.is_set():
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=max(1.0, float(interval)))
+            break
+        except asyncio.TimeoutError:
+            pass
+        try:
+            async with AsyncSessionLocal() as s:
+                await renew_instance_lease(s, instance_id, token, ttl_seconds)
+                await s.commit()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("执行租约续期失败（instance=%s token=%s）: %s",
+                           instance_id, token[:8], e)
+
+
 class WorkflowService:
 
     @staticmethod
@@ -122,6 +255,7 @@ class WorkflowService:
             status="PENDING",
             applicant_id=applicant_id,
             env=env,
+            sql_hash=compute_sql_hash(body.sql_content, body.instance_id, body.database_name),
         )
         db.add(wf)
         await db.flush()
@@ -241,67 +375,297 @@ class WorkflowService:
         db: AsyncSession,
         workflow_id: int,
         executor_id: int,
+        record_change: bool = True,
     ) -> SqlWorkflow:
-        """执行已审批通过的工单"""
-        from datetime import datetime, timezone
+        """执行已审批通过的工单（CHG-2026-12-18-01 4.1 执行闭环）。
+
+        时序：状态预检 → 原子 CAS 抢单(APPROVED→EXECUTING) → 复核 sql_hash →
+        抢实例租约 → 落 running attempt 并提交 → 调执行器（后台心跳续租）→
+        终态回写 + 释放租约 + 写变更时间轴。
+
+        不变量：同一张工单只会被一个请求执行；同一实例同一时刻只有一张工单执行；
+        执行前 DB 里已有「这次执行开始了」的记录；失败/未知任一分支都不自动重试。
+        """
+        from core.config import settings
+        from core.logger import logger
+        from models.instance import DbInstance
 
         wf = await WorkflowService.get_workflow(db, workflow_id)
         if not wf:
-            raise ValueError("工单不存在")
+            raise WorkflowError("工单不存在", 404)
+        if wf.status == "EXECUTING":
+            raise WorkflowError("工单正在执行中，请勿重复执行", 409)
         if wf.status != "APPROVED":
-            raise ValueError(f"工单未审批通过，当前状态：{wf.status}")
+            raise WorkflowError(f"工单未审批通过，当前状态：{wf.status}", 400)
 
-        wf.status = "EXECUTING"
-        await db.flush()
-
-        # 获取实例信息
-        from models.instance import DbInstance
-        inst_result = await db.execute(
-            select(DbInstance).where(DbInstance.id == wf.instance_id)
+        now = datetime.now()
+        # ① 原子抢单：只有仍处于 APPROVED 的那一次 UPDATE 能拿到 rowcount=1
+        res = await db.execute(
+            update(SqlWorkflow)
+            .where(SqlWorkflow.id == workflow_id, SqlWorkflow.status == "APPROVED")
+            .values(status="EXECUTING")
+            .execution_options(synchronize_session=False)
         )
-        instance = inst_result.scalar_one_or_none()
-        if not instance:
+        if (res.rowcount or 0) != 1:
+            await db.rollback()
+            raise WorkflowError("工单已被其他请求接管或状态已变更，请刷新后重试", 409)
+
+        # ② 内容指纹复核：内容/实例/库任一与审批时不一致就作废，不执行任何 SQL。
+        #    老工单 sql_hash 为 NULL（2026-12-18 前创建）→ 无基线可比，跳过校验。
+        actual_hash = compute_sql_hash(wf.sql_content, wf.instance_id, wf.database_name)
+        if wf.sql_hash and wf.sql_hash != actual_hash:
+            attempt_no = await WorkflowService._next_attempt_no(db, workflow_id)
+            db.add(WorkflowExecutionAttempt(
+                workflow_id=workflow_id, attempt_no=attempt_no,
+                executor_id=executor_id, sql_hash=actual_hash,
+                started_at=now, finished_at=now, outcome=ATTEMPT_FAILED,
+                error_message="sql_hash 与审批时不一致，已拒绝执行",
+            ))
+            msg = "SQL 内容或目标（实例/库）与审批时不一致，已拒绝执行；请重新提交工单"
+            await db.execute(
+                update(SqlWorkflow)
+                .where(SqlWorkflow.id == workflow_id, SqlWorkflow.status == "EXECUTING")
+                .values(status="FAILED", execution_result=msg)
+                .execution_options(synchronize_session=False)
+            )
+            await db.commit()
+            raise WorkflowError(msg, 409)
+
+        # ③ 实例级执行租约：没拿到就回退工单状态（此刻还没执行任何 SQL）
+        token = uuid.uuid4().hex
+        ttl = int(settings.EXECUTION_LEASE_TTL_SECONDS)
+        acquired, holder = await acquire_instance_lease(
+            db, wf.instance_id, wf.id, executor_id, token, now, ttl)
+        if not acquired:
+            await db.execute(
+                update(SqlWorkflow)
+                .where(SqlWorkflow.id == workflow_id, SqlWorkflow.status == "EXECUTING")
+                .values(status="APPROVED")
+                .execution_options(synchronize_session=False)
+            )
+            await db.commit()
+            holder_wf = holder.get("workflow_id") if holder else "?"
+            holder_exp = holder.get("expires_at") if holder else "?"
+            raise WorkflowError(
+                f"实例 #{wf.instance_id} 正在执行工单 #{holder_wf}（租约到期 {holder_exp}），请稍后重试",
+                409,
+            )
+
+        # ④ 先落 running attempt 并提交 —— 崩溃时 DB 里已有「开始了」的痕迹
+        attempt_no = await WorkflowService._next_attempt_no(db, workflow_id)
+        attempt = WorkflowExecutionAttempt(
+            workflow_id=workflow_id, attempt_no=attempt_no, executor_id=executor_id,
+            sql_hash=actual_hash, started_at=now, outcome=ATTEMPT_RUNNING,
+        )
+        db.add(attempt)
+        await db.commit()
+        await db.refresh(attempt)
+
+        instance = (await db.execute(
+            select(DbInstance).where(DbInstance.id == wf.instance_id)
+        )).scalar_one_or_none()
+
+        def _release():
+            return release_instance_lease(db, wf.instance_id, token=token)
+
+        if instance is None:
             wf.status = "FAILED"
             wf.execution_result = "实例不存在"
-            await db.flush()
-            raise ValueError("实例不存在")
+            attempt.outcome = ATTEMPT_FAILED
+            attempt.finished_at = datetime.now()
+            attempt.error_message = "实例不存在"
+            await _release()
+            await db.commit()
+            raise WorkflowError("实例不存在", 404)
 
-        affected_rows = 0
+        db_type = (getattr(instance, "db_type", None) or "mysql").lower()
+        if db_type not in EXECUTABLE_DB_TYPES:
+            # 其余库只开放查询/采集；静默走 MySQLExecutor 会报出莫名其妙的协议错，
+            # 这里明确拒绝并留下 attempt，便于前端解释「为什么没执行」。
+            msg = (f"实例 #{wf.instance_id}（{db_type}）暂未开放工单自动执行"
+                   f"（当前仅支持 MySQL 兼容协议）")
+            wf.status = "FAILED"
+            wf.execution_result = msg
+            attempt.outcome = ATTEMPT_FAILED
+            attempt.finished_at = datetime.now()
+            attempt.error_message = msg
+            await _release()
+            await db.commit()
+            raise WorkflowError(msg, 400)
+
+        # ⑤ 调执行器（期间后台心跳续租）
+        stop_hb = asyncio.Event()
+        hb_task = asyncio.create_task(_lease_heartbeat(
+            wf.instance_id, token,
+            float(settings.EXECUTION_LEASE_HEARTBEAT_SECONDS), ttl, stop_hb))
         try:
             from services.instance_service import InstanceService
             from services.db_executor import MySQLExecutor
             password = InstanceService.get_decrypted_password(instance)
-            result = await MySQLExecutor.execute_query(instance, password, wf.database_name, wf.sql_content)
-            rows = result.get("affected_rows", 0) or 0
-            affected_rows = rows
+            result = await MySQLExecutor.execute_query(
+                instance, password, wf.database_name, wf.sql_content)
+            affected_rows = int(result.get("affected_rows", 0) or 0)
             wf.status = "SUCCESS"
-            wf.execution_result = f"执行成功，影响行数: {rows}"
+            wf.execution_result = f"执行成功，影响行数: {affected_rows}"
             wf.executed_at = datetime.now(timezone.utc)
-        except Exception as e:
+            attempt.outcome = ATTEMPT_SUCCEEDED
+            attempt.affected_rows = affected_rows
+            attempt.finished_at = datetime.now()
+        except Exception as e:  # noqa: BLE001 - 执行异常落 FAILED，不向上冒成 500
             wf.status = "FAILED"
-            wf.execution_result = f"执行失败: {str(e)}"
-        await db.flush()
+            wf.execution_result = f"执行失败: {str(e)}"[:2000]
+            attempt.outcome = ATTEMPT_FAILED
+            attempt.error_message = str(e)[:2000]
+            attempt.finished_at = datetime.now()
+        finally:
+            stop_hb.set()
+            try:
+                await asyncio.wait_for(hb_task, timeout=2.0)
+            except Exception:  # noqa: BLE001
+                hb_task.cancel()
 
-        # 写入统一变更时间轴（RCA 的事实源之一）。埋点失败不影响工单结果
-        from services.change_service import ChangeService
-        await ChangeService.record_change(
-            source="workflow",
-            title=f"{wf.sql_type} 工单 #{wf.id} {wf.title}",
-            instance_id=wf.instance_id,
-            instance_name=getattr(instance, "name", None),
-            detail={
-                "sql": wf.sql_content,
-                "sql_type": wf.sql_type,
-                "risk_level": wf.risk_level,
-                "status": wf.status,
-                "database": wf.database_name,
-                "affected_rows": affected_rows,
-                "result": wf.execution_result,
-            },
-            trace_id=f"workflow#{wf.id}",
-            operator_id=executor_id,
-        )
+        # ⑥ 终态回写 + 释放租约（同一事务）
+        await _release()
+        await db.commit()
+
+        # ⑦ 写入统一变更时间轴（RCA 的事实源之一）。埋点失败不影响工单结果
+        if record_change:
+            try:
+                from services.change_service import ChangeService
+                await ChangeService.record_change(
+                    source="workflow",
+                    title=f"{wf.sql_type} 工单 #{wf.id} {wf.title}",
+                    instance_id=wf.instance_id,
+                    instance_name=getattr(instance, "name", None),
+                    detail={
+                        "sql": wf.sql_content,
+                        "sql_type": wf.sql_type,
+                        "risk_level": wf.risk_level,
+                        "status": wf.status,
+                        "database": wf.database_name,
+                        "affected_rows": attempt.affected_rows or 0,
+                        "result": wf.execution_result,
+                        "attempt_no": attempt.attempt_no,
+                    },
+                    trace_id=f"workflow#{wf.id}",
+                    operator_id=executor_id,
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"工单 #{wf.id} 写入变更时间轴失败（不影响执行结果）: {e}")
         return wf
+
+    @staticmethod
+    async def _next_attempt_no(db: AsyncSession, workflow_id: int) -> int:
+        cur = (await db.execute(
+            select(func.coalesce(func.max(WorkflowExecutionAttempt.attempt_no), 0))
+            .where(WorkflowExecutionAttempt.workflow_id == workflow_id)
+        )).scalar()
+        return int(cur or 0) + 1
+
+    @staticmethod
+    async def reconcile_workflow(
+        db: AsyncSession, workflow_id: int, user: Any,
+        outcome: str, note: Optional[str] = None,
+    ) -> SqlWorkflow:
+        """人工核对 RESULT_UNKNOWN 工单。
+
+        只改工单结论与 attempt 留痕，**不执行任何 SQL**；仅执行人或管理员；
+        同一结论重复调用幂等返回。
+        """
+        from services.audit_service import AuditService
+
+        wf = await WorkflowService.get_workflow(db, workflow_id)
+        if not wf:
+            raise WorkflowError("工单不存在", 404)
+        if outcome not in ("succeeded", "failed"):
+            raise WorkflowError("outcome 必须是 succeeded 或 failed", 400)
+        target = "SUCCESS" if outcome == "succeeded" else "FAILED"
+
+        if wf.status != "RESULT_UNKNOWN":
+            # 幂等：已经核对为同一结论 → 直接返回；其他状态/不同结论 → 409
+            if wf.status == target and "人工核对：" in (wf.execution_result or ""):
+                return wf
+            raise WorkflowError(
+                f"工单当前状态为 {wf.status}，只有 RESULT_UNKNOWN 需要人工核对", 409)
+
+        attempt = (await db.execute(
+            select(WorkflowExecutionAttempt)
+            .where(WorkflowExecutionAttempt.workflow_id == workflow_id)
+            .order_by(WorkflowExecutionAttempt.attempt_no.desc()).limit(1)
+        )).scalar_one_or_none()
+        if getattr(user, "role", None) != "admin" and (
+                attempt is None or attempt.executor_id != getattr(user, "id", None)):
+            raise WorkflowError("只有执行人或管理员可核对未知态工单", 403)
+        note_text = (note or "").strip()[:500]
+        if not note_text:
+            raise WorkflowError("请填写核对说明（数据库侧实际状态与依据）", 400)
+
+        now = datetime.now()
+        wf.status = target
+        wf.execution_result = (
+            ("执行成功" if outcome == "succeeded" else "执行失败")
+            + f"（人工核对：{note_text}；操作人 {getattr(user, 'username', '')}）"
+        )[:2000]
+        if outcome == "succeeded" and not wf.executed_at:
+            wf.executed_at = datetime.now(timezone.utc)
+        if attempt is not None:
+            attempt.outcome = ATTEMPT_SUCCEEDED if outcome == "succeeded" else ATTEMPT_FAILED
+            attempt.finished_at = attempt.finished_at or now
+            prefix = f"人工核对：{note_text}"
+            attempt.error_message = (
+                prefix + (f"；原记录：{attempt.error_message}" if attempt.error_message else "")
+            )[:2000]
+        # 未知态期间保留的租约，到这里才释放（核对确认数据库侧没有仍在执行的语句）
+        await release_instance_lease(db, wf.instance_id, workflow_id=wf.id)
+        await db.flush()
+        try:
+            await AuditService.log_action(
+                db=db, user_id=getattr(user, "id", 0),
+                username=getattr(user, "username", "") or "",
+                action_type="workflow_reconcile", status="success",
+                database_name=wf.database_name,
+                detail=f"工单 #{wf.id} 人工核对为 {target}：{note_text}",
+            )
+        except Exception:  # noqa: BLE001 - 审计失败不影响核对结论落库
+            pass
+        await db.commit()
+        return wf
+
+    @staticmethod
+    async def scan_stale_executions(session_factory) -> Dict[str, int]:
+        """把超时未收尾的 running attempt 与工单转成 RESULT_UNKNOWN。
+
+        不重试、不重放 SQL；保留实例租约直到人工 reconcile。
+        """
+        from core.config import settings
+
+        now = datetime.now()
+        cutoff = now - timedelta(seconds=int(settings.EXECUTION_STALE_SECONDS))
+        stats = {"scanned": 0, "marked": 0, "skipped": 0}
+        async with session_factory() as db:
+            attempts = list((await db.execute(
+                select(WorkflowExecutionAttempt)
+                .where(WorkflowExecutionAttempt.outcome == ATTEMPT_RUNNING,
+                       WorkflowExecutionAttempt.started_at <= cutoff)
+                .order_by(WorkflowExecutionAttempt.id).limit(200)
+            )).scalars().all())
+            stats["scanned"] = len(attempts)
+            for a in attempts:
+                a.outcome = ATTEMPT_RESULT_UNKNOWN
+                a.finished_at = now
+                a.error_message = (a.error_message or "执行超时未收尾，扫描器判定结果未知")[:2000]
+                wf = await db.get(SqlWorkflow, a.workflow_id)
+                if wf is not None and wf.status == "EXECUTING":
+                    wf.status = "RESULT_UNKNOWN"
+                    wf.execution_result = (
+                        f"执行中断或超时未回写结果（attempt #{a.attempt_no}）；"
+                        "请人工核对数据库侧实际状态后再确认，系统不会自动重试"
+                    )[:2000]
+                    stats["marked"] += 1
+                else:
+                    stats["skipped"] += 1
+            await db.commit()
+        return stats
 
     @staticmethod
     def analyze_sql(sql: str, db_type: Optional[str] = None,
