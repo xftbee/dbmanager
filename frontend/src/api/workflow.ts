@@ -27,6 +27,13 @@ export const workflowApi = {
   // 执行工单
   execute: (id: number) => http.post(`/workflow/${id}/execute`),
 
+  /** 为已成功的变更单申请回滚（生成回滚工单，仍需走审批） */
+  rollback: (id: number) => http.post(`/workflow/${id}/rollback`),
+
+  /** 人工核对 RESULT_UNKNOWN 工单 */
+  reconcile: (id: number, data: { outcome: 'succeeded' | 'failed'; note: string }) =>
+    http.post(`/workflow/${id}/reconcile`, data),
+
   /** 审批链（按级聚合的审批人与结论） */
   chain: (id: number) => http.get(`/workflow/${id}/chain`),
 

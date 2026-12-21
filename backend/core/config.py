@@ -149,6 +149,11 @@ class Settings(BaseSettings):
     EXECUTION_WATCHDOG_ENABLED: bool = True
     EXECUTION_WATCHDOG_INTERVAL_SECONDS: int = 60
 
+    # 工单回滚预案（CHG-2026-12-18-01 4.2）
+    # 反向语句上限：超过就不再自动生成（标 unavailable），避免一条大 UPDATE 生成
+    # 上万条回滚语句拖垮规则评估与审批页
+    ROLLBACK_MAX_STATEMENTS: int = 500
+
     # 后台任务选主（多 worker 下只让一个进程注册调度器/评估器/升级/巡检等）
     # 关闭后每个 worker 都会启动后台任务 —— 只在明确单 worker 部署时关闭
     LEADER_ELECTION_ENABLED: bool = True

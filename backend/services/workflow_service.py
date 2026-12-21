@@ -28,6 +28,7 @@ from models.workflow import (
     InstanceExecutionLease,
     SqlWorkflow,
     WorkflowExecutionAttempt,
+    WorkflowRollbackPlan,
 )
 from schemas.workflow import WorkflowCreate
 from services import sql_rule_service as rule_engine
@@ -398,6 +399,18 @@ class WorkflowService:
         if wf.status != "APPROVED":
             raise WorkflowError(f"工单未审批通过，当前状态：{wf.status}", 400)
 
+        # 回滚单：原单必须仍处于 SUCCESS（没被别的回滚单翻转）。放在 CAS 之前，
+        # 否则两张都批过的回滚单会依次执行，把原变更「回滚两次」。
+        is_rollback = (getattr(wf, "kind", None) or "change") == "rollback"
+        if is_rollback:
+            orig = await db.get(SqlWorkflow, wf.parent_id) if wf.parent_id else None
+            if orig is None:
+                raise WorkflowError("回滚单对应的原工单不存在，无法执行", 409)
+            if orig.status != "SUCCESS":
+                raise WorkflowError(
+                    f"原工单 #{orig.id} 当前状态为 {orig.status}，只有成功执行的原工单可以被回滚",
+                    409)
+
         now = datetime.now()
         # ① 原子抢单：只有仍处于 APPROVED 的那一次 UPDATE 能拿到 rowcount=1
         res = await db.execute(
@@ -498,10 +511,22 @@ class WorkflowService:
         hb_task = asyncio.create_task(_lease_heartbeat(
             wf.instance_id, token,
             float(settings.EXECUTION_LEASE_HEARTBEAT_SECONDS), ttl, stop_hb))
+        # 回滚预案证据只对变更单做；回滚单自身不建预案（避免无限递归）
+        gen_plan = not is_rollback
+        capture: Optional[Dict[str, Any]] = None
+        plan_data: Optional[Dict[str, Any]] = None
         try:
             from services.instance_service import InstanceService
             from services.db_executor import MySQLExecutor
             password = InstanceService.get_decrypted_password(instance)
+            if gen_plan:
+                try:
+                    from services import rollback_service
+                    capture = await rollback_service.capture_before(
+                        instance, password, wf.database_name or "", wf.sql_content)
+                except Exception as e:  # noqa: BLE001 - 证据采集失败不影响执行
+                    capture = None
+                    logger.warning(f"工单 #{wf.id} 回滚证据采集失败（不影响执行）: {e}")
             result = await MySQLExecutor.execute_query(
                 instance, password, wf.database_name, wf.sql_content)
             affected_rows = int(result.get("affected_rows", 0) or 0)
@@ -511,6 +536,20 @@ class WorkflowService:
             attempt.outcome = ATTEMPT_SUCCEEDED
             attempt.affected_rows = affected_rows
             attempt.finished_at = datetime.now()
+            if gen_plan:
+                # 独立 try：预案生成抛异常绝不能把已成功的执行改成 FAILED
+                try:
+                    from services import rollback_service
+                    plan_data = await rollback_service.build_plan(
+                        instance, password, wf.database_name or "", capture,
+                        affected_rows=affected_rows)
+                except Exception as e:  # noqa: BLE001
+                    plan_data = {
+                        "state": "unavailable",
+                        "reason": f"生成回滚预案时异常：{e}"[:250],
+                        "sql_content": None, "sql_hash": None, "evidence": {},
+                    }
+                    logger.warning(f"工单 #{wf.id} 生成回滚预案失败（不影响执行）: {e}")
         except Exception as e:  # noqa: BLE001 - 执行异常落 FAILED，不向上冒成 500
             wf.status = "FAILED"
             wf.execution_result = f"执行失败: {str(e)}"[:2000]
@@ -524,7 +563,11 @@ class WorkflowService:
             except Exception:  # noqa: BLE001
                 hb_task.cancel()
 
-        # ⑥ 终态回写 + 释放租约（同一事务）
+        # ⑥ 终态回写 + 回滚预案 + 回滚收口 + 释放租约（同一事务）
+        if plan_data is not None and wf.status == "SUCCESS":
+            await WorkflowService._save_rollback_plan(db, wf, plan_data)
+        if wf.status == "SUCCESS" and is_rollback:
+            await WorkflowService._consume_rollback(db, wf)
         await _release()
         await db.commit()
 
@@ -552,6 +595,137 @@ class WorkflowService:
                 )
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"工单 #{wf.id} 写入变更时间轴失败（不影响执行结果）: {e}")
+        return wf
+
+    @staticmethod
+    async def _save_rollback_plan(db: AsyncSession, wf: SqlWorkflow,
+                                  data: Dict[str, Any]) -> None:
+        """写入/覆盖原工单的回滚预案。evidence 落 JSON 文本（TEXT 列，超长截断）。"""
+        import json
+
+        plan = (await db.execute(
+            select(WorkflowRollbackPlan).where(WorkflowRollbackPlan.workflow_id == wf.id)
+        )).scalar_one_or_none()
+        if plan is None:
+            plan = WorkflowRollbackPlan(workflow_id=wf.id)
+            db.add(plan)
+        plan.state = data.get("state") or "unavailable"
+        plan.reason = (data.get("reason") or None)
+        plan.sql_content = data.get("sql_content")
+        plan.sql_hash = data.get("sql_hash")
+        ev = data.get("evidence")
+        try:
+            raw = json.dumps(ev, ensure_ascii=False, default=str) if ev is not None else None
+        except Exception:  # noqa: BLE001
+            raw = None
+        plan.evidence = raw[:60000] if raw else None
+        await db.flush()
+
+    @staticmethod
+    async def _consume_rollback(db: AsyncSession, wf: SqlWorkflow) -> None:
+        """回滚单执行成功：原单置 ROLLED_BACK 并指向本单，预案置 consumed。"""
+        if not wf.parent_id:
+            return
+        orig = await db.get(SqlWorkflow, wf.parent_id)
+        if orig is None:
+            return
+        if orig.status == "SUCCESS":
+            orig.status = "ROLLED_BACK"
+            orig.rollback_workflow_id = wf.id
+        plan = (await db.execute(
+            select(WorkflowRollbackPlan).where(WorkflowRollbackPlan.workflow_id == orig.id)
+        )).scalar_one_or_none()
+        if plan is not None:
+            plan.state = "consumed"
+            plan.consumed_by_workflow_id = wf.id
+        await db.flush()
+
+    @staticmethod
+    async def create_rollback_workflow(
+        db: AsyncSession, workflow_id: int, applicant_id: int,
+    ) -> SqlWorkflow:
+        """为已成功执行的变更单创建回滚工单（CHG-2026-12-18-01 4.2）。
+
+        回滚单本身走完整审批链（环境取原单、风险按反向 SQL 重新评估），
+        不允许绕过审批直接执行。规则判定为 block 时按「回滚特例」放行并标
+        `rollback_override`，风险级至少按 HIGH 起算，由审批人兜底。
+        """
+        from core.logger import logger
+        from models.instance import DbInstance
+        from services import approval_service, sql_rule_service
+
+        orig = await WorkflowService.get_workflow(db, workflow_id)
+        if not orig:
+            raise WorkflowError("工单不存在", 404)
+        if (getattr(orig, "kind", None) or "change") == "rollback":
+            raise WorkflowError("回滚单不能再生成回滚单", 400)
+        if orig.status == "ROLLED_BACK":
+            raise WorkflowError("该工单已被回滚，不能再次生成回滚单", 409)
+        if orig.status != "SUCCESS":
+            raise WorkflowError(
+                f"只有执行成功（SUCCESS）的工单可以回滚，当前状态：{orig.status}", 409)
+
+        plan = (await db.execute(
+            select(WorkflowRollbackPlan).where(WorkflowRollbackPlan.workflow_id == orig.id)
+        )).scalar_one_or_none()
+        if plan is None or plan.state != "available" or not (plan.sql_content or "").strip():
+            reason = getattr(plan, "reason", None) or "没有可用的回滚预案"
+            raise WorkflowError(f"该工单无可用的回滚预案：{reason}", 409)
+
+        inflight = (await db.execute(
+            select(func.count()).select_from(SqlWorkflow).where(
+                SqlWorkflow.kind == "rollback",
+                SqlWorkflow.parent_id == orig.id,
+                SqlWorkflow.status.in_(["PENDING", "APPROVED", "EXECUTING"]),
+            )
+        )).scalar()
+        if inflight:
+            raise WorkflowError(
+                f"原工单 #{orig.id} 已有 {inflight} 张在途回滚单，请先处理完再提交", 409)
+
+        db_type = None
+        try:
+            inst = await db.get(DbInstance, orig.instance_id)
+            db_type = getattr(inst, "db_type", None)
+        except Exception:  # noqa: BLE001 - 取不到库类型时退化为不限库类型
+            db_type = None
+
+        analysis = await evaluate_rules(
+            db, plan.sql_content, db_type=db_type, instance_id=orig.instance_id)
+        blocked = analysis.get("action") == "block"
+        risk = analysis.get("risk_level") or "HIGH"
+        if blocked:
+            # 回滚语句常是 DROP INDEX / DROP COLUMN 这类会被判 block 的语句：
+            # 事故恢复优先，但必须让审批人看到这是特例放行，风险不低。
+            rank = sql_rule_service.SEVERITY_RANK
+            if rank.get(risk, 0) < rank.get("HIGH", 2):
+                risk = "HIGH"
+
+        wf = SqlWorkflow(
+            title=(f"回滚工单：{orig.title}")[:255],
+            sql_content=plan.sql_content,
+            sql_type=analysis.get("sql_type") or "OTHER",
+            risk_level=risk,
+            instance_id=orig.instance_id,
+            database_name=orig.database_name,
+            estimated_affected_rows=0,
+            status="PENDING",
+            applicant_id=applicant_id,
+            env=getattr(orig, "env", None),
+            sql_hash=compute_sql_hash(
+                plan.sql_content, orig.instance_id, orig.database_name),
+            kind="rollback",
+            parent_id=orig.id,
+            rollback_override=blocked,
+        )
+        db.add(wf)
+        await db.flush()
+
+        try:
+            await approval_service.build_approval_plan(
+                db, wf, env=getattr(orig, "env", None), risk=risk)
+        except Exception as e:  # pragma: no cover
+            logger.warning(f"回滚工单 #{wf.id} 审批链生成失败，需人工介入：{e}")
         return wf
 
     @staticmethod

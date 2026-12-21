@@ -15,6 +15,8 @@ H. 超时扫描 + 人工对账：转 RESULT_UNKNOWN、保留租约；对账权�
 I. 老工单（sql_hash=NULL）兼容：跳过哈希校验仍可执行
 J. 处置动作 SQL_ACTIONS 收口：走统一执行入口（有 attempt、不再直接调执行器）
 K. 多 worker 选主：抢/续/抢过期租约/释放；双 LeaderGuard 只有一个成为 leader
+L. 回滚预案与回滚单（4.2）：解析口径 / 反向语句逆序·转义·排除生成列 /
+   DDL 与 DML 真库端到端 / 回滚单走审批 / 幂等消费与 409 面 / block override
 
 测试数据统一 `__wh_` 前缀，跑完自清理（含 lease 与 attempt；审计日志保留不删）。
 
@@ -52,6 +54,7 @@ from models.lease import SchedulerLease  # noqa: E402
 from models.user import User  # noqa: E402
 from models.workflow import (  # noqa: E402
     InstanceExecutionLease, SqlWorkflow, WorkflowExecutionAttempt,
+    WorkflowRollbackPlan,
 )
 from services import leader_service as leader  # noqa: E402
 from services import workflow_service as wf_svc  # noqa: E402
@@ -59,6 +62,7 @@ from services.db_executor import MySQLExecutor  # noqa: E402
 from services.remediation_service import RemediationService  # noqa: E402
 
 TAG = "__wh_"
+RB_DB = "__wh_rb__"
 PASS, FAIL = [], []
 ADMIN = None          # type: User
 INST_MYSQL = None     # type: DbInstance
@@ -108,10 +112,19 @@ class _PatchExecutor:
 async def _cleanup() -> None:
     async with AsyncSessionLocal() as db:
         wf_ids = [r[0] for r in (await db.execute(
-            select(SqlWorkflow.id).where(SqlWorkflow.title.like(TAG + "%")))).all()]
+            select(SqlWorkflow.id).where(
+                SqlWorkflow.title.like(TAG + "%")
+                | SqlWorkflow.title.like("回滚工单：" + TAG + "%")))).all()]
+        if wf_ids:
+            # 回滚单的子单也一并处理（防上次异常退出残留）
+            child_ids = [r[0] for r in (await db.execute(
+                select(SqlWorkflow.id).where(SqlWorkflow.parent_id.in_(wf_ids)))).all()]
+            wf_ids = list(set(wf_ids + child_ids))
         inst_ids = [r[0] for r in (await db.execute(
             select(DbInstance.id).where(DbInstance.name.like(TAG + "%")))).all()]
         if wf_ids:
+            await db.execute(delete(WorkflowRollbackPlan).where(
+                WorkflowRollbackPlan.workflow_id.in_(wf_ids)))
             await db.execute(delete(WorkflowExecutionAttempt).where(
                 WorkflowExecutionAttempt.workflow_id.in_(wf_ids)))
             await db.execute(delete(WorkflowApproval).where(
@@ -126,6 +139,24 @@ async def _cleanup() -> None:
         await db.execute(delete(SchedulerLease).where(
             SchedulerLease.name == leader.LEASE_NAME))
         await db.commit()
+    try:
+        await _rb_sql(f"DROP DATABASE IF EXISTS {RB_DB}")
+    except Exception:  # noqa: BLE001 - 清理失败不阻断
+        pass
+
+
+async def _rb_sql(query: str, args=None):
+    """直连本机 MySQL 执行测试辅助语句（建/删临时库与表）。"""
+    import aiomysql
+    conn = await aiomysql.connect(
+        host="127.0.0.1", port=3306, user="root", password="",
+        connect_timeout=8, charset="utf8mb4", autocommit=True)
+    try:
+        async with conn.cursor() as cur:
+            await cur.execute(query, args)
+            return await cur.fetchall()
+    finally:
+        conn.close()
 
 
 async def _mk_inst(db, name: str, db_type: str) -> DbInstance:
@@ -594,6 +625,247 @@ async def test_leader_election():
         await gb.stop()
 
 
+# ── L. 回滚预案与回滚单（4.2）─────────────────────────────────────────────
+
+def test_rollback_parse():
+    from services import rollback_service as rb
+
+    def mode(sql, db="d"):
+        return rb.parse_plan(sql, db)
+
+    p = mode("UPDATE t SET a = 1 WHERE id = 2")
+    eq("单表 UPDATE 识别为 dml", (p["mode"], p["tables"]), ("dml", ["t"]))
+    p = mode("DELETE FROM `t` WHERE id=1 AND note='a;b'")
+    eq("带分号字面量的 DELETE 仍为单表 dml", (p["mode"], p["tables"]), ("dml", ["t"]))
+    p = mode("INSERT INTO db.t (id) VALUES (1)", db="db")
+    eq("同库限定名可识别", (p["mode"], p["tables"]), ("dml", ["t"]))
+    p = mode("UPDATE other.t SET a=1", db="db")
+    eq("跨库引用拒绝", p["mode"], "unsupported")
+    check("跨库拒绝带原因", "跨库" in (p["reason"] or ""), p["reason"])
+    p = mode("UPDATE a JOIN b ON a.id=b.id SET a.x=1")
+    eq("多表 UPDATE 拒绝", p["mode"], "unsupported")
+    p = mode("UPDATE a SET x=1; ALTER TABLE a ADD c INT")
+    eq("DDL+DML 混合拒绝", p["mode"], "unsupported")
+    p = mode("ALTER TABLE t ADD COLUMN x INT")
+    eq("ALTER 识别为 ddl", (p["mode"], p["tables"]), ("ddl", ["t"]))
+    p = mode("CREATE UNIQUE INDEX ix ON t (x)")
+    eq("CREATE INDEX 识别为 ddl", (p["mode"], p["tables"]), ("ddl", ["t"]))
+    p = mode("DROP INDEX ix ON t")
+    eq("DROP INDEX 识别为 ddl", (p["mode"], p["tables"]), ("ddl", ["t"]))
+    p = mode("CREATE TABLE t2 (id INT PRIMARY KEY)")
+    check("CREATE TABLE 可回滚但带警示", p["mode"] == "ddl" and bool(p["warnings"]), p)
+    for sql, kw in [
+        ("DROP TABLE t", "无法通过回滚"),
+        ("TRUNCATE TABLE t", "无法通过回滚"),
+        ("RENAME TABLE a TO b", "不做自动回滚"),
+        ("ALTER TABLE a RENAME TO b", "不做自动回滚"),
+        ("CREATE VIEW v AS SELECT 1", "不支持的 DDL"),
+        ("SELECT 1", "仅包含查询"),
+    ]:
+        p = mode(sql)
+        check(f"拒绝/不可用：{sql[:24]}", p["mode"] == "unsupported" and kw in (p["reason"] or ""),
+              p.get("reason"))
+    p = mode("-- 注释\nDELETE FROM t WHERE id=1")
+    eq("注释不影响识别", (p["mode"], p["tables"]), ("dml", ["t"]))
+
+    # 反向语句生成：逆序、生成列排除、NULL/引号转义
+    cols = [{"name": "id", "generated": False},
+            {"name": "name", "generated": False},
+            {"name": "g", "generated": True}]
+    pks = {"t": ["id"]}
+    events = [
+        {"action": "insert", "table": "t", "values": {"id": 1, "name": "a'b", "g": 2}},
+        {"action": "update", "table": "t",
+         "before": {"id": 1, "name": "a'b", "g": 2},
+         "after": {"id": 1, "name": None, "g": 2}},
+        {"action": "delete", "table": "t", "values": {"id": 1, "name": None, "g": 2}},
+    ]
+    sql, err = rb._reverse_statements(events, {"t": cols}, pks)
+    eq("反向语句生成无错误", err, None)
+    lines = (sql or "").splitlines()
+    eq("生成 3 条反向语句", len(lines), 3)
+    check("逆序：先恢复被删行（INSERT）", lines and lines[0].startswith("INSERT INTO `t`"),
+          lines[0] if lines else None)
+    check("UPDATE 排除生成列", lines and "`g`" not in lines[1] and "'a''b'" in lines[1],
+          lines[1] if len(lines) > 1 else None)
+    check("最后撤销插入（DELETE）", len(lines) > 2 and lines[2].startswith("DELETE FROM `t`"),
+          lines[2] if len(lines) > 2 else None)
+
+    sql2, err2 = rb._reverse_statements(
+        [{"action": "insert", "table": "t", "values": {"id": 1, "name": "x"}}],
+        {"t": [{"name": "id", "generated": False}, {"name": "name", "generated": False}]},
+        {"t": []})
+    check("无主键不生成反向语句", sql2 is None and "主键" in (err2 or ""), err2)
+
+
+async def _plan_of(wf_id: int):
+    r = await CLIENT.get(f"/api/v1/workflow/{wf_id}", headers=AUTH)
+    return (r.json() or {}).get("rollback_plan")
+
+
+async def _force_status(wf_id: int, status: str):
+    async with AsyncSessionLocal() as db:
+        await db.execute(text("UPDATE sql_workflows SET status=:s WHERE id=:i"),
+                         {"s": status, "i": wf_id})
+        await db.commit()
+
+
+async def test_rollback_e2e():
+    await _rb_sql(f"DROP DATABASE IF EXISTS {RB_DB}")
+    await _rb_sql(f"CREATE DATABASE {RB_DB}")
+    await _rb_sql(f"CREATE TABLE {RB_DB}.t_ddl (id INT PRIMARY KEY, name VARCHAR(20))")
+    await _rb_sql(
+        f"CREATE TABLE {RB_DB}.t_dml (id INT PRIMARY KEY, name VARCHAR(20), "
+        "g INT GENERATED ALWAYS AS (id * 2) STORED)")
+    await _rb_sql(f"INSERT INTO {RB_DB}.t_dml (id, name) VALUES (1, 'before')")
+
+    async def _cols(table):
+        rows = await _rb_sql(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA=%s AND TABLE_NAME=%s", (RB_DB, table))
+        return [r[0] for r in rows]
+
+    # ── DDL：执行后生成反向 DROP COLUMN ──
+    wf_ddl = await _mk_wf(
+        INST_MYSQL, sql="ALTER TABLE t_ddl ADD COLUMN note VARCHAR(20) NULL",
+        database=RB_DB, title=f"{TAG}ddl")
+    r = await CLIENT.post(f"/api/v1/workflow/{wf_ddl}/execute", headers=AUTH)
+    eq("DDL 工单真实执行成功", r.status_code, 200)
+    plan = await _plan_of(wf_ddl)
+    check("DDL 预案 available", bool(plan) and plan.get("state") == "available", plan)
+    check("DDL 反向语句为 DROP COLUMN",
+          "DROP COLUMN `note`" in ((plan or {}).get("sql_content") or ""),
+          (plan or {}).get("sql_content"))
+    eq("DDL 证据 mode=ddl", ((plan or {}).get("evidence") or {}).get("mode"), "ddl")
+    check("DDL 已生效", "note" in await _cols("t_ddl"), await _cols("t_ddl"))
+
+    pending_id = await _mk_wf(INST_MYSQL, status="PENDING", database=RB_DB,
+                              title=f"{TAG}pending")
+    rp = await CLIENT.post(f"/api/v1/workflow/{pending_id}/rollback", headers=AUTH)
+    eq("非 SUCCESS 工单申请回滚 409", rp.status_code, 409)
+
+    rp = await CLIENT.post(f"/api/v1/workflow/{wf_ddl}/rollback", headers=AUTH)
+    eq("DDL 工单申请回滚 201", rp.status_code, 201)
+    rb_wf = rp.json() if rp.status_code == 201 else {}
+    eq("回滚单 kind=rollback", rb_wf.get("kind"), "rollback")
+    eq("回滚单 parent_id 指向原单", rb_wf.get("parent_id"), wf_ddl)
+    eq("回滚单 SQL 即预案 SQL", rb_wf.get("sql_content"), (plan or {}).get("sql_content"))
+    eq("回滚单状态 PENDING", rb_wf.get("status"), "PENDING")
+    eq("回滚单 sql_hash", rb_wf.get("sql_hash"),
+       wf_svc.compute_sql_hash((plan or {}).get("sql_content") or "", INST_MYSQL.id, RB_DB))
+    eq("回滚单不自建预案", rb_wf.get("rollback_plan"), None)
+
+    rp2 = await CLIENT.post(f"/api/v1/workflow/{wf_ddl}/rollback", headers=AUTH)
+    eq("已有在途回滚单时再申请 409", rp2.status_code, 409)
+    rp_bad = await CLIENT.post(f"/api/v1/workflow/{rb_wf.get('id', 0)}/rollback", headers=AUTH)
+    check("回滚单不能再申请回滚", rp_bad.status_code in (400, 409), rp_bad.status_code)
+
+    if rb_wf.get("id"):
+        await _force_status(rb_wf["id"], "APPROVED")
+        rr = await CLIENT.post(f"/api/v1/workflow/{rb_wf['id']}/execute", headers=AUTH)
+        eq("回滚单执行成功", rr.status_code, 200)
+        check("回滚后新增列已删除", "note" not in await _cols("t_ddl"), await _cols("t_ddl"))
+        orig = await _load_wf(wf_ddl)
+        eq("原单变 ROLLED_BACK", orig.status, "ROLLED_BACK")
+        eq("原单记录回滚单号", orig.rollback_workflow_id, rb_wf["id"])
+        plan_after = await _plan_of(wf_ddl)
+        eq("预案置 consumed", (plan_after or {}).get("state"), "consumed")
+        eq("预案记录消费方", (plan_after or {}).get("consumed_by_workflow_id"), rb_wf["id"])
+        eq("回滚单自身不生成预案", await _plan_of(rb_wf["id"]), None)
+    rp3 = await CLIENT.post(f"/api/v1/workflow/{wf_ddl}/rollback", headers=AUTH)
+    eq("已回滚工单再申请 409", rp3.status_code, 409)
+
+    # ── DML：binlog 反向恢复旧值 ──
+    wf_dml = await _mk_wf(
+        INST_MYSQL, sql="UPDATE t_dml SET name = 'after' WHERE id = 1",
+        database=RB_DB, title=f"{TAG}dml")
+    r = await CLIENT.post(f"/api/v1/workflow/{wf_dml}/execute", headers=AUTH)
+    eq("DML 工单真实执行成功", r.status_code, 200)
+    plan = await _plan_of(wf_dml)
+    check("DML 预案 available", bool(plan) and plan.get("state") == "available", plan)
+    sqlc = (plan or {}).get("sql_content") or ""
+    check("DML 反向语句恢复旧值", "'before'" in sqlc and "`name`" in sqlc, sqlc)
+    check("生成列不出现在反向语句", "`g`" not in sqlc, sqlc)
+    eq("DML 证据 mode=dml", ((plan or {}).get("evidence") or {}).get("mode"), "dml")
+    eq("DML 证据 event_count=1", ((plan or {}).get("evidence") or {}).get("event_count"), 1)
+    eq("DML 证据 affected_rows=1",
+       ((plan or {}).get("evidence") or {}).get("affected_rows"), 1)
+    rows = await _rb_sql(f"SELECT name FROM {RB_DB}.t_dml WHERE id=1")
+    eq("DML 已生效", rows[0][0], "after")
+
+    rp = await CLIENT.post(f"/api/v1/workflow/{wf_dml}/rollback", headers=AUTH)
+    eq("DML 工单申请回滚 201", rp.status_code, 201)
+    rb2 = rp.json() if rp.status_code == 201 else {}
+    if rb2.get("id"):
+        await _force_status(rb2["id"], "APPROVED")
+        rr = await CLIENT.post(f"/api/v1/workflow/{rb2['id']}/execute", headers=AUTH)
+        eq("DML 回滚单执行成功", rr.status_code, 200)
+        rows = await _rb_sql(f"SELECT name FROM {RB_DB}.t_dml WHERE id=1")
+        eq("回滚后数据恢复 before", rows[0][0], "before")
+        eq("DML 原单变 ROLLED_BACK", (await _load_wf(wf_dml)).status, "ROLLED_BACK")
+
+    # ── 查询工单：预案不可用且带原因 ──
+    wf_sel = await _mk_wf(INST_MYSQL, sql="SELECT 1", database=RB_DB, title=f"{TAG}sel")
+    async with _PatchExecutor({"affected_rows": 0}):
+        r = await CLIENT.post(f"/api/v1/workflow/{wf_sel}/execute", headers=AUTH)
+    eq("查询工单执行成功", r.status_code, 200)
+    plan = await _plan_of(wf_sel)
+    check("查询工单预案 unavailable", bool(plan) and plan.get("state") == "unavailable", plan)
+    check("不可用预案带原因", bool((plan or {}).get("reason")), (plan or {}).get("reason"))
+    rp = await CLIENT.post(f"/api/v1/workflow/{wf_sel}/rollback", headers=AUTH)
+    eq("无可用预案申请回滚 409", rp.status_code, 409)
+
+    # ── 回滚单执行前原单被翻转 → 409（防止回滚两次）──
+    await _rb_sql(f"UPDATE {RB_DB}.t_dml SET name='x2' WHERE id=1")
+    wf_x = await _mk_wf(INST_MYSQL, sql="UPDATE t_dml SET name = 'x3' WHERE id = 1",
+                        database=RB_DB, title=f"{TAG}x")
+    r = await CLIENT.post(f"/api/v1/workflow/{wf_x}/execute", headers=AUTH)
+    eq("x 工单执行成功", r.status_code, 200)
+    rp = await CLIENT.post(f"/api/v1/workflow/{wf_x}/rollback", headers=AUTH)
+    eq("x 工单申请回滚 201", rp.status_code, 201)
+    rb_x = rp.json() if rp.status_code == 201 else {}
+    if rb_x.get("id"):
+        await _force_status(rb_x["id"], "APPROVED")
+        await _force_status(wf_x, "ROLLED_BACK")
+        async with _PatchExecutor() as ex:
+            rr = await CLIENT.post(f"/api/v1/workflow/{rb_x['id']}/execute", headers=AUTH)
+        eq("原单非 SUCCESS 时执行回滚单 409", rr.status_code, 409)
+        eq("回滚单被拒未执行 SQL", ex.calls, 0)
+        eq("回滚单被拒后仍 APPROVED", (await _load_wf(rb_x["id"])).status, "APPROVED")
+
+    # ── 规则 block：可提交但标 override 且风险至少 HIGH ──
+    import schemas.workflow as wf_schema
+    async with AsyncSessionLocal() as db:
+        body = wf_schema.WorkflowCreate(
+            title=f"{TAG}ovr", sql_content="UPDATE t_dml SET name='ovr' WHERE id=1",
+            instance_id=INST_MYSQL.id, database_name=RB_DB)
+        wf_o = await wf_svc.WorkflowService.create_workflow(db, body, ADMIN.id)
+        await db.commit()
+        await db.refresh(wf_o)
+    oid = wf_o.id
+    await _force_status(oid, "APPROVED")
+    r = await CLIENT.post(f"/api/v1/workflow/{oid}/execute", headers=AUTH)
+    eq("override 用例原单执行成功", r.status_code, 200)
+
+    orig_eval = wf_svc.evaluate_rules
+
+    async def _fake_block(db, sql, db_type=None, instance_id=None):
+        return {"sql_type": "UPDATE", "risk_level": "LOW", "action": "block",
+                "needs_approval": True, "blocked": True, "hits": [], "fallback_used": False}
+
+    wf_svc.evaluate_rules = _fake_block
+    try:
+        async with AsyncSessionLocal() as db:
+            rb_div = await wf_svc.WorkflowService.create_rollback_workflow(db, oid, ADMIN.id)
+            await db.commit()
+            await db.refresh(rb_div)
+            eq("规则 block 时仍可提交回滚单", rb_div.kind, "rollback")
+            eq("规则 block 标 rollback_override", bool(rb_div.rollback_override), True)
+            eq("规则 block 时风险至少 HIGH", rb_div.risk_level, "HIGH")
+    finally:
+        wf_svc.evaluate_rules = orig_eval
+
+
 # ── 主流程 ───────────────────────────────────────────────────────────────
 
 async def main_async():
@@ -634,6 +906,8 @@ async def main_async():
         await test_legacy_null_hash()
         await test_remediation_routes_through_workflow()
         await test_leader_election()
+        test_rollback_parse()
+        await test_rollback_e2e()
     except Exception as e:  # noqa: BLE001
         import traceback
         traceback.print_exc()

@@ -67,6 +67,11 @@ _ADD_COLUMNS = [
     ("sql_workflows", "env", "VARCHAR(20) NULL"),
     # 工单执行内容指纹（sha256(sql+实例+库)）：执行前复核，老单 NULL = 不校验
     ("sql_workflows", "sql_hash", "VARCHAR(64) NULL"),
+    # 回滚单（4.2）：kind='change'|'rollback'；老单按变更单处理
+    ("sql_workflows", "kind", "VARCHAR(20) NOT NULL DEFAULT 'change'"),
+    ("sql_workflows", "parent_id", "INT NULL"),
+    ("sql_workflows", "rollback_workflow_id", "INT NULL"),
+    ("sql_workflows", "rollback_override", "TINYINT(1) NOT NULL DEFAULT 0"),
     # 表级 / 列级授权范围（JSON）。NULL = 库级授权（全表全列），
     # 老数据全是 NULL，语义正好等价于「改造前就有的库级权限」，无需回填。
     ("instance_permissions", "table_scope", "TEXT NULL"),

@@ -1,5 +1,5 @@
 from sqlalchemy import (Column, Integer, String, DateTime, Text, Enum, ForeignKey,
-                        UniqueConstraint, Index)
+                        Boolean, UniqueConstraint, Index)
 from sqlalchemy.sql import func
 from db.database import Base
 import enum
@@ -15,6 +15,8 @@ class WorkflowStatus(str, enum.Enum):
     FAILED = "FAILED"
     # 执行中断/超时没回写结果：只有人工 reconcile 能离开，绝不自动重放 SQL
     RESULT_UNKNOWN = "RESULT_UNKNOWN"
+    # 原变更已被其回滚单成功执行反转（终态，不可再执行/再回滚）
+    ROLLED_BACK = "ROLLED_BACK"
 
 
 class RiskLevel(str, enum.Enum):
@@ -73,6 +75,16 @@ class SqlWorkflow(Base):
     # 执行前复核；老工单 NULL = 不校验（当年批准的内容已无法还原）。
     sql_hash = Column(String(64), nullable=True)
 
+    # ── 回滚单（CHG-2026-12-18-01 4.2）────────────────────────────────────
+    # kind: change | rollback。回滚单本身也是一张普通工单（同样要走规则评估、
+    # 多级审批、CAS 抢单与租约），只是 kind 标出来让执行成功后反向收口原单。
+    kind = Column(String(20), nullable=False, default="change")
+    parent_id = Column(Integer, nullable=True)            # 回滚单指向原工单
+    rollback_workflow_id = Column(Integer, nullable=True)  # 原单指向最近一张回滚单
+    # 回滚语句被规则判 block 时仍允许提交（事故恢复优先），但风险至少按 HIGH 起算，
+    # 由审批兜底。该列让审批人明确看到「这是特例放行」。
+    rollback_override = Column(Boolean, nullable=False, default=False)
+
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
 
@@ -101,6 +113,28 @@ class WorkflowExecutionAttempt(Base):
     affected_rows = Column(Integer, default=0)
     error_message = Column(Text, nullable=True)
     created_at = Column(DateTime, server_default=func.now())
+
+
+class WorkflowRollbackPlan(Base):
+    """原工单的回滚预案（一张原单一份，重新生成时覆盖）。
+
+    state:
+      available   —— 已生成反向 SQL，可申请回滚单
+      unavailable —— 无法自动生成，reason 说明原因（不阻断主执行）
+      consumed    —— 已被某张成功执行的回滚单消费
+    回滚单自身不建预案（否则会无限递归）。
+    """
+    __tablename__ = "workflow_rollback_plans"
+
+    id = Column(Integer, primary_key=True, index=True)
+    workflow_id = Column(Integer, ForeignKey("sql_workflows.id"), nullable=False, unique=True)
+    state = Column(String(20), nullable=False, default="unavailable")
+    reason = Column(String(255), nullable=True)
+    sql_content = Column(Text, nullable=True)
+    sql_hash = Column(String(64), nullable=True)
+    evidence = Column(Text, nullable=True)   # JSON：DDL before/after 或 DML binlog 位点
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    consumed_by_workflow_id = Column(Integer, nullable=True)
 
 
 class InstanceExecutionLease(Base):

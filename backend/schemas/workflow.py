@@ -32,6 +32,17 @@ class WorkflowAttemptInfo(BaseModel):
     finished_at: Optional[datetime] = None
 
 
+class WorkflowRollbackPlanInfo(BaseModel):
+    """原工单的回滚预案摘要（4.2）。evidence 已解析为对象，无则 null。"""
+    state: str
+    reason: Optional[str] = None
+    sql_content: Optional[str] = None
+    sql_hash: Optional[str] = None
+    evidence: Optional[dict] = None
+    consumed_by_workflow_id: Optional[int] = None
+    created_at: Optional[datetime] = None
+
+
 class WorkflowResponse(BaseModel):
     id: int
     title: str
@@ -57,6 +68,12 @@ class WorkflowResponse(BaseModel):
     # 审批时内容指纹；老工单为 None（不校验）。attempts 只返回最近 10 条
     sql_hash: Optional[str] = None
     attempts: list[WorkflowAttemptInfo] = Field(default_factory=list)
+    # 回滚单（4.2）：kind=rollback 时 parent_id 指向原单；原单的 rollback_plan 为最近预案
+    kind: str = "change"
+    parent_id: Optional[int] = None
+    rollback_workflow_id: Optional[int] = None
+    rollback_override: bool = False
+    rollback_plan: Optional[WorkflowRollbackPlanInfo] = None
     created_at: Optional[datetime]
     updated_at: Optional[datetime]
 

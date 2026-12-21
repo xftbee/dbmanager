@@ -12,15 +12,15 @@
 | 技术栈 | Vue 3 + TypeScript + Tailwind CSS v4 / FastAPI + SQLAlchemy 2.0 (async) + MySQL |
 | Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
 | Node | 22.x |
-| 后端 API 路由 | 305 条 /api/v1（39 个 endpoint 模块）+ /metrics + /api/health |
-| Service 服务 | 67 个顶层文件（`services/` 含 metrics 子目录共 99 个 .py） |
-| ORM 模型 | 44 张表（25 个模型文件） |
-| Pydantic Schema | 23 个文件 |
+| 后端 API 路由 | 306 条 /api/v1（39 个 endpoint 模块）+ /metrics + /api/health |
+| Service 服务 | 80 个顶层文件（`services/` 含 metrics 子目录共 112 个 .py） |
+| ORM 模型 | 56 张表（28 个模型文件） |
+| Pydantic Schema | 27 个文件 |
 | 前端页面 | 41 条页面路由（63 个 .vue：views 58 + components 4 + App.vue） |
 | 前端 API 层 | 26 个 TypeScript 文件 |
 | Pinia Store | 4 个 |
 | 采集指标 | 167 个 `dbm_*`（通用 + 各库专属 + 主机） |
-| 回归套件 | 29 套（`tests/run_all.py`）+ 3 个 HTTP 冒烟脚本 |
+| 回归套件 | 32 套（`tests/run_all.py`）+ 3 个 HTTP 冒烟脚本 |
 | 支持数据库类型 | 13 种（M5 新增 Oracle，thin 模式无需 Instant Client） |
 | 知识库文档 | 75 篇（14 种数据库） |
 | 外部依赖进程 | 1 个（VictoriaMetrics:8428，本地二进制）；Docker 仅用于生产容器化 |
@@ -147,9 +147,9 @@ flowchart TB
     subgraph BE["后端 FastAPI :8000"]
         direction TB
         MAIN["main.py<br/>lifespan: init_db → admin → knowledge → scheduler<br/>middleware: GZip / CORS / Security Headers"]
-        ROUTER["api/v1/router.py<br/>39 模块 · 305 路由"]
-        SVC["services 67 个<br/>+ metrics/ 13 库适配"]
-        MODEL["models 25 文件 · 44 表<br/>schemas 23 文件"]
+        ROUTER["api/v1/router.py<br/>39 模块 · 306 路由"]
+        SVC["services 80 个<br/>+ metrics/ 13 库适配"]
+        MODEL["models 28 文件 · 56 表<br/>schemas 27 文件"]
         DB["db/database.py<br/>SQLAlchemy 2.0 async"]
         CORE["core: config / security / encryption / logger"]
     end
@@ -168,7 +168,7 @@ flowchart TB
     SVC -.->|"可选，失败降级"| LLM
 ```
 
-> 更细的分层职责、一次查询的六道关、AIOps 闭环、部署拓扑、44 表分组见
+> 更细的分层职责、一次查询的六道关、AIOps 闭环、部署拓扑、56 表分组见
 > [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)。
 
 ASCII 版（含启动流程与横切关注点）：
@@ -196,11 +196,11 @@ ASCII 版（含启动流程与横切关注点）：
 │                                                           │
 │  api/v1/router.py (prefix=/api/v1)                        │
 │      │                                                    │
-│  api/v1/endpoints/ (39 模块, 305 路由)                    │
+│  api/v1/endpoints/ (39 模块, 306 路由)                    │
 │      │                                                    │
-│  services/ (67 服务 + metrics/ 指标框架)                  │
+│  services/ (80 服务 + metrics/ 指标框架)                  │
 │      │                                                    │
-│  models/ (25 文件, 44 张 ORM 表)                          │
+│  models/ (28 文件, 56 张 ORM 表)                          │
 │      │                                                    │
 │  db/database.py (SQLAlchemy 2.0 async, aiomysql)          │
 │                                                           │
@@ -371,7 +371,7 @@ dbmanager/
 │   │       ├── dashboard.py     # 监控大盘 ECharts（3 路由）
 │   │       ├── knowledge.py     # 知识库（8 路由）
 │   │       ├── ops.py           # 运维管理 DDL/归档/Binlog/复制/诊断（19 路由）
-│   │       ├── workflow.py      # SQL 工单审批（6 路由）
+│   │       ├── workflow.py      # SQL 工单审批（10 路由）
 │   │       ├── masking.py       # 数据脱敏（5 路由）
 │   │       ├── tablespace.py    # 表空间分析 + 快照 + 增长预测 + 库表汇总（6 路由）
 │   │       ├── lock.py          # 锁分析（2 路由）
@@ -442,7 +442,7 @@ dbmanager/
 │   │   ├── chatops_service.py  # ChatOps 指令处理
 │   │   └── ...
 │   │
-│   ├── models/                  # SQLAlchemy ORM（25 文件, 44 张表）
+│   ├── models/                  # SQLAlchemy ORM（28 文件, 56 张表）
 │   │   ├── user.py             # User
 │   │   ├── instance.py         # DbInstance, InstanceDatabase, InstanceTable
 │   │   ├── connection.py       # DbConnection
@@ -1234,7 +1234,7 @@ MCP 对接（Claude Desktop / Cursor）：
 
 #### 23.6 工单执行加固 + 多 worker 调度选主
 
-对应 `docs/WORKFLOW-HARDENING-CHANGE-2026-12-18.md` 的 4.1 / 4.4（4.2 回滚单、4.3 审核快照尚未实施）。
+对应 `docs/WORKFLOW-HARDENING-CHANGE-2026-12-18.md` 的 4.1 / 4.2 / 4.4（4.3 审核快照尚未实施）。
 接口：`POST /workflow/{id}/execute`（新增 409：执行中 / 哈希不一致 / 实例被占）、
 `POST /workflow/{id}/reconcile`（仅 `RESULT_UNKNOWN`）、`GET /workflow/{id}` 增 `sql_hash` 与最近 10 条 `attempts`。
 
@@ -1255,9 +1255,31 @@ MCP 对接（Claude Desktop / Cursor）：
 `EXECUTION_LEASE_HEARTBEAT_SECONDS=60` / `EXECUTION_WATCHDOG_INTERVAL_SECONDS=60` /
 `LEADER_LEASE_TTL_SECONDS=60` / `LEADER_RENEW_SECONDS=15`（`LEADER_ELECTION_ENABLED=false` 时退回每 worker 启动）。
 
-用例：`tests/workflow_hardening_regression.py`（101 项：指纹 / 建单落 hash / 正常链路 / 并发单跑 /
+用例：`tests/workflow_hardening_regression.py`（173 项：指纹 / 建单落 hash / 正常链路 / 并发单跑 /
 哈希不一致 / 租约被占回退·过期抢占·并发唯一 / 非 MySQL 拒绝 / 超时扫描与对账权限·幂等 /
-老单 NULL / 处置收口 / 选主与 leader 退出后接管）。
+老单 NULL / 处置收口 / 选主与 leader 退出后接管 / 回滚解析与真库 DDL·DML 回滚端到端，见 23.7）。
+
+#### 23.7 回滚单：反向 SQL 留证 + 回滚也走审批
+
+对应变更单 4.2。接口：`POST /workflow/{id}/rollback`（201 生成回滚工单）、
+`GET /workflow/{id}` 增 `kind / parent_id / rollback_workflow_id / rollback_override / rollback_plan`。
+新表 `workflow_rollback_plans`（一张原单一份预案），`sql_workflows` 加 4 列
+（`kind/parent_id/rollback_workflow_id/rollback_override`）。
+
+| 项 | 做法 | 为什么 |
+|---|---|---|
+| 何时采集 | 执行前 `capture_before` 采证据，成功后 `build_plan` 生成反向 SQL，随终态同一事务落 `workflow_rollback_plans`；失败/异常只写 `unavailable` + `reason`，**不阻断主执行** | 证据必须在 SQL 跑之前拿；预案生成抛异常不能把已成功的执行改判 FAILED |
+| DDL | 执行前后各采一次结构快照，`schema_diff.compare_snapshots(source=前, target=后)` 生成「把结构改回去」的 DDL（复用结构对比引擎，不另写 diff） | 反向 ALTER / CREATE\|DROP INDEX 同一口径生成；排序沿用「先删索引 → 改列 → 加列 → 加索引」 |
+| DDL 拒绝面 | `DROP TABLE` / `TRUNCATE` / `RENAME`（含 `ALTER ... RENAME`）、DDL+DML 混合、跨库引用 → `unavailable` + 原因；`CREATE TABLE` 反向是 `DROP TABLE`，带警示 | 删数据不可逆；重命名的反向不是重建表（重建会丢行）；混合脚本无法保证一致 |
+| DML | 要求 ROW 格式 + `binlog_row_image=FULL` + 目标表有主键：执行前记 binlog 位点，执行后按 (file,pos) 区间回读行事件，**逆序**生成反向语句（INSERT→DELETE、UPDATE 用 before 镜像、DELETE→INSERT）；生成列不进 SET/INSERT；无主键 / 非 FULL / 位点未变 / 事件为空 → `unavailable` | 拿不到整行镜像就还原不了旧值；主键定位 + `LIMIT 1` 防误伤；未记录 binlog 时不能假装能回滚 |
+| 行事件与影响行数不一致 | 不拒，把「事件数 N ≠ 影响行数 M」写进 `evidence.warnings` | 区间内其他会话写同一张表会混进来，让人看到再决定 |
+| 回滚工单 | 原单必须 `SUCCESS` 且预案 `available`、无在途回滚单（PENDING/APPROVED/EXECUTING）；新单 `kind=rollback / parent_id=原单`，`sql_hash` 重新计算，照常 `evaluate_rules` + `build_approval_plan`（env 取原单） | 回滚不是「撤销接口」，而是另一张走完审批链的工单；哈希复核与实例租约照样生效 |
+| 规则 block | 回滚语句被判 `block` 时不拒绝：标 `rollback_override=true`，风险级至少 HIGH，靠审批兜底 | 回滚语句常是 `DROP INDEX` 这类会被拦的语句；事故恢复优先但必须让人看见 |
+| 消费 | 回滚单执行成功：原单 `ROLLED_BACK` + `rollback_workflow_id`，预案 `consumed` + `consumed_by_workflow_id`；执行前再校验原单仍 `SUCCESS`；回滚单自身不再生成预案 | 防止两张在途回滚单各跑一次把原变更反转两遍；避免预案无限递归 |
+| 上限 | `ROLLBACK_MAX_STATEMENTS=500` 超过即不可用；`evidence` 落 TEXT，超长时丢掉结构原文只留告警 | 一次大 UPDATE 能生成上万条语句，撑爆审批页与规则评估 |
+
+配置：`ROLLBACK_MAX_STATEMENTS=500`。用例：`tests/workflow_hardening_regression.py` L 组
+（解析口径 / 反向语句逆序·转义·排除生成列 / 真库 DDL 与 DML 端到端 / 回滚单 409 面 / block override）。
 
 ### 24. 巡检专项（Doris / StarRocks / MGR）
 
@@ -1320,9 +1342,9 @@ MCP 对接（Claude Desktop / Cursor）：
 ---
 
 ## 数据库表结构
-共 **55 张表**，元数据库 MySQL。建表以 `models/` 为准，启动时 `create_all` 建缺失表、
+共 **56 张表**，元数据库 MySQL。建表以 `models/` 为准，启动时 `create_all` 建缺失表、
 `db/database.py` 的 `_ADD_COLUMNS` 给老库补列（`init_db.sql` 是 2026-05 的历史快照，仅 38 张）。
-按用途分组：身份与权限 6 · 资产与元数据 5 · 查询与审计 4 · 工单 5 · 数据安全 1 ·
+按用途分组：身份与权限 6 · 资产与元数据 5 · 查询与审计 4 · 工单 6 · 数据安全 1 ·
 运维任务 7 · 告警与 SLO 6 · 值班与升级 4 · 剧本编排 3 · AIOps 诊断 7 · 知识库 4 · 指标 2 · ChatOps 1
 （分组视图见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) 第八节）。
 
@@ -1369,6 +1391,7 @@ MCP 对接（Claude Desktop / Cursor）：
 | `approval_templates` | ApprovalTemplate | 多级审批模板（按环境/权限级别算级数，支持会签） |
 | `workflow_approvals` | WorkflowApproval | 工单各级审批记录 + 计划快照 |
 | `workflow_execution_attempts` | WorkflowExecutionAttempt | 工单执行尝试（running/succeeded/failed/result_unknown，先落库再执行） |
+| `workflow_rollback_plans` | WorkflowRollbackPlan | 原工单回滚预案（available/unavailable/consumed + 反向 SQL + 证据 JSON，一原单一份） |
 | `instance_execution_leases` | InstanceExecutionLease | 单实例执行租约（一实例一行；TTL + 心跳，未知态期间保留） |
 | `scheduler_leases` | SchedulerLease | 后台任务选主租约（多 worker 只有一个 leader 跑后台任务） |
 | `sql_audit_rules` | SqlAuditRule | SQL 审核规则（动作 + 作用对象 + 正则/长度上限） |
@@ -1388,8 +1411,8 @@ MCP 对接（Claude Desktop / Cursor）：
 
 ## API 端点列表
 
-后端共 **305 条 `/api/v1` 路由**（250 个不同路径，39 个模块），另有 `/api/health`、`/metrics` 两个根级端点。
-下表路由数按 `@router.*` 装饰器统计（合计 308 条，含根级端点），与 305 的差额来自同路径多方法合并。
+后端共 **306 条 `/api/v1` 路由**（251 个不同路径，39 个模块），另有 `/api/health`、`/metrics` 两个根级端点。
+下表路由数按 `@router.*` 装饰器统计（合计 309 条，含根级端点），与 306 的差额来自同路径多方法合并。
 
 | 模块 | 前缀 | 路由数 | 说明 |
 |------|------|--------|------|
@@ -1403,7 +1426,7 @@ MCP 对接（Claude Desktop / Cursor）：
 | monitor | `/monitor` | 10 | 概览 / 进程 / 会话 / 慢查询 / 事务 / 锁 / 死锁 / 诊断 / **trend** / **vm-status** |
 | dashboard | `/dashboard` | 3 | 监控大盘聚合数据 |
 | ops | `/ops` | 19 | DDL / 归档 / Binlog / 复制 / 诊断 |
-| workflow | `/workflow` | 9 | 工单提交 / 多级审批 / 执行 / **人工核对未知态** / 详情 |
+| workflow | `/workflow` | 10 | 工单提交 / 多级审批 / 执行 / **人工核对未知态** / **申请回滚** / 详情 |
 | masking | `/masking` | 5 | 规则管理 + 应用脱敏 |
 | tablespace | `/tablespace` | 6 | 表空间分析 / 快照采集 / 增长预测 / 单表历史 / 库表汇总 |
 | lock | `/lock` | 2 | 锁等待链 / 死锁 |
@@ -2492,6 +2515,19 @@ APScheduler 的 `max_instances=1` 只是**进程内**限制，跨进程无效；
 follower 定期重试抢，leader 挂了（TTL 60s 过期）follower 接管。部署默认同时改成单 worker 兜底。
 边界写明：租约丢失时不自动停掉已在跑的任务（丢租约通常意味着数据库不可达），日志报错要重启确认。
 
+### 67. binlog 回读的两个「想当然」：列名与行镜像
+
+- `BinLogStreamReader` 不传 `use_column_name_cache=True` 时，`rows` 里的键是
+  `UNKNOWN_COL0 / UNKNOWN_COL1 …` 而不是列名；开了缓存若账号缺控制连接权限也会失败 ——
+  做法：先开缓存，失败退回并用 `information_schema.COLUMNS` 的 `ORDINAL_POSITION`
+  把 `UNKNOWN_COL<n>` 映回列名。
+- `binlog_row_image=MINIMAL` 时 UPDATE/DELETE 只带主键与变更列：DELETE 无法还原整行，
+  UPDATE 的 before 缺未变更列。必须校验 `binlog_row_image=FULL`，否则直接 `unavailable`。
+- 生成列（`EXTRA` 含 `GENERATED`）也会出现在行事件里，写进 `UPDATE ... SET` 会 3105 报错，
+  须按元数据排除。
+- `SHOW MASTER STATUS` 在 8.4 已移除（走 `mysql_compat.fetch_binlog_status`）；
+  事件位点在 `event.packet.log_pos`（`event.log_pos` 属性不存在）。
+
 ---
 
-*最后更新：2026-12-20（工单执行加固 + 多 worker 选主：CAS / 哈希 / 租约 / attempt / 未知态对账 / leader 租约）*
+*最后更新：2026-12-21（回滚单 4.2：回滚预案采集与生成、反向 SQL 留证、回滚走审批、执行后原单置 ROLLED_BACK）*

@@ -5,7 +5,7 @@ from typing import Optional
 from db.database import get_db
 from schemas.workflow import (WorkflowCreate, WorkflowApprove, WorkflowReconcile,
                              WorkflowResponse, WorkflowListResponse,
-                             WorkflowAttemptInfo)
+                             WorkflowAttemptInfo, WorkflowRollbackPlanInfo)
 from services.workflow_service import WorkflowService, WorkflowError
 from services.audit_service import AuditService
 from core.security import get_current_user
@@ -242,6 +242,44 @@ async def reconcile_workflow(
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@router.post("/{workflow_id}/rollback", status_code=status.HTTP_201_CREATED)
+async def create_rollback_workflow(
+    workflow_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """为已成功的变更单申请回滚（CHG-2026-12-18-01 4.2）。
+
+    生成一张 kind=rollback 的新工单：引用原单的回滚预案 SQL，照常走规则评估
+    与多级审批 —— 不允许直接执行。
+    """
+    orig = await WorkflowService.get_workflow(db, workflow_id)
+    if not orig:
+        raise HTTPException(status_code=404, detail="工单不存在")
+    if current_user.role != "admin" and orig.applicant_id != current_user.id:
+        raise HTTPException(status_code=403, detail="只有原工单申请人或管理员可申请回滚")
+    try:
+        wf = await WorkflowService.create_rollback_workflow(
+            db, workflow_id, current_user.id)
+        await db.commit()
+        await db.refresh(wf)
+        try:
+            await AuditService.log_action(
+                db=db, user_id=current_user.id, username=current_user.username,
+                action_type="workflow_rollback_request", status="success",
+                database_name=wf.database_name,
+                detail=f"为工单 #{workflow_id} 创建回滚工单 #{wf.id}"
+                       + ("（规则 block，按回滚特例提交）" if wf.rollback_override else ""),
+            )
+        except Exception:  # noqa: BLE001 - 审计失败不影响主流程
+            pass
+        return await _build_response(db, wf)
+    except WorkflowError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 # ── 辅助函数 ──────────────────────────────────────────────────
 
 def _get_risk_message(risk_level: str) -> str:
@@ -267,7 +305,7 @@ async def _build_response(db: AsyncSession, wf: any) -> WorkflowResponse:
         u = r.scalar_one_or_none()
         approver_name = u.username if u else None
 
-    from models.workflow import WorkflowExecutionAttempt
+    from models.workflow import WorkflowExecutionAttempt, WorkflowRollbackPlan
     attempt_rows = list((await db.execute(
         select(WorkflowExecutionAttempt)
         .where(WorkflowExecutionAttempt.workflow_id == wf.id)
@@ -282,6 +320,26 @@ async def _build_response(db: AsyncSession, wf: any) -> WorkflowResponse:
         )
         for a in attempt_rows
     ]
+
+    plan = (await db.execute(
+        select(WorkflowRollbackPlan).where(WorkflowRollbackPlan.workflow_id == wf.id)
+    )).scalar_one_or_none()
+    plan_info = None
+    if plan is not None:
+        import json as _json
+        evidence = None
+        if plan.evidence:
+            try:
+                parsed = _json.loads(plan.evidence)
+                evidence = parsed if isinstance(parsed, dict) else {"raw": parsed}
+            except Exception:  # noqa: BLE001
+                evidence = None
+        plan_info = WorkflowRollbackPlanInfo(
+            state=plan.state, reason=plan.reason, sql_content=plan.sql_content,
+            sql_hash=plan.sql_hash, evidence=evidence,
+            consumed_by_workflow_id=plan.consumed_by_workflow_id,
+            created_at=plan.created_at,
+        )
 
     return WorkflowResponse(
         id=wf.id,
@@ -306,6 +364,11 @@ async def _build_response(db: AsyncSession, wf: any) -> WorkflowResponse:
         template_id=getattr(wf, "template_id", None),
         sql_hash=getattr(wf, "sql_hash", None),
         attempts=attempts,
+        kind=getattr(wf, "kind", None) or "change",
+        parent_id=getattr(wf, "parent_id", None),
+        rollback_workflow_id=getattr(wf, "rollback_workflow_id", None),
+        rollback_override=bool(getattr(wf, "rollback_override", False)),
+        rollback_plan=plan_info,
         created_at=wf.created_at,
         updated_at=wf.updated_at,
     )

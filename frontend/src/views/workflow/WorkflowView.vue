@@ -76,6 +76,10 @@
               <td class="px-4 py-3 text-gray-200 font-medium">
                 <div class="flex items-center gap-2">
                   <span class="text-gray-500 font-mono">#{{ wf.id }}</span>
+                  <span v-if="wf.kind === 'rollback'"
+                    class="px-1.5 py-0.5 rounded text-[10px]"
+                    style="color:#a371f7; background:rgba(163,113,247,0.15)"
+                    :title="wf.parent_id ? '回滚原工单 #' + wf.parent_id : '回滚单'">回滚单</span>
                   {{ wf.title }}
                 </div>
                 <div class="text-[11px] text-gray-600 mt-0.5 font-mono truncate max-w-xs">{{ wf.sql_content }}</div>
@@ -272,6 +276,8 @@ const statusTabs = [
   { label: '已驳回', value: 'REJECTED' },
   { label: '执行成功', value: 'SUCCESS' },
   { label: '执行失败', value: 'FAILED' },
+  { label: '已回滚', value: 'ROLLED_BACK' },
+  { label: '结果未知', value: 'RESULT_UNKNOWN' },
 ]
 
 const totalPages = computed(() => Math.ceil(total.value / pageSize))
@@ -385,6 +391,7 @@ function statusLabel(s: string) {
   return {
     DRAFT: '草稿', PENDING: '待审批', APPROVED: '已通过',
     REJECTED: '已驳回', EXECUTING: '执行中', SUCCESS: '执行成功', FAILED: '执行失败',
+    ROLLED_BACK: '已回滚', RESULT_UNKNOWN: '结果未知',
   }[s] || s
 }
 function statusClass(s: string) {
@@ -396,12 +403,15 @@ function statusClass(s: string) {
     EXECUTING: 'bg-blue-500/15 text-blue-400',
     SUCCESS: 'bg-emerald-500/15 text-emerald-400',
     FAILED: 'bg-red-600/15 text-red-500',
+    ROLLED_BACK: 'bg-purple-500/15 text-purple-300',
+    RESULT_UNKNOWN: 'bg-amber-500/15 text-amber-300',
   }[s] || 'text-gray-400'
 }
 function statusIcon(s: string) {
   return {
     DRAFT: FileText, PENDING: Clock, APPROVED: CheckCircle,
     REJECTED: XCircle, EXECUTING: Loader2, SUCCESS: CheckCircle, FAILED: XCircle,
+    ROLLED_BACK: RefreshCw, RESULT_UNKNOWN: AlertTriangle,
   }[s] || Clock
 }
 function formatDate(d: string) {
