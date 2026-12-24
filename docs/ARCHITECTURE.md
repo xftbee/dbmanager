@@ -12,7 +12,7 @@
 |---|---|---|
 | 后端 API | **306 条**（251 个不同路径） | `main.app.routes` 中 `/api/*` |
 | 后端模块 | **38 个** endpoint 模块 | `api/v1/router.py` |
-| Service | **80 个**顶层文件 | `services/*.py` |
+| Service | **81 个**顶层文件 | `services/*.py` |
 | ORM 表 | **56 张** | `models/*.py` 的 `__tablename__` |
 | 指标规格 | **167 个** `dbm_*` 指标 | `services/metrics/specs/` |
 | 支持数据库 | **13 种** | 连接表单下拉，见第五节 |
@@ -42,7 +42,7 @@ flowchart TB
         G5["AIOps 域<br/>aiops · alert · slo · cases · triage"]
     end
 
-    subgraph L3["③ 服务层（80 个 service）"]
+    subgraph L3["③ 服务层（81 个 service）"]
         direction LR
         POL["DataAccessPolicy<br/>表列 + 行过滤 + 脱敏"]
         EXEC["db_executor<br/>13 种库适配"]

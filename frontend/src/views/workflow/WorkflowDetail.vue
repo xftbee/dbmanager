@@ -92,6 +92,66 @@
             </div>
           </div>
 
+          <!-- 风险判定依据（4.3 审核证据快照） -->
+          <div>
+            <div class="flex items-center gap-2 mb-2 flex-wrap">
+              <p class="text-xs text-gray-400 font-medium">风险判定依据</p>
+              <template v-if="reviewSnapshot">
+                <span class="text-[10px] px-1.5 rounded" :class="riskClass(reviewSnapshot.risk_level)">
+                  风险 {{ riskLabel(reviewSnapshot.risk_level) }}
+                </span>
+                <span class="text-[10px] px-1.5 rounded" :style="actionBadge(reviewSnapshot.action)">
+                  动作 {{ actionLabel(reviewSnapshot.action) }}
+                </span>
+                <span class="text-[10px] text-gray-500">
+                  {{ reviewSnapshot.statement_count ?? '-' }} 条语句 · 命中 {{ reviewSnapshot.hit_total ?? 0 }} 条
+                  <template v-if="reviewSnapshot.rules_count != null"> · 规则 {{ reviewSnapshot.rules_count }} 条</template>
+                </span>
+                <span v-if="reviewSnapshot.fallback_used" class="text-[10px] text-yellow-500">
+                  内置兜底规则
+                </span>
+              </template>
+            </div>
+            <div v-if="reviewSnapshot" class="rounded-lg px-3 py-2 text-[11px] text-gray-500 space-y-2"
+              style="background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.06)">
+              <div class="flex flex-wrap gap-x-3 gap-y-1">
+                <span>判定时间：{{ formatDate(reviewSnapshot.evaluated_at) }}</span>
+                <span v-if="reviewSnapshot.db_type">库类型：{{ reviewSnapshot.db_type }}</span>
+                <span class="font-mono" :title="reviewSnapshot.ruleset_digest || ''">
+                  规则集：{{ (reviewSnapshot.ruleset_digest || '无摘要').slice(0, 19) }}…
+                </span>
+              </div>
+
+              <div v-if="reviewSnapshot.hits && reviewSnapshot.hits.length" class="space-y-1">
+                <div v-for="(h, i) in reviewSnapshot.hits" :key="i"
+                  class="rounded px-2 py-1.5" style="background: rgba(0,0,0,0.25)">
+                  <div class="flex items-center gap-1.5 flex-wrap">
+                    <span class="font-mono text-[10px] text-gray-400">{{ h.code }}</span>
+                    <span class="text-gray-300">{{ h.name }}</span>
+                    <span class="text-[10px] px-1 rounded" :style="actionBadge(h.action)">
+                      {{ actionLabel(h.action) }}
+                    </span>
+                    <span class="text-[10px] text-gray-500">
+                      {{ h.severity }} · 第 {{ (h.statement_index ?? 0) + 1 }} 条语句（{{ h.matched_type }}）
+                    </span>
+                  </div>
+                  <p v-if="h.description" class="text-gray-400 mt-0.5">{{ h.description }}</p>
+                  <p v-if="h.suggestion" class="text-emerald-400/80 mt-0.5">建议：{{ h.suggestion }}</p>
+                </div>
+              </div>
+              <p v-else class="text-gray-500">未命中任何规则（按语句类型基线定级）</p>
+
+              <p v-if="reviewSnapshot.hits_truncated" class="text-yellow-500/90">
+                命中过多，仅保存前 {{ reviewSnapshot.hits.length }} 条（共 {{ reviewSnapshot.hit_total }} 条）；
+                风险级与处置动作按完整评估结果记录。
+              </p>
+            </div>
+            <div v-else class="rounded-lg px-3 py-2 text-[11px] text-gray-600"
+              style="background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.06)">
+              {{ noSnapshotText }}
+            </div>
+          </div>
+
           <!-- 回滚特例提示（4.2） -->
           <div v-if="workflow.rollback_override" class="rounded-lg px-3 py-2 text-[11px] text-orange-300"
             style="background: rgba(249,115,22,0.08); border: 1px solid rgba(249,115,22,0.25)">
@@ -227,6 +287,14 @@ const executing = ref(false)
 const rollingBack = ref(false)
 
 const rollbackPlan = computed(() => props.workflow?.rollback_plan || null)
+const reviewSnapshot = computed(() => props.workflow?.review_snapshot || null)
+const noSnapshotText = computed(() => {
+  const createdAt = props.workflow?.created_at ? new Date(props.workflow.created_at) : null
+  if (createdAt && createdAt < new Date('2026-12-18T00:00:00+08:00')) {
+    return '无留痕（2026-12-18 前创建）'
+  }
+  return '无留痕（该工单未经规则引擎评估，或快照生成失败）'
+})
 const canRequestRollback = computed(() =>
   !!rollbackPlan.value && rollbackPlan.value.state === 'available' &&
   props.workflow.status === 'SUCCESS')
@@ -350,6 +418,17 @@ async function requestRollback() {
 
 function riskLabel(level: string) {
   return { LOW: '低', MEDIUM: '中', HIGH: '高', CRITICAL: '极高' }[level] || level
+}
+function actionLabel(a: string) {
+  return { pass: '放行', warn: '告警', require_approval: '需审批', block: '阻断' }[a] || a
+}
+function actionBadge(a: string) {
+  return {
+    pass: 'color:#3fb950; background:rgba(63,185,80,0.12)',
+    warn: 'color:#d29922; background:rgba(210,153,34,0.12)',
+    require_approval: 'color:#58a6ff; background:rgba(88,166,255,0.12)',
+    block: 'color:#f85149; background:rgba(248,81,73,0.12)',
+  }[a] || 'color:#8b949e; background:rgba(139,148,158,0.12)'
 }
 function riskClass(level: string) {
   return {

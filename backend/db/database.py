@@ -67,6 +67,8 @@ _ADD_COLUMNS = [
     ("sql_workflows", "env", "VARCHAR(20) NULL"),
     # 工单执行内容指纹（sha256(sql+实例+库)）：执行前复核，老单 NULL = 不校验
     ("sql_workflows", "sql_hash", "VARCHAR(64) NULL"),
+    # 审核证据快照（4.3）：建单时规则判定留痕 JSON；老单 NULL = 无留痕，不补造
+    ("sql_workflows", "review_snapshot", "TEXT NULL"),
     # 回滚单（4.2）：kind='change'|'rollback'；老单按变更单处理
     ("sql_workflows", "kind", "VARCHAR(20) NOT NULL DEFAULT 'change'"),
     ("sql_workflows", "parent_id", "INT NULL"),

@@ -55,10 +55,13 @@ async def create_workflow(
     db: AsyncSession = Depends(get_db),
 ):
     """提交SQL工单"""
-    wf = await WorkflowService.create_workflow(db, body, current_user.id)
+    try:
+        wf = await WorkflowService.create_workflow(db, body, current_user.id)
+    except WorkflowError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
     await db.commit()
     await db.refresh(wf)
-    return await _build_response(db, wf)
+    return await _build_response(db, wf, include_snapshot=True)
 
 
 @router.get("", response_model=WorkflowListResponse)
@@ -145,7 +148,7 @@ async def get_workflow(
         mine = await approval_service.pending_for_user(db, current_user.id)
         if workflow_id not in mine:
             raise HTTPException(status_code=403, detail="无权查看此工单")
-    return await _build_response(db, wf)
+    return await _build_response(db, wf, include_snapshot=True)
 
 
 @router.post("/{workflow_id}/approve")
@@ -273,7 +276,7 @@ async def create_rollback_workflow(
             )
         except Exception:  # noqa: BLE001 - 审计失败不影响主流程
             pass
-        return await _build_response(db, wf)
+        return await _build_response(db, wf, include_snapshot=True)
     except WorkflowError as e:
         raise HTTPException(status_code=e.status_code, detail=str(e))
     except ValueError as e:
@@ -292,8 +295,13 @@ def _get_risk_message(risk_level: str) -> str:
     return messages.get(risk_level, "未知风险")
 
 
-async def _build_response(db: AsyncSession, wf: any) -> WorkflowResponse:
-    """构建工单响应，补充用户名、最近执行尝试"""
+async def _build_response(db: AsyncSession, wf: any,
+                          include_snapshot: bool = False) -> WorkflowResponse:
+    """构建工单响应，补充用户名、最近执行尝试
+
+    `review_snapshot` 默认不返回（列表里 200 条命中会把响应撑大），
+    仅详情/创建/回滚端点传 include_snapshot=True。
+    """
     applicant_name = None
     approver_name = None
     if wf.applicant_id:
@@ -341,6 +349,11 @@ async def _build_response(db: AsyncSession, wf: any) -> WorkflowResponse:
             created_at=plan.created_at,
         )
 
+    snapshot = None
+    if include_snapshot:
+        from services.review_snapshot import parse_snapshot
+        snapshot = parse_snapshot(getattr(wf, "review_snapshot", None))
+
     return WorkflowResponse(
         id=wf.id,
         title=wf.title,
@@ -363,6 +376,7 @@ async def _build_response(db: AsyncSession, wf: any) -> WorkflowResponse:
         total_levels=getattr(wf, "total_levels", None),
         template_id=getattr(wf, "template_id", None),
         sql_hash=getattr(wf, "sql_hash", None),
+        review_snapshot=snapshot,
         attempts=attempts,
         kind=getattr(wf, "kind", None) or "change",
         parent_id=getattr(wf, "parent_id", None),

@@ -13,7 +13,7 @@
 | Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
 | Node | 22.x |
 | 后端 API 路由 | 306 条 /api/v1（39 个 endpoint 模块）+ /metrics + /api/health |
-| Service 服务 | 80 个顶层文件（`services/` 含 metrics 子目录共 112 个 .py） |
+| Service 服务 | 81 个顶层文件（`services/` 含 metrics 子目录共 113 个 .py） |
 | ORM 模型 | 56 张表（28 个模型文件） |
 | Pydantic Schema | 27 个文件 |
 | 前端页面 | 41 条页面路由（63 个 .vue：views 58 + components 4 + App.vue） |
@@ -148,7 +148,7 @@ flowchart TB
         direction TB
         MAIN["main.py<br/>lifespan: init_db → admin → knowledge → scheduler<br/>middleware: GZip / CORS / Security Headers"]
         ROUTER["api/v1/router.py<br/>39 模块 · 306 路由"]
-        SVC["services 80 个<br/>+ metrics/ 13 库适配"]
+        SVC["services 81 个<br/>+ metrics/ 13 库适配"]
         MODEL["models 28 文件 · 56 表<br/>schemas 27 文件"]
         DB["db/database.py<br/>SQLAlchemy 2.0 async"]
         CORE["core: config / security / encryption / logger"]
@@ -1234,7 +1234,7 @@ MCP 对接（Claude Desktop / Cursor）：
 
 #### 23.6 工单执行加固 + 多 worker 调度选主
 
-对应 `docs/WORKFLOW-HARDENING-CHANGE-2026-12-18.md` 的 4.1 / 4.2 / 4.4（4.3 审核快照尚未实施）。
+对应 `docs/WORKFLOW-HARDENING-CHANGE-2026-12-18.md` 的 4.1 / 4.2 / 4.4（4.3 审核快照见 23.8）。
 接口：`POST /workflow/{id}/execute`（新增 409：执行中 / 哈希不一致 / 实例被占）、
 `POST /workflow/{id}/reconcile`（仅 `RESULT_UNKNOWN`）、`GET /workflow/{id}` 增 `sql_hash` 与最近 10 条 `attempts`。
 
@@ -1255,9 +1255,10 @@ MCP 对接（Claude Desktop / Cursor）：
 `EXECUTION_LEASE_HEARTBEAT_SECONDS=60` / `EXECUTION_WATCHDOG_INTERVAL_SECONDS=60` /
 `LEADER_LEASE_TTL_SECONDS=60` / `LEADER_RENEW_SECONDS=15`（`LEADER_ELECTION_ENABLED=false` 时退回每 worker 启动）。
 
-用例：`tests/workflow_hardening_regression.py`（173 项：指纹 / 建单落 hash / 正常链路 / 并发单跑 /
+用例：`tests/workflow_hardening_regression.py`（233 项：指纹 / 建单落 hash / 正常链路 / 并发单跑 /
 哈希不一致 / 租约被占回退·过期抢占·并发唯一 / 非 MySQL 拒绝 / 超时扫描与对账权限·幂等 /
-老单 NULL / 处置收口 / 选主与 leader 退出后接管 / 回滚解析与真库 DDL·DML 回滚端到端，见 23.7）。
+老单 NULL / 处置收口 / 选主与 leader 退出后接管 / 回滚解析与真库 DDL·DML 回滚端到端（见 23.7） /
+审核快照纯函数·摘要·截断·真库落库·老单不补造·语句上限（见 23.8））。
 
 #### 23.7 回滚单：反向 SQL 留证 + 回滚也走审批
 
@@ -1280,6 +1281,24 @@ MCP 对接（Claude Desktop / Cursor）：
 
 配置：`ROLLBACK_MAX_STATEMENTS=500`。用例：`tests/workflow_hardening_regression.py` L 组
 （解析口径 / 反向语句逆序·转义·排除生成列 / 真库 DDL 与 DML 端到端 / 回滚单 409 面 / block override）。
+
+#### 23.8 审核证据快照（对应变更单 4.3）
+
+`sql_workflows.review_snapshot`（TEXT NULL）建单时落库，`GET /workflow/{id}` 返回 `review_snapshot`
+（**列表接口故意不返回**：命中明细可能几百条，列表页会被拖大；前端打开详情时补拉完整详情）。
+
+| 项 | 做法 | 为什么 |
+|---|---|---|
+| 快照内容 | `version / evaluated_at / db_type / instance_id / ruleset_digest / rules_count / action / risk_level / statement_count / fallback_used / hit_total / hits_truncated / hits[]` | 回答「这一单当时按什么规则、判成什么、命中哪几条」，不用回查历史规则表 |
+| `ruleset_digest` | 对**本次生效的整张规则集**（code/severity/action/statement_type/scope/applies_to_type/match_type/正则/priority）排序后 sha256，带 `sha256:` 前缀 | 只哈希命中规则的话，新增一条会命中但这次没命中的规则摘要不变，事后无法证明当时规则集不同；排序后与规则读取顺序无关 |
+| 截断 | `hits` 最多 `REVIEW_SNAPSHOT_MAX_HITS=200` 条，超出 `hits_truncated=true` 并保留 `hit_total`；单字段截 500 字符；**不存 SQL 原文**（已在 `sql_content`） | 截断只省空间，**不得改变 `risk_level` / `action`**（两值来自完整评估）；截图式的「截后重算」会让高危单看起来温和 |
+| 语句上限 | 建单与回滚单都先数语句，`> SQL_MAX_STATEMENTS=1000` → 400，并说明上限；不落库 | 上万条语句的脚本会把评估和快照一起拖垮；超限拒绝在最入口 |
+| 失败方向 | 快照生成/序列化异常只记 warning，**不阻断建单**；但测试钉住正常路径必须落库 | 不能因为一份留痕把合法变更挡在系统外 |
+| 老工单 | `review_snapshot` NULL = 无留痕，**不补造**；执行成功也不补 | 当年用的哪套规则已还原不了，补出来的快照比没有更危险；前端按 `created_at` 区分「2026-12-18 前创建」与「未经评估/生成失败」 |
+| 回滚单 | 照样落快照，记录的是**原始规则判定**；`risk` 因 block 被上提到 HIGH 的写在 `rollback_override`，两者不混 | 审计要看规则本来的结论，与特例上提分开才解释得清 |
+
+配置：`REVIEW_SNAPSHOT_MAX_HITS=200` / `SQL_MAX_STATEMENTS=1000`。
+用例：`tests/workflow_hardening_regression.py` M 组（快照结构 / 摘要稳定与变更敏感 / 截断不改结论 / 真库落库与详情返回 / 列表不含 / 老单不补造 / 超限 400 与边界值 / 回滚单快照）。
 
 ### 24. 巡检专项（Doris / StarRocks / MGR）
 
@@ -2528,6 +2547,24 @@ follower 定期重试抢，leader 挂了（TTL 60s 过期）follower 接管。�
 - `SHOW MASTER STATUS` 在 8.4 已移除（走 `mysql_compat.fetch_binlog_status`）；
   事件位点在 `event.packet.log_pos`（`event.log_pos` 属性不存在）。
 
+### 68. 选主测试别和运行中的后端抢同一行租约
+
+`scheduler_leases` 只有一行（`name='aiops_background'`）。测试用例去抢/续/接管这一行时，
+正在跑的后端（或测试进程内另一个 Guard）会持续续租，于是「follower 接管」用例偶发失败，
+而且**单独跑通过、全量跑失败**。做法：`try_acquire / release / LeaderGuard` 都带
+`lease_name`（默认 `LEASE_NAME`），测试用独立租约名，结束后按自己的名字清理，不碰生产行。
+
+### 69. 快照类字段的三个边界：截断、大字段、老数据
+
+- **截断不能改结论**：`review_snapshot.hits` 截到 200 条，但 `risk_level` / `action` 必须取
+  完整评估结果。若「先截断再算结论」，高危单会因为截断看起来变温和。
+- **大字段不进列表**：`review_snapshot` 只在详情/创建/回滚响应返回；列表接口带上了，
+  一页 20 张单就是几 MB JSON。前端列表点开详情时补拉一次完整详情。
+- **老数据不补造**：`review_snapshot IS NULL` 的工单不靠「现在重跑一遍评估」补快照 ——
+  规则早改了，补出来的是今天规则的判定，冒充当年留痕比没有更危险。前端按创建时间分文案。
+- `ruleset_digest` 覆盖整张生效规则集，不只命中项；否则新增一条规则时旧单摘要不变，
+  「当时规则集是否不同」答不上来。
+
 ---
 
-*最后更新：2026-12-21（回滚单 4.2：回滚预案采集与生成、反向 SQL 留证、回滚走审批、执行后原单置 ROLLED_BACK）*
+*最后更新：2026-12-24（审核证据快照 4.3：规则集摘要 / 命中明细 / 截断不改结论 / 语句上限 / 老单不补造 / 详情页展示）*

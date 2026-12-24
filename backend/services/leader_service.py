@@ -49,28 +49,34 @@ ON DUPLICATE KEY UPDATE
 
 
 async def try_acquire(session_factory, owner: str, now: Optional[datetime] = None,
-                      ttl_seconds: Optional[int] = None) -> bool:
-    """抢占或续租。拿到 / 仍持有返回 True，被别人持有返回 False。"""
+                      ttl_seconds: Optional[int] = None,
+                      lease_name: Optional[str] = None) -> bool:
+    """抢占或续租。拿到 / 仍持有返回 True，被别人持有返回 False。
+
+    `lease_name` 默认 `LEASE_NAME`；测试可用独立租约名，避免与运行中的后端抢同一行。
+    """
+    name = lease_name or LEASE_NAME
     now = now or datetime.now()
     ttl = int(ttl_seconds if ttl_seconds is not None else settings.LEADER_LEASE_TTL_SECONDS)
     exp = now + timedelta(seconds=ttl)
     async with session_factory() as db:
-        await db.execute(_SQL_ACQUIRE, {"name": LEASE_NAME, "owner": owner,
+        await db.execute(_SQL_ACQUIRE, {"name": name, "owner": owner,
                                         "now": now, "exp": exp})
         cur = (await db.execute(
             text("SELECT owner_token FROM scheduler_leases WHERE name = :name"),
-            {"name": LEASE_NAME},
+            {"name": name},
         )).scalar_one_or_none()
         await db.commit()
     return cur == owner
 
 
-async def release(session_factory, owner: str) -> None:
+async def release(session_factory, owner: str, lease_name: Optional[str] = None) -> None:
     """只释放自己持有的租约（owner_token 不符不动）。"""
+    name = lease_name or LEASE_NAME
     async with session_factory() as db:
         await db.execute(
             text("DELETE FROM scheduler_leases WHERE name = :name AND owner_token = :owner"),
-            {"name": LEASE_NAME, "owner": owner},
+            {"name": name, "owner": owner},
         )
         await db.commit()
 
@@ -82,8 +88,10 @@ class LeaderGuard:
         on_leader: Callable[[], Awaitable[Any]],
         on_lost: Optional[Callable[[], Awaitable[Any]]] = None,
         owner: Optional[str] = None,
+        lease_name: Optional[str] = None,
     ):
         self._factory = session_factory
+        self.lease_name = lease_name or LEASE_NAME
         self._on_leader = on_leader
         self._on_lost = on_lost
         self.owner = owner or f"pid-{uuid.uuid4().hex[:16]}"
@@ -98,7 +106,8 @@ class LeaderGuard:
             self.is_leader = True
             await self._on_leader()
             return True
-        self.is_leader = await try_acquire(self._factory, self.owner)
+        self.is_leader = await try_acquire(self._factory, self.owner,
+                                           lease_name=self.lease_name)
         if self.is_leader:
             logger.info("本进程成为后台任务 leader（%s）", self.owner)
             try:
@@ -121,7 +130,8 @@ class LeaderGuard:
                 pass
             try:
                 was_leader = self.is_leader
-                now_ok = await try_acquire(self._factory, self.owner)
+                now_ok = await try_acquire(self._factory, self.owner,
+                                           lease_name=self.lease_name)
                 self.is_leader = now_ok
                 if now_ok and not was_leader:
                     logger.info("本进程成为后台任务 leader（%s），启动后台任务", self.owner)
@@ -144,7 +154,7 @@ class LeaderGuard:
                 self._task.cancel()
         if self.is_leader:
             try:
-                await release(self._factory, self.owner)
+                await release(self._factory, self.owner, lease_name=self.lease_name)
             except Exception as e:  # noqa: BLE001
                 logger.warning("释放后台任务租约失败（%s）: %s", self.owner, e)
             self.is_leader = False

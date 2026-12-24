@@ -67,6 +67,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.sql_rule import SqlAuditRule
+from services.review_snapshot import build_ruleset_digest
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +155,11 @@ def split_statements(normalized: str) -> List[str]:
     if seg:
         out.append(seg)
     return out
+
+
+def count_statements(sql: str) -> int:
+    """快速数一遍语句条数（用于建单前的语句上限校验，避免超大脚本拖垮评估）。"""
+    return len(split_statements(normalize_sql(sql)))
 
 
 _LITERAL_RE = re.compile(r"'(?:[^'\\]|\\.|'')*'|\"(?:[^\"\\]|\\.|\"\")*\"")
@@ -731,6 +737,9 @@ def evaluate_sync(
         "fallback_used": fallback,
         "normalized": normalized,
         "statement_count": len(stmts),
+        # 审核证据快照（4.3）用：本次评估生效的规则集规模与摘要
+        "rules_count": len(rules),
+        "ruleset_digest": build_ruleset_digest(rules),
     }
 
 

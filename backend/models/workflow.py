@@ -74,6 +74,9 @@ class SqlWorkflow(Base):
     # 审批时内容指纹 sha256(sql_content \x00 instance_id \x00 database_name)，
     # 执行前复核；老工单 NULL = 不校验（当年批准的内容已无法还原）。
     sql_hash = Column(String(64), nullable=True)
+    # 审核证据快照（CHG-2026-12-18-01 4.3）：建单那一刻的规则集摘要 / 结论 /
+    # 命中明细（JSON）。老工单 NULL = 无留痕，不补造。
+    review_snapshot = Column(Text, nullable=True)
 
     # ── 回滚单（CHG-2026-12-18-01 4.2）────────────────────────────────────
     # kind: change | rollback。回滚单本身也是一张普通工单（同样要走规则评估、

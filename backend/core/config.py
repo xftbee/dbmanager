@@ -154,6 +154,12 @@ class Settings(BaseSettings):
     # 上万条回滚语句拖垮规则评估与审批页
     ROLLBACK_MAX_STATEMENTS: int = 500
 
+    # 审核证据快照（CHG-2026-12-18-01 4.3）
+    # 快照最多保存多少条命中（超出保留 hit_total，且不改变 risk/action 结论）
+    REVIEW_SNAPSHOT_MAX_HITS: int = 200
+    # 建单时 SQL 语句数上限：超限直接拒绝提交，避免评估与快照被超大脚本拖垮
+    SQL_MAX_STATEMENTS: int = 1000
+
     # 后台任务选主（多 worker 下只让一个进程注册调度器/评估器/升级/巡检等）
     # 关闭后每个 worker 都会启动后台任务 —— 只在明确单 worker 部署时关闭
     LEADER_ELECTION_ENABLED: bool = True

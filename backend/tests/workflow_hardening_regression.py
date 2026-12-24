@@ -17,6 +17,9 @@ J. 处置动作 SQL_ACTIONS 收口：走统一执行入口（有 attempt、不�
 K. 多 worker 选主：抢/续/抢过期租约/释放；双 LeaderGuard 只有一个成为 leader
 L. 回滚预案与回滚单（4.2）：解析口径 / 反向语句逆序·转义·排除生成列 /
    DDL 与 DML 真库端到端 / 回滚单走审批 / 幂等消费与 409 面 / block override
+M. 审核证据快照（4.3）：字段完整 / 超 200 条截断且保留 hit_total 与结论 /
+   单字段截断 500 / ruleset_digest 顺序无关且随规则改动变化 / 建单落库与
+   详情返回 / 列表不返回快照 / 老单 NULL 不补造 / 超语句上限 400 不落库
 
 测试数据统一 `__wh_` 前缀，跑完自清理（含 lease 与 attempt；审计日志保留不删）。
 
@@ -24,6 +27,7 @@ L. 回滚预案与回滚单（4.2）：解析口径 / 反向语句逆序·转义
     cd backend && source venv/bin/activate && python tests/workflow_hardening_regression.py
 """
 import asyncio
+import json
 import logging
 import os
 import sys
@@ -37,7 +41,7 @@ logging.disable(logging.CRITICAL)
 
 import httpx  # noqa: E402
 from httpx import ASGITransport  # noqa: E402
-from sqlalchemy import delete, select, text  # noqa: E402
+from sqlalchemy import delete, func, select, text  # noqa: E402
 
 import main  # noqa: E402
 from core.config import settings  # noqa: E402
@@ -559,6 +563,27 @@ async def test_remediation_routes_through_workflow():
 # ── K. 多 worker 选主 ────────────────────────────────────────────────────
 
 async def test_leader_election():
+    # 用独立租约名：运行中的后端进程同样持有 background_jobs 租约，共用一行时
+    # follower 接管的 2s 窗口内可能被后端下一次续租抢先拿走，用例变成看运气。
+    orig_name = leader.LEASE_NAME
+    test_name = "__wh_test_lease"
+    leader.LEASE_NAME = test_name
+    try:
+        async with AsyncSessionLocal() as db:
+            await db.execute(delete(SchedulerLease).where(SchedulerLease.name == test_name))
+            await db.commit()
+        await _leader_election_body()
+    finally:
+        leader.LEASE_NAME = orig_name
+        try:
+            async with AsyncSessionLocal() as db:
+                await db.execute(delete(SchedulerLease).where(SchedulerLease.name == test_name))
+                await db.commit()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def _leader_election_body():
     await leader.release(AsyncSessionLocal, "wh-owner-a")
     eq("抢到空租约", await leader.try_acquire(AsyncSessionLocal, "wh-owner-a"), True)
     eq("他人不能抢", await leader.try_acquire(AsyncSessionLocal, "wh-owner-b"), False)
@@ -754,6 +779,7 @@ async def test_rollback_e2e():
     eq("回滚单 sql_hash", rb_wf.get("sql_hash"),
        wf_svc.compute_sql_hash((plan or {}).get("sql_content") or "", INST_MYSQL.id, RB_DB))
     eq("回滚单不自建预案", rb_wf.get("rollback_plan"), None)
+    eq("回滚单响应带 review_snapshot", (rb_wf.get("review_snapshot") or {}).get("version"), 1)
 
     rp2 = await CLIENT.post(f"/api/v1/workflow/{wf_ddl}/rollback", headers=AUTH)
     eq("已有在途回滚单时再申请 409", rp2.status_code, 409)
@@ -866,6 +892,181 @@ async def test_rollback_e2e():
         wf_svc.evaluate_rules = orig_eval
 
 
+# ── M. 审核证据快照（4.3）─────────────────────────────────────────────────
+
+def _fake_rule(code: str, action: str, severity: str, pattern: str = "x"):
+    import re
+    from services.sql_rule_service import CompiledRule
+    return CompiledRule(
+        id=1, code=code, name=code, match_type="regex", action=action,
+        severity=severity, statement_type="UPDATE", scope_type="global",
+        scope_value="", priority=100, description="d", suggestion="s",
+        applies_to_type="", regex=re.compile(pattern), is_builtin=False)
+
+
+def test_review_snapshot_pure():
+    from services import review_snapshot as rs
+    from services import sql_rule_service as rules
+
+    analysis = rules.evaluate_sync("UPDATE orders SET status='x' WHERE id=1")
+    snap = rs.build_review_snapshot(analysis, db_type="mysql", instance_id=7)
+    eq("快照 version=1", snap.get("version"), 1)
+    eq("快照 action 与评估一致", snap.get("action"), analysis.get("action"))
+    eq("快照 risk_level 与评估一致", snap.get("risk_level"), analysis.get("risk_level"))
+    eq("快照 statement_count", snap.get("statement_count"), analysis.get("statement_count"))
+    eq("快照 hit_total=命中数", snap.get("hit_total"), len(analysis.get("hits") or []))
+    check("快照带 ruleset_digest",
+          str(snap.get("ruleset_digest") or "").startswith("sha256:"),
+          snap.get("ruleset_digest"))
+    check("快照不存 SQL 原文",
+          "UPDATE orders" not in json.dumps(snap, ensure_ascii=False))
+    eq("未截断 hits_truncated=false", snap.get("hits_truncated"), False)
+    eq("快照带 db_type/instance_id", (snap.get("db_type"), snap.get("instance_id")), ("mysql", 7))
+    check("快照带判定时间", bool(snap.get("evaluated_at")))
+    if snap.get("hits"):
+        h = snap["hits"][0]
+        for k in ("rule_id", "code", "name", "action", "severity",
+                  "statement_index", "matched_type", "scope_type",
+                  "description", "suggestion"):
+            check(f"命中字段含 {k}", k in h)
+
+    # 截断：hits 只留前 N 条，hit_total 保留原值，risk/action 不被改变
+    many = {
+        "action": "block", "risk_level": "CRITICAL", "statement_count": 3,
+        "fallback_used": False, "ruleset_digest": "sha256:abc", "rules_count": 9,
+        "hits": [{
+            "rule_id": i, "code": f"R{i}", "name": "n" * 600,
+            "action": "block", "severity": "HIGH", "statement_index": i,
+            "matched_type": "UPDATE", "scope_type": "global",
+            "description": "d" * 600, "suggestion": "s" * 600,
+        } for i in range(5)],
+    }
+    s2 = rs.build_review_snapshot(many, max_hits=2)
+    eq("截断后 hits 只留 2 条", len(s2.get("hits") or []), 2)
+    eq("截断后 hit_total 保留 5", s2.get("hit_total"), 5)
+    eq("截断标记 true", s2.get("hits_truncated"), True)
+    eq("截断不改 action", s2.get("action"), "block")
+    eq("截断不改 risk_level", s2.get("risk_level"), "CRITICAL")
+    eq("name 截断到 500", len(s2["hits"][0]["name"]), 500)
+    eq("description 截断到 500", len(s2["hits"][0]["description"]), 500)
+    eq("suggestion 截断到 500", len(s2["hits"][0]["suggestion"]), 500)
+
+    # digest：顺序无关；规则动作/等级/模式改动都会变
+    r1 = _fake_rule("A", "block", "HIGH")
+    r2 = _fake_rule("B", "warn", "MEDIUM")
+    d1 = rs.build_ruleset_digest([r1, r2])
+    check("digest 带 sha256: 前缀", d1.startswith("sha256:"), d1[:24])
+    eq("digest 与规则顺序无关", rs.build_ruleset_digest([r2, r1]), d1)
+    check("规则动作变更 digest 变化",
+          rs.build_ruleset_digest([r1, _fake_rule("B", "block", "MEDIUM")]) != d1)
+    check("规则等级变更 digest 变化",
+          rs.build_ruleset_digest([r1, _fake_rule("B", "warn", "CRITICAL")]) != d1)
+    check("规则模式变更 digest 变化",
+          rs.build_ruleset_digest([r1, _fake_rule("B", "warn", "MEDIUM", "y")]) != d1)
+    check("规则集增删 digest 变化",
+          rs.build_ruleset_digest([r1]) != d1 and rs.build_ruleset_digest([r1, r2, r1]) != d1)
+
+    # evaluate_sync 输出带 digest / rules_count，且与独立计算一致
+    an = rules.evaluate_sync("UPDATE t SET a=1", rules=[r1, r2], fallback_used=False)
+    eq("评估结果 digest 与独立计算一致", an.get("ruleset_digest"), d1)
+    eq("评估结果 rules_count", an.get("rules_count"), 2)
+
+    # dumps/parse 往返与坏数据容忍
+    eq("快照 dumps/parse 往返",
+       (rs.parse_snapshot(rs.dumps_snapshot(snap)) or {}).get("ruleset_digest"),
+       snap.get("ruleset_digest"))
+    eq("坏 JSON 解析为 None", rs.parse_snapshot("{bad"), None)
+    eq("NULL 解析为 None", rs.parse_snapshot(None), None)
+
+
+async def test_review_snapshot_db():
+    from schemas.workflow import WorkflowCreate
+    from services import review_snapshot as rs
+
+    # 1) 建单落快照，详情返回，列表不返回（体积控制）
+    async with AsyncSessionLocal() as db:
+        body = WorkflowCreate(
+            title=f"{TAG}snap",
+            sql_content="UPDATE orders SET status='x' WHERE id=1",
+            instance_id=INST_MYSQL.id, database_name="dbmanager")
+        wf = await wf_svc.WorkflowService.create_workflow(db, body, ADMIN.id)
+        await db.commit()
+        await db.refresh(wf)
+        wf_id = wf.id
+        snap_raw = wf.review_snapshot
+        eq("建单落 review_snapshot risk 与工单一致",
+           rs.parse_snapshot(snap_raw).get("risk_level"), wf.risk_level)
+    check("建单落 review_snapshot 非空", bool(snap_raw))
+    stored = rs.parse_snapshot(snap_raw) or {}
+    eq("库内快照 version=1", stored.get("version"), 1)
+    eq("库内快照 statement_count=1", stored.get("statement_count"), 1)
+    eq("库内快照 instance_id", stored.get("instance_id"), INST_MYSQL.id)
+    check("库内快照 ruleset_digest 非空",
+          str(stored.get("ruleset_digest") or "").startswith("sha256:"))
+
+    r = await CLIENT.get(f"/api/v1/workflow/{wf_id}", headers=AUTH)
+    eq("详情返回 200", r.status_code, 200)
+    det = r.json()
+    eq("详情返回 review_snapshot", (det.get("review_snapshot") or {}).get("version"), 1)
+    eq("详情快照 digest 与库一致",
+       (det.get("review_snapshot") or {}).get("ruleset_digest"),
+       stored.get("ruleset_digest"))
+
+    rl = await CLIENT.get("/api/v1/workflow?page=1&page_size=100", headers=AUTH)
+    items = rl.json().get("items") or []
+    item = next((x for x in items if x.get("id") == wf_id), None)
+    check("列表不含 review_snapshot（避免响应过大）",
+          item is not None and item.get("review_snapshot") is None)
+
+    # 2) 老工单 NULL 不补造（执行也不补）
+    old_id = await _mk_wf(INST_MYSQL, sql="SELECT 1")
+    r = await CLIENT.get(f"/api/v1/workflow/{old_id}", headers=AUTH)
+    eq("老单详情 review_snapshot=null", r.json().get("review_snapshot"), None)
+    eq("老单库内仍为 NULL", (await _load_wf(old_id)).review_snapshot, None)
+    async with _PatchExecutor({"affected_rows": 0}):
+        r = await CLIENT.post(f"/api/v1/workflow/{old_id}/execute", headers=AUTH)
+    eq("老单执行成功", r.status_code, 200)
+    eq("执行后仍不补造快照", (await _load_wf(old_id)).review_snapshot, None)
+
+    # 3) 语句上限：超限 400 且不落库；正好等于上限可提交
+    orig_limit = settings.SQL_MAX_STATEMENTS
+    try:
+        settings.SQL_MAX_STATEMENTS = 3
+        over_sql = "SELECT 1; SELECT 2; SELECT 3; SELECT 4"
+        r = await CLIENT.post("/api/v1/workflow", headers=AUTH, json={
+            "title": f"{TAG}too_many", "sql_content": over_sql,
+            "instance_id": INST_MYSQL.id, "database_name": "dbmanager"})
+        eq("超语句上限返回 400", r.status_code, 400)
+        check("拒绝信息说明上限", "上限" in json.dumps(r.json(), ensure_ascii=False),
+              r.text[:100])
+        async with AsyncSessionLocal() as db:
+            cnt = (await db.execute(
+                select(func.count()).select_from(SqlWorkflow)
+                .where(SqlWorkflow.title == f"{TAG}too_many"))).scalar()
+        eq("超限工单未落库", cnt, 0)
+
+        try:
+            async with AsyncSessionLocal() as db:
+                await wf_svc.WorkflowService.create_workflow(
+                    db, WorkflowCreate(
+                        title=f"{TAG}too_many2", sql_content=over_sql,
+                        instance_id=INST_MYSQL.id, database_name="dbmanager"),
+                    ADMIN.id)
+            check("服务层超限抛 WorkflowError", False, "未抛异常")
+        except wf_svc.WorkflowError as e:
+            eq("服务层超限状态码 400", e.status_code, 400)
+
+        r = await CLIENT.post("/api/v1/workflow", headers=AUTH, json={
+            "title": f"{TAG}at_limit",
+            "sql_content": "SELECT 1; SELECT 2; SELECT 3",
+            "instance_id": INST_MYSQL.id, "database_name": "dbmanager"})
+        eq("正好等于语句上限可提交 201", r.status_code, 201)
+        eq("上限内工单也带快照",
+           (r.json().get("review_snapshot") or {}).get("statement_count"), 3)
+    finally:
+        settings.SQL_MAX_STATEMENTS = orig_limit
+
+
 # ── 主流程 ───────────────────────────────────────────────────────────────
 
 async def main_async():
@@ -908,6 +1109,8 @@ async def main_async():
         await test_leader_election()
         test_rollback_parse()
         await test_rollback_e2e()
+        test_review_snapshot_pure()
+        await test_review_snapshot_db()
     except Exception as e:  # noqa: BLE001
         import traceback
         traceback.print_exc()

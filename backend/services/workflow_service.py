@@ -229,6 +229,13 @@ class WorkflowService:
         MySQL 实例配的「禁止 DELETE」在他提工单时不会被评估到。这里补一次实例
         查询拿 db_type —— 提工单不是热路径，多一次查询换判定准确是值得的。
         """
+        from core.config import settings
+        stmt_count = rule_engine.count_statements(body.sql_content)
+        if stmt_count > int(settings.SQL_MAX_STATEMENTS):
+            raise WorkflowError(
+                f"SQL 语句数 {stmt_count} 超过上限 {settings.SQL_MAX_STATEMENTS}，"
+                "请拆分后分批提交", 400)
+
         db_type = None
         env = None
         try:
@@ -245,6 +252,19 @@ class WorkflowService:
 
         analysis = await evaluate_rules(db, body.sql_content,
                                         db_type=db_type, instance_id=body.instance_id)
+
+        # 审核证据快照（4.3）：建单那一刻的规则判定留痕。快照失败不阻断建单 ——
+        # 不能因为一份留痕把合法变更挡在系统外；但测试会盯住它必须落库。
+        review_snapshot = None
+        try:
+            from services import review_snapshot as review_snap
+            review_snapshot = review_snap.dumps_snapshot(
+                review_snap.build_review_snapshot(
+                    analysis, db_type=db_type, instance_id=body.instance_id))
+        except Exception as e:  # pragma: no cover - 纯内存序列化，失败只记日志
+            from core.logger import logger
+            logger.warning(f"审核快照生成失败（不阻断建单）：{e}")
+
         wf = SqlWorkflow(
             title=body.title,
             sql_content=body.sql_content,
@@ -257,6 +277,7 @@ class WorkflowService:
             applicant_id=applicant_id,
             env=env,
             sql_hash=compute_sql_hash(body.sql_content, body.instance_id, body.database_name),
+            review_snapshot=review_snapshot,
         )
         db.add(wf)
         await db.flush()
@@ -683,6 +704,14 @@ class WorkflowService:
             raise WorkflowError(
                 f"原工单 #{orig.id} 已有 {inflight} 张在途回滚单，请先处理完再提交", 409)
 
+        from core.config import settings as _settings
+        plan_sql = plan.sql_content or ""
+        stmt_count = sql_rule_service.count_statements(plan_sql)
+        if stmt_count > int(_settings.SQL_MAX_STATEMENTS):
+            raise WorkflowError(
+                f"回滚 SQL 语句数 {stmt_count} 超过上限 {_settings.SQL_MAX_STATEMENTS}",
+                400)
+
         db_type = None
         try:
             inst = await db.get(DbInstance, orig.instance_id)
@@ -691,7 +720,7 @@ class WorkflowService:
             db_type = None
 
         analysis = await evaluate_rules(
-            db, plan.sql_content, db_type=db_type, instance_id=orig.instance_id)
+            db, plan_sql, db_type=db_type, instance_id=orig.instance_id)
         blocked = analysis.get("action") == "block"
         risk = analysis.get("risk_level") or "HIGH"
         if blocked:
@@ -700,6 +729,16 @@ class WorkflowService:
             rank = sql_rule_service.SEVERITY_RANK
             if rank.get(risk, 0) < rank.get("HIGH", 2):
                 risk = "HIGH"
+
+        # 回滚单照常落审核快照（记录的是原始规则判定，risk 特例上提见 rollback_override）
+        review_snapshot = None
+        try:
+            from services import review_snapshot as review_snap
+            review_snapshot = review_snap.dumps_snapshot(
+                review_snap.build_review_snapshot(
+                    analysis, db_type=db_type, instance_id=orig.instance_id))
+        except Exception as e:  # pragma: no cover
+            logger.warning(f"回滚工单审核快照生成失败（不阻断提交）：{e}")
 
         wf = SqlWorkflow(
             title=(f"回滚工单：{orig.title}")[:255],
@@ -717,6 +756,7 @@ class WorkflowService:
             kind="rollback",
             parent_id=orig.id,
             rollback_override=blocked,
+            review_snapshot=review_snapshot,
         )
         db.add(wf)
         await db.flush()

@@ -359,8 +359,15 @@ async function executeWorkflow(id: number) {
   }
 }
 
-function openDetail(wf: any) {
+async function openDetail(wf: any) {
   selectedWorkflow.value = wf
+  // 列表接口不返回 review_snapshot（命中明细可能很大），打开详情时补拉完整详情
+  try {
+    const full: any = await workflowApi.get(wf.id)
+    if (full && selectedWorkflow.value?.id === wf.id) selectedWorkflow.value = full
+  } catch {
+    // 拉取失败时保留列表里的基础信息，详情页照常展示
+  }
 }
 
 // ── 辅助样式函数 ──────────────────────────────────────────────

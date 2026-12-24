@@ -67,6 +67,8 @@ class WorkflowResponse(BaseModel):
     template_id: Optional[int] = None
     # 审批时内容指纹；老工单为 None（不校验）。attempts 只返回最近 10 条
     sql_hash: Optional[str] = None
+    # 审核证据快照（4.3）：仅详情/创建/回滚响应返回；老单为 None = 无留痕
+    review_snapshot: Optional[dict] = None
     attempts: list[WorkflowAttemptInfo] = Field(default_factory=list)
     # 回滚单（4.2）：kind=rollback 时 parent_id 指向原单；原单的 rollback_plan 为最近预案
     kind: str = "change"
