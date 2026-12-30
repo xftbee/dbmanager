@@ -143,8 +143,14 @@ async def lifespan(app: FastAPI):
         from services.user_service import UserService
         from services.knowledge_service import init_knowledge_data
         await UserService.ensure_admin_exists(db)
-        await init_knowledge_data(db)
+        kb_stats = await init_knowledge_data(db)
         await db.commit()
+        if kb_stats and any(kb_stats.get(k) for k in ("categories", "sections", "articles")):
+            logger.info(
+                "✅ 知识库已同步：新增分类 %s / 章节 %s / 文章 %s（已存在跳过 %s）",
+                kb_stats.get("categories", 0), kb_stats.get("sections", 0),
+                kb_stats.get("articles", 0), kb_stats.get("skipped", 0),
+            )
     logger.info("✅ 数据库初始化完成")
 
     # 告警规则模板：幂等 seed（表空则插入，已有则按代码里的阈值更新）。

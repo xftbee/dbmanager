@@ -13,16 +13,16 @@
 | Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
 | Node | 22.x |
 | 后端 API 路由 | 306 条 /api/v1（39 个 endpoint 模块）+ /metrics + /api/health |
-| Service 服务 | 81 个顶层文件（`services/` 含 metrics 子目录共 113 个 .py） |
+| Service 服务 | 83 个顶层文件（`services/` 含 metrics 子目录共 114 个 .py） |
 | ORM 模型 | 56 张表（28 个模型文件） |
 | Pydantic Schema | 27 个文件 |
 | 前端页面 | 41 条页面路由（63 个 .vue：views 58 + components 4 + App.vue） |
 | 前端 API 层 | 26 个 TypeScript 文件 |
 | Pinia Store | 4 个 |
 | 采集指标 | 167 个 `dbm_*`（通用 + 各库专属 + 主机） |
-| 回归套件 | 32 套（`tests/run_all.py`）+ 3 个 HTTP 冒烟脚本 |
+| 回归套件 | 33 套（`tests/run_all.py`）+ 3 个 HTTP 冒烟脚本 |
 | 支持数据库类型 | 13 种（M5 新增 Oracle，thin 模式无需 Instant Client） |
-| 知识库文档 | 75 篇（14 种数据库） |
+| 知识库文档 | 93 篇（14 种数据库 82 篇 + 分片键设计专题 11 篇） |
 | 外部依赖进程 | 1 个（VictoriaMetrics:8428，本地二进制）；Docker 仅用于生产容器化 |
 | 后端端口 | 8000 |
 | 前端端口 | 5173（开发） |
@@ -392,13 +392,14 @@ dbmanager/
 │   │   ├── connection_service.py # 连接服务
 │   │   ├── monitor_service.py   # 监控数据采集（连接数/线程/缓冲池/慢查询/锁）
 │   │   ├── dashboard_service.py # 监控大盘聚合数据
-│   │   ├── knowledge_service.py # 知识库管理
+│   │   ├── knowledge_service.py # 知识库管理 + 启动时幂等差量同步（GET_LOCK 防并发重复）
 │   │   ├── knowledge_seed_mysql.py    # MySQL 知识种子（10 篇）
-│   │   ├── knowledge_seed_pg.py       # PostgreSQL 知识种子（7 篇）
-│   │   ├── knowledge_seed_mongo.py    # MongoDB 知识种子（14 篇）
-│   │   ├── knowledge_seed_oracle.py   # Oracle 知识种子（4 篇）
-│   │   ├── knowledge_seed_sqlserver.py # SQL Server 知识种子（4 篇）
-│   │   ├── knowledge_seed_others.py   # 其他 8 种数据库（各 4 篇）
+│   │   ├── knowledge_seed_pg.py       # PostgreSQL 8 篇 + Greenplum 2 篇
+│   │   ├── knowledge_seed_mongo.py    # MongoDB 知识种子（12 篇）
+│   │   ├── knowledge_seed_oracle.py   # Oracle 知识种子（7 篇）
+│   │   ├── knowledge_seed_sqlserver.py # SQL Server 知识种子（5 篇）
+│   │   ├── knowledge_seed_others.py   # Redis/CH/SR/Doris/TiDB/OB/openGauss/DM8
+│   │   ├── knowledge_seed_sharding.py # 分片键设计专题（8 章节 11 篇行业案例）
 │   │   ├── ai_service.py       # AI SQL 生成（Ollama/OpenAI 兼容 + SSRF 防护）
 │   │   ├── explain_service.py  # 执行计划分析
 │   │   ├── workflow_service.py # 工单审批 + SQL 高危检测
@@ -568,7 +569,7 @@ dbmanager/
 │   │   │   │   ├── MaskingRulesView.vue        # 脱敏规则
 │   │   │   │   └── SensitiveDataDiscoveryView.vue # 敏感数据发现
 │   │   │   ├── scheduler/SchedulerView.vue     # 定时任务
-│   │   │   ├── knowledge/KnowledgeView.vue     # 数据库知识库
+│   │   │   ├── knowledge/KnowledgeView.vue     # 知识库（数据库 + 分片键专题）
 │   │   │   ├── audit/AuditView.vue             # SQL 审计日志
 │   │   │   ├── users/                           # 用户权限
 │   │   │   │   ├── UsersView.vue               # 用户管理
@@ -661,7 +662,7 @@ dbmanager/
 | 新增 API 端点 | `endpoints/xxx.py` + `router.py` + `schemas/xxx.py` + `services/xxx_service.py` |
 | 新增前端页面 | `views/xxx/XxxView.vue` + `router/index.ts` + `api/xxx.ts` |
 | 新增数据库表 | `models/xxx.py`（继承 Base）+ `init_db()` 导入；老库补列用 `_ADD_COLUMNS` |
-| 新增知识库文档 | `services/knowledge_seed_xxx.py`（SQL INSERT） |
+| 新增知识库文档 | `services/knowledge_seed_xxx.py` 加文章列表，登记到 `knowledge_service._article_groups()`；重启自动差量补齐（无需手工 INSERT） |
 | 新增脱敏规则 | `schemas/masking.py` + `services/masking_service.py` |
 | 新增监控指标 | `services/monitor_service.py` + `schemas/monitor.py` + `endpoints/monitor.py` |
 | 新增定时任务 | `services/scheduler_service.py`（APScheduler） |
@@ -891,19 +892,25 @@ monitor_service / metrics_exporter  →  GET /metrics?target=N  →  VictoriaMet
 
 路由：`/knowledge`
 
-- 75 篇内置文档，覆盖 14 种数据库
-- 4 大分类：安装部署 / 日常管理 / SQL 参考 / 监控巡检
-- 全文搜索
+- 93 篇内置文档：14 种数据库 82 篇 + 分片键设计专题 11 篇
+- 14 种数据库分类：每类 4 章（安装部署 / 管理维护 / 常用 SQL / 监控巡查）
+- 专题分类「分片键设计」（`db_type=sharding`，排在首位）：8 个行业章节
+  选型方法论 / 电商交易 / 金融支付 / 社交与 IM / SaaS 多租户 / 物联网与日志 / 物流与出行 / 反模式与迁移
+- 启动时 `init_knowledge_data()` **幂等差量同步**：按 (分类, 章节, 标题) 补缺，不覆盖已有内容；
+  多 worker 用 MySQL `GET_LOCK('dbm_kb_seed')` 串行化，避免并发插重复
+- 全文搜索（标题/正文/标签/摘要）；RAG 索引按需增量处理新文章（`POST /ai/rag/reindex`）
+- 内置文章不可编辑/删除；自定义文章按管理员权限增删改
 
-| 数据库 | 文档数 | 说明 |
-|--------|--------|------|
+| 分类 | 文档数 | 说明 |
+|------|--------|------|
+| 分片键设计（专题） | 11 篇 | 方法论 2、电商 2、金融支付 1、社交与 IM 2、SaaS 1、IoT 与日志 1、物流出行 1、反模式与迁移 1 |
 | MySQL | 10 篇 | 5.7/8.0/9.0 安装、MGR、主从 GTID、版本差异、Prometheus |
-| PostgreSQL | 7 篇 | 安装/管理/SQL/监控 + 高可用/复制/插件 |
-| MongoDB | 14 篇 | 安装/管理/SQL/监控全覆盖 |
-| Redis | 4 篇 | 安装/管理/SQL/监控 |
-| Oracle | 4 篇 | 含 RAC/DataGuard/RMAN/PDB |
-| SQL Server | 4 篇 | |
-| ClickHouse/TiDB/OceanBase/openGauss/StarRocks/Doris/Greenplum/DM8 | 各 4 篇 | |
+| PostgreSQL / Greenplum | 8 / 2 篇 | 安装/管理/SQL/监控 + 高可用/复制/插件 |
+| MongoDB | 12 篇 | 安装/管理/SQL/监控 + 集群 |
+| Redis | 10 篇 | 单机 + Cluster |
+| Oracle | 7 篇 | 含 RAC/DataGuard/RMAN/PDB |
+| SQL Server | 5 篇 | |
+| ClickHouse/TiDB/OceanBase/openGauss/StarRocks/Doris/DM8 | 各 4 篇 | |
 
 ### 14. 数据权限（四层）
 
@@ -970,7 +977,7 @@ list_recent_alerts    search_knowledge
 
 #### RAG 知识增强（`services/rag_service.py`）
 
-- 不引入向量库：75 篇 → 372 分块（600 字/重叠 80），`bge-m3` 1024 维存 `kb_embeddings.embedding`(JSON)
+- 不引入向量库：93 篇按 600 字/重叠 80 分块，`bge-m3` 1024 维存 `kb_embeddings.embedding`(JSON)；新增文档后调索引接口增量处理
 - 进程内暴力余弦，毫秒级；文档量上万再换 pgvector/Milvus
 - 幂等重建：以 `(article_id, chunk_index, model)` 判重
 - 接口：`GET /ai/rag/status`、`POST /ai/rag/search`、`POST /ai/rag/reindex`（仅 admin）
@@ -1385,9 +1392,9 @@ MCP 对接（Claude Desktop / Cursor）：
 | `alert_channels` | AlertChannel | 告警渠道 |
 | `backup_tasks` | BackupTask | 备份任务 |
 | `scheduled_backups` | ScheduledBackup | 定时备份计划 |
-| `kb_categories` | KbCategory | 知识库分类（14 种数据库） |
-| `kb_sections` | KbSection | 知识库章节（安装/管理/SQL/监控） |
-| `kb_articles` | KbArticle | 知识库文章（75 篇） |
+| `kb_categories` | KbCategory | 知识库分类（14 种数据库 + 分片键设计专题） |
+| `kb_sections` | KbSection | 知识库章节（数据库 4 章通用；专题按行业自定义） |
+| `kb_articles` | KbArticle | 知识库文章（93 篇内置） |
 | `instance_permissions` | InstancePermission | 权限申请 |
 | `user_instance_access` | UserInstanceAccess | 用户有效权限 |
 | `alert_events` | AlertEvent | 告警事件（含 `source=baseline` 基线异常、`dedup_key` 抑制键） |
@@ -1499,7 +1506,7 @@ MCP 对接（Claude Desktop / Cursor）：
 | `/ops` | OpsLayout | 运维管理（多 Tab） |
 | `/backup` | BackupView | 备份恢复 |
 | `/diagnostics` | DiagnosticsView | 智能诊断 |
-| `/knowledge` | KnowledgeView | 数据库知识库 |
+| `/knowledge` | KnowledgeView | 知识库（数据库 + 分片键设计专题） |
 | `/workflow` | WorkflowView | SQL 工单审批流 |
 | `/masking` | MaskingRulesView | 数据脱敏规则 |
 | `/sensitive-data` | SensitiveDataDiscoveryView | 敏感数据发现 |
@@ -2565,6 +2572,18 @@ follower 定期重试抢，leader 挂了（TTL 60s 过期）follower 接管。�
 - `ruleset_digest` 覆盖整张生效规则集，不只命中项；否则新增一条规则时旧单摘要不变，
   「当时规则集是否不同」答不上来。
 
+### 70. 知识库种子「分类非空就跳过」让老库永远缺新文档
+
+`init_knowledge_data` 最初只有 `COUNT(categories) > 0 → return`：新库正常，**已初始化的老库再也不会导入**
+后续新增的文章。实测种子 82 篇而库里只有 75 篇，差 7 篇静默缺失；这次加「分片键设计专题」若沿用旧逻辑，
+线上老库根本看不到新模块。
+做法：改为每次启动按 `(category_id, section_id, title)` 差量补齐（已有内容原样保留、不覆盖），
+并加 MySQL `GET_LOCK('dbm_kb_seed', 30)` 串行化——多 worker 的 lifespan 会同时进入，先查后插在并发下会插两份。
+**锁要用独立连接持有**（`bind.connect()` 开的 `lock_conn`）：`session.commit()` 会把连接还回池，
+之后在同 session 上 `RELEASE_LOCK` 可能落到另一条连接，而 MySQL 只认持有锁的那条连接 → 锁泄漏。
+`finally` 里先 `RELEASE_LOCK` 再关 `lock_conn`（关连接本身也会释放锁）；非 MySQL 场景捕获异常退回无锁执行。
+专题分类的章节与数据库分类不同（行业章节 vs 通用四章），用 `CATEGORY_SECTION_DEFS` 按分类覆盖。
+
 ---
 
-*最后更新：2026-12-24（审核证据快照 4.3：规则集摘要 / 命中明细 / 截断不改结论 / 语句上限 / 老单不补造 / 详情页展示）*
+*最后更新：2026-12-30（知识库分片键设计专题：8 行业章节 11 篇案例 / 启动差量同步 + GET_LOCK / 旧库种子漂移补齐 / 回归套件 33 套）*

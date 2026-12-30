@@ -166,6 +166,14 @@ def build_suites(full: bool) -> List[Dict]:
             "timeout": 300,
         },
         {
+            "name": "knowledge_sharding",
+            "title": "知识库分片键专题（内容契约 / 增量同步 / 并发幂等 / HTTP）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "knowledge_sharding_regression.py")],
+            "needs": ["mysql"],
+            "timeout": 120,
+        },
+        {
             "name": "topology",
             "title": "拓扑回归（成环/爆炸半径/风暴合并）",
             "layer": "L2",
