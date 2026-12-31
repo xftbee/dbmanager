@@ -27,19 +27,22 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import secrets
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import httpx
 import jwt
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 
+from core.config import settings
 from core.encryption import decrypt_password, encrypt_password
 from core.logger import logger
-from models.access import SsoProvider
+from models.access import SsoAuthState, SsoLoginCode, SsoProvider
 from models.user import User
 
 
@@ -69,6 +72,130 @@ def pop_pending(state: str) -> Optional[Dict[str, Any]]:
     if exp < time.time():
         return None
     return payload
+
+
+# ── 持久化版本（跨 worker / 重启；修复 issue #8） ────────────────────────
+STATE_COOKIE = "dbm_oidc_state"
+_STATE_TTL = 600
+_LOGIN_CODE_TTL = 60
+
+
+def _sha(value: str) -> str:
+    return hashlib.sha256((value or "").encode("utf-8")).hexdigest()
+
+
+def _utcnow_naive() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+async def put_state(db, state: str, payload: Dict[str, Any], *,
+                    binding: str, provider_id: int, ttl: int = _STATE_TTL) -> None:
+    """保存 OIDC pending state，并绑定发起登录的浏览器 Cookie 值。
+
+    `binding` 只存哈希；回调时必须由同一浏览器携带同值 Cookie 才能消费，
+    否则攻击者可以拿自己发起的 state+code 诱导受害者回调（登录 CSRF）。
+    """
+    now = _utcnow_naive()
+    db.add(SsoAuthState(
+        state_hash=_sha(state),
+        provider_id=int(provider_id),
+        payload=json.dumps(payload, ensure_ascii=False),
+        binding_hash=_sha(binding),
+        expires_at=now + timedelta(seconds=int(ttl)),
+        created_at=now,
+    ))
+    await db.execute(delete(SsoAuthState).where(SsoAuthState.expires_at < now))
+    await db.flush()
+
+
+async def pop_state(db, state: str, *, binding: Optional[str]) -> Optional[Dict[str, Any]]:
+    """原子消费 state：过期 / 已使用 / Cookie 绑定不符都返回 None。"""
+    if not state or not binding:
+        return None
+    digest = _sha(state)
+    row = await db.get(SsoAuthState, digest)
+    now = _utcnow_naive()
+    if row is None:
+        return None
+    exp = row.expires_at
+    if exp is not None and exp.tzinfo is not None:
+        exp = exp.replace(tzinfo=None)
+    if exp is None or exp < now:
+        return None
+    if not hmac.compare_digest(str(row.binding_hash), _sha(binding)):
+        return None
+    res = await db.execute(delete(SsoAuthState).where(SsoAuthState.state_hash == digest))
+    await db.flush()
+    if getattr(res, "rowcount", 0) != 1:
+        return None
+    try:
+        return json.loads(row.payload)
+    except Exception:
+        return None
+
+
+async def issue_login_code(db, user_id: int, ttl: int = _LOGIN_CODE_TTL) -> str:
+    """生成 redirect 模式的一次性短期登录码（替代把 token 放进 URL query）。"""
+    code = secrets.token_urlsafe(32)
+    now = _utcnow_naive()
+    db.add(SsoLoginCode(
+        code_hash=_sha(code),
+        user_id=int(user_id),
+        expires_at=now + timedelta(seconds=int(ttl)),
+        created_at=now,
+    ))
+    await db.execute(delete(SsoLoginCode).where(
+        SsoLoginCode.expires_at < now - timedelta(minutes=10)))
+    await db.flush()
+    return code
+
+
+async def consume_login_code(db, code: str) -> Optional[int]:
+    """一次性消费登录码，返回 user_id；无效/过期/已使用返回 None。"""
+    if not code:
+        return None
+    digest = _sha(code)
+    now = _utcnow_naive()
+    row = await db.get(SsoLoginCode, digest)
+    if row is None:
+        return None
+    exp = row.expires_at
+    if exp is not None and exp.tzinfo is not None:
+        exp = exp.replace(tzinfo=None)
+    if exp is None or exp < now or row.consumed_at is not None:
+        return None
+    # 条件更新保证并发兑换只有一个成功
+    res = await db.execute(
+        update(SsoLoginCode)
+        .where(SsoLoginCode.code_hash == digest,
+               SsoLoginCode.consumed_at.is_(None),
+               SsoLoginCode.expires_at >= now)
+        .values(consumed_at=now)
+    )
+    await db.flush()
+    if getattr(res, "rowcount", 0) != 1:
+        return None
+    return int(row.user_id)
+
+
+def validate_redirect_target(target: str) -> str:
+    """校验 post_login_redirect：只允许站内相对路径或 SSO_ALLOWED_REDIRECT_ORIGINS 白名单。"""
+    raw = str(target or "").strip()
+    if not raw:
+        raise ValueError("post_login_redirect 为空")
+    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        raise ValueError("post_login_redirect 含非法字符")
+    if raw.startswith("/") and not raw.startswith("//"):
+        return raw
+    allowed = set(getattr(settings, "SSO_ALLOWED_REDIRECT_ORIGINS", []) or [])
+    parsed = urlparse(raw)
+    origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else ""
+    if parsed.scheme in ("http", "https") and origin in allowed:
+        return raw
+    raise ValueError(
+        "post_login_redirect 仅允许站内相对路径，或配置在 "
+        "SSO_ALLOWED_REDIRECT_ORIGINS 白名单中的来源"
+    )
 
 
 # ── 配置读写 ─────────────────────────────────────────────────────────────

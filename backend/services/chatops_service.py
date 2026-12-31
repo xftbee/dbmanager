@@ -349,36 +349,74 @@ class ChatOpsService:
 
     @classmethod
     async def _cmd_sql(cls, db: AsyncSession, user: User, arg: str) -> str:
-        sql = arg.strip().rstrip(";")
-        if not sql:
+        # issue #6：ChatOps 的 sql 指令必须与 /query/execute 走同一条链路 ——
+        # 只读校验用 ensure_readonly_sql（挡 INTO OUTFILE / FOR UPDATE / 可写 CTE），
+        # 权限走统一数据访问策略（表列范围 / 行过滤改写 / 结果脱敏）。原先只判
+        # 「实例级 access + 正则黑名单」，表级授权、行过滤、脱敏全部绕过。
+        from core.sql_safety import ensure_readonly_sql, SqlSafetyError
+        from services import data_access_policy as dap
+        from services import sql_scope
+
+        raw_sql = arg.strip()
+        if not raw_sql:
             return "用法：sql SELECT ... （仅支持只读查询）"
-        if not cls._is_readonly(sql):
-            return "只允许只读查询（SELECT / SHOW / DESC / EXPLAIN），且不能包含多条语句。"
+        try:
+            sql = ensure_readonly_sql(raw_sql, "ChatOps 查询")
+        except SqlSafetyError as e:
+            return str(e)
+
         inst = await cls._default_instance(db, user)
         if not inst:
             return "没有可用实例。"
         if user.role != "admin" and not await PermissionService.check_user_access(db, user.id, inst.id):
             return f"你没有 {inst.name} 的访问权限。"
 
+        db_type = (inst.db_type or "").lower()
+        if db_type in ("mysql", "tidb", "oceanbase", "mariadb", "doris", "starrocks"):
+            target_db = inst.database or "information_schema"
+        elif db_type in ("postgresql", "greenplum", "opengauss"):
+            target_db = inst.database or "postgres"
+        else:
+            return f"{inst.db_type} 暂不支持 ChatOps 查询。"
+
+        try:
+            policy = await dap.resolve(
+                db, inst.id, target_db,
+                user_id=user.id, role=user.role, username=user.username,
+            )
+            decision = policy.check(sql)
+        except dap.AccessDenied as e:
+            return f"权限不足：{e}"
+        except sql_scope.RowFilterError as e:
+            return f"该授权上的行过滤配置不可用：{e}"
+        if not decision.allowed:
+            return f"查询被访问策略拒绝：{decision.reason}"
+        exec_sql = decision.sql or sql
+        scope_tables = decision.tables
+
         from services.db_executor import MySQLExecutor, PostgreSQLExecutor
         password = InstanceService.get_decrypted_password(inst)
-        db_type = (inst.db_type or "").lower()
         started = time.time()
         try:
             if db_type in ("mysql", "tidb", "oceanbase", "mariadb", "doris", "starrocks"):
-                res = await MySQLExecutor.execute_query(inst, password, "information_schema", sql, limit=50)
-            elif db_type in ("postgresql", "greenplum", "opengauss"):
-                res = await PostgreSQLExecutor.execute_query(inst, password, "postgres", sql, limit=50)
+                res = await MySQLExecutor.execute_query(inst, password, target_db, exec_sql, limit=50)
             else:
-                return f"{inst.db_type} 暂不支持 ChatOps 查询。"
+                res = await PostgreSQLExecutor.execute_query(inst, password, target_db, exec_sql, limit=50)
         except Exception as e:  # noqa: BLE001
             await AuditService.log_action(db, user_id=user.id, username=user.username,
                                           action_type="chatops_query", status="error",
                                           connection_id=inst.id, connection_name=inst.name,
                                           sql_text=sql[:1000], error_message=str(e)[:300],
                                           execution_time_ms=(time.time() - started) * 1000)
-            return f"查询失败：{str(e)[:300]}"
+            return "查询失败：请检查 SQL 语法与数据库连接。"
 
+        res = res or {}
+        if res.get("columns"):
+            try:
+                res = policy.mask(res, tables=scope_tables)
+            except Exception as e:  # noqa: BLE001 - 脱敏失败必须闭合
+                logger.error("ChatOps 脱敏失败 user=%s inst=%s: %s", user.username, inst.id, e)
+                return "结果脱敏未能生效，已阻止返回。"
         rows = res.get("rows") or []
         columns = res.get("columns") or []
         await AuditService.log_action(db, user_id=user.id, username=user.username,
@@ -386,7 +424,7 @@ class ChatOpsService:
                                       connection_id=inst.id, connection_name=inst.name,
                                       sql_text=sql[:1000], affected_rows=len(rows),
                                       execution_time_ms=(time.time() - started) * 1000,
-                                      detail="ChatOps 只读查询")
+                                      detail=f"ChatOps 只读查询；策略 {policy.describe()}")
         if not rows:
             return "查询完成，无数据返回。"
         header = " | ".join(str(c) for c in columns[:8]) if columns else ""

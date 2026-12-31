@@ -130,13 +130,28 @@ def strip_sql_comments(sql: str) -> str:
     return _LINE_COMMENT_RE.sub(" ", text)
 
 
+# 字面量与带引号标识符（单引号 / 双引号 / 反引号；MySQL 的 '' 与 \\ 转义一并处理）
+_LITERAL_RE = re.compile(
+    r"'(?:[^'\\]|\\.|'')*'|\"(?:[^\"\\]|\\.|\"\")*\"|`(?:[^`]|``)*`",
+    re.S,
+)
+
+
+def _mask_literals(sql: str) -> str:
+    """把字符串字面量与带引号标识符替换成空格，避免内容里的关键字误判。"""
+    return _LITERAL_RE.sub(" ", sql)
+
+
 def ensure_readonly_sql(sql: str, label: str = "SQL") -> str:
     """
-    强制语句为只读（导出/预览类接口专用）。
+    强制语句为只读（导出/预览 / ChatOps 查询专用）。
 
-    - 去注释后，语句必须以 SELECT/SHOW/DESC(RIBE)/EXPLAIN/WITH 开头
+    - 去注释后，语句必须以 SELECT/SHOW/DESC(RIBE)/EXPLAIN/WITH/USE 开头
     - 不允许多语句（内部出现分号即拒绝，结尾一个分号允许）
-    - 禁止 SELECT ... INTO OUTFILE/DUMPFILE 写文件
+    - 禁止写文件（INTO OUTFILE/DUMPFILE）与读取服务器文件（LOAD_FILE）
+    - 禁止加锁读（FOR UPDATE / LOCK IN SHARE MODE）
+    - 以 WITH 开头的可写 CTE（WITH ... DELETE/UPDATE/INSERT）同样拒绝
+    - 禁止 SLEEP/BENCHMARK 这类拖垮连接的函数
 
     :return: 清理后的 SQL
     :raises SqlSafetyError: 非只读语句或含堆叠语句
@@ -149,6 +164,14 @@ def ensure_readonly_sql(sql: str, label: str = "SQL") -> str:
         raise SqlSafetyError(f"{label}仅允许只读查询（SELECT/SHOW/DESC/EXPLAIN）")
     if ";" in text:
         raise SqlSafetyError(f"{label}不允许包含多条语句")
-    if re.search(r"\binto\s+(out|dump)file\b", lowered):
+    scanned = _mask_literals(lowered)
+    if re.search(r"\binto\s+(out|dump)file\b", scanned):
         raise SqlSafetyError(f"{label}不允许写文件（INTO OUTFILE/DUMPFILE）")
+    if re.search(r"\bload_file\s*\(|\bsleep\s*\(|\bbenchmark\s*\(", scanned):
+        raise SqlSafetyError(f"{label}不允许调用 LOAD_FILE/SLEEP/BENCHMARK")
+    if re.search(r"\bfor\s+update\b|\block\s+in\s+share\s+mode\b", scanned):
+        raise SqlSafetyError(f"{label}不允许加锁读（FOR UPDATE / LOCK IN SHARE MODE）")
+    if lowered.startswith("with") and re.search(
+            r"\b(insert|update|delete|replace|merge)\b", scanned):
+        raise SqlSafetyError(f"{label}不允许在 WITH 语句中执行写操作")
     return text

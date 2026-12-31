@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     APP_NAME: str = "DBManager"
     APP_VERSION: str = "1.0.0"
     DEBUG: bool = False
+    APP_ENV: str = "development"   # development / production，生产环境强制校验密钥
 
     # Security
     # P0 修复：SECRET_KEY 必须从环境变量读取固定值
@@ -35,11 +36,23 @@ class Settings(BaseSettings):
     MAX_QUERY_ROWS: int = 5000
     QUERY_TIMEOUT_SECONDS: int = 30
 
+    # 允许非管理员访问的内网主机白名单（主机名 / IP / CIDR）。
+    # 留空时普通用户只能测试公网地址；管理员不受此限（仅禁云元数据与链路本地）。
+    DB_ALLOWED_HOSTS: List[str] = []
+
     # Security headers
     # P2 修复：安全相关配置
     LOGIN_MAX_ATTEMPTS: int = 5       # 登录最大尝试次数
     LOGIN_WINDOW_SECONDS: int = 300   # 登录窗口（秒）
     LOGIN_LOCKOUT_SECONDS: int = 900  # 锁定时间（秒）
+    # 反向代理场景：仅当直连对端在 TRUSTED_PROXIES 内时才信任 X-Forwarded-For，
+    # 否则客户端可伪造 XFF 绕过按 IP 的维度。直连公网部署请保持 false。
+    TRUST_PROXY_HEADERS: bool = False
+    TRUSTED_PROXIES: List[str] = ["127.0.0.1", "::1"]
+
+    # OIDC redirect 模式落点白名单：允许跳转到的外部 origin（如 https://dbm.example.com）。
+    # 留空时只允许站内相对路径（/...），防止 post_login_redirect 变成开放重定向。
+    SSO_ALLOWED_REDIRECT_ORIGINS: List[str] = []
 
     # Concurrency & Performance
     WORKERS_COUNT: int = 1         # uvicorn worker 数量（生产建议 CPU*2+1）
@@ -194,22 +207,51 @@ def _env_file_value(env_file: str, key: str) -> str:
     return ""
 
 
+# 仓库里出现过的公开示例值：任何人拿到源码都知道，生产环境出现即视为未配置
+_INSECURE_SECRETS = {
+    "change-this-in-production-32chars-min",
+    "CHANGE_ME_USE_A_LONG_RANDOM_STRING_AT_LEAST_32_CHARS",
+}
+_INSECURE_ENCRYPTION_KEYS = {
+    "CHANGE_ME_USE_FERNET_GENERATE_KEY_OUTPUT",
+}
+
+
 def _warn_insecure_defaults():
     import os
     env_file = os.path.join(os.path.dirname(__file__), "..", ".env")
 
     secret = os.environ.get("SECRET_KEY") or _env_file_value(env_file, "SECRET_KEY")
+    enc = settings.ENCRYPTION_KEY or ""
+    is_prod = str(settings.APP_ENV or "").lower() in ("production", "prod")
+
+    if is_prod:
+        problems = []
+        if not secret or secret in _INSECURE_SECRETS:
+            problems.append("SECRET_KEY 未设置或仍为公开示例值")
+        if not enc or enc in _INSECURE_ENCRYPTION_KEYS:
+            problems.append("ENCRYPTION_KEY 未设置或仍为示例值")
+        if problems:
+            raise RuntimeError(
+                "生产环境（APP_ENV=production）密钥配置不合规：" + "；".join(problems)
+                + "。请按 README「Docker 部署」生成并固定 SECRET_KEY / ENCRYPTION_KEY。"
+            )
+
     if not secret:
         logger.warning(
             "⚠️  [SECURITY] SECRET_KEY 未从环境变量或 .env 读取，使用随机临时密钥。"
             "重启服务后所有 JWT token 将失效！生产环境请在 backend/.env 中设置固定 SECRET_KEY。"
         )
-    if not settings.ENCRYPTION_KEY:
+    elif secret in _INSECURE_SECRETS:
+        logger.warning("⚠️  [SECURITY] SECRET_KEY 仍为公开示例值，请立即更换为随机密钥。")
+    if not enc:
         logger.warning(
             "⚠️  [SECURITY] ENCRYPTION_KEY 未设置，将从 SECRET_KEY 派生。"
             "若 SECRET_KEY 变化，已存储的数据库密码将无法解密！"
             "生产环境请在 .env 中设置固定 ENCRYPTION_KEY（使用 Fernet.generate_key() 生成）。"
         )
+    elif enc in _INSECURE_ENCRYPTION_KEYS:
+        logger.warning("⚠️  [SECURITY] ENCRYPTION_KEY 仍为示例值，请立即更换。")
 
 
 _warn_insecure_defaults()

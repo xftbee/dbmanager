@@ -1,3 +1,4 @@
+import logging
 import time
 from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,7 +17,12 @@ from services.db_executor import (
     OracleExecutor
 )
 from core.security import get_current_user
+from core.net_guard import (
+    HostNotAllowed, validate_db_host, describe_connection_error,
+)
 from models.user import User
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/instances", tags=["实例管理"])
 
@@ -54,6 +60,12 @@ async def create_instance(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    if current_user.role == "readonly":
+        raise HTTPException(status_code=403, detail="只读账号不能创建实例")
+    try:
+        await validate_db_host(body.host, current_user.role)
+    except HostNotAllowed as e:
+        raise HTTPException(status_code=400, detail=str(e))
     try:
         return await InstanceService.create_instance(db, body, current_user.id)
     except ValueError as e:
@@ -65,8 +77,9 @@ async def get_instances_with_databases(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """获取所有实例及其数据库（用于权限申请）"""
-    return await InstanceService.get_instances_with_databases(db)
+    """获取当前用户可见实例及其数据库（管理员看全部，其余仅本人创建/已授权）"""
+    return await InstanceService.get_instances_with_databases(
+        db, current_user.id, current_user.role)
 
 
 @router.get("/health")
@@ -151,6 +164,13 @@ async def update_instance(
     if not instance:
         raise HTTPException(status_code=404, detail="实例不存在")
     _check_instance_ownership(instance, current_user)
+    if current_user.role == "readonly":
+        raise HTTPException(status_code=403, detail="只读账号不能修改实例")
+    if body.host:
+        try:
+            await validate_db_host(body.host, current_user.role)
+        except HostNotAllowed as e:
+            raise HTTPException(status_code=400, detail=str(e))
     # 变更前快照，用于 diff（密码不参与比较，也不进时间轴）
     # env 必须在观测字段里：把 prod 改成 dev 等于把该实例的审批门槛从 3 级降到 1 级，
     # 是治理里最典型的「降级绕过」路径，不留痕就查不出来是谁改的。
@@ -194,6 +214,8 @@ async def delete_instance(
     if not instance:
         raise HTTPException(status_code=404, detail="实例不存在")
     _check_instance_ownership(instance, current_user)
+    if current_user.role == "readonly":
+        raise HTTPException(status_code=403, detail="只读账号不能删除实例")
     await InstanceService.delete_instance(db, instance_id)
     return {"message": "删除成功"}
 
@@ -209,7 +231,13 @@ async def test_instance(
     if not instance:
         raise HTTPException(status_code=404, detail="实例不存在")
     _check_instance_ownership(instance, current_user)
-    
+    if current_user.role == "readonly":
+        raise HTTPException(status_code=403, detail="只读账号不能发起连接测试")
+    try:
+        await validate_db_host(instance.host, current_user.role)
+    except HostNotAllowed as e:
+        return InstanceTestResult(success=False, message=str(e))
+
     password = InstanceService.get_decrypted_password(instance)
     Executor = get_executor(instance.db_type)
     
@@ -231,7 +259,8 @@ async def test_instance(
         latency = (time.time() - start) * 1000
         return InstanceTestResult(success=True, message="连接成功", latency_ms=latency)
     except Exception as e:
-        return InstanceTestResult(success=False, message=str(e))
+        logger.warning("实例连接测试失败 id=%s: %s", instance_id, e)
+        return InstanceTestResult(success=False, message=describe_connection_error(e))
 
 
 @router.post("/test-new", response_model=InstanceTestResult)
@@ -239,8 +268,16 @@ async def test_new_instance(
     body: InstanceCreate,
     current_user: User = Depends(get_current_user)
 ):
-    """测试新实例连接"""
+    """测试新实例连接（只读账号禁用，主机按角色做 SSRF 校验）"""
+    if current_user.role == "readonly":
+        raise HTTPException(status_code=403, detail="只读账号不能发起连接测试")
+    try:
+        await validate_db_host(body.host, current_user.role)
+    except HostNotAllowed as e:
+        return InstanceTestResult(success=False, message=str(e))
     Executor = get_executor(body.db_type)
+    if not Executor:
+        return InstanceTestResult(success=False, message="不支持的数据库类型")
     
     start = time.time()
     try:
@@ -284,7 +321,8 @@ async def test_new_instance(
         latency = (time.time() - start) * 1000
         return InstanceTestResult(success=True, message="连接成功", latency_ms=latency)
     except Exception as e:
-        return InstanceTestResult(success=False, message=str(e))
+        logger.warning("新实例连接测试失败 host=%s db_type=%s: %s", body.host, body.db_type, e)
+        return InstanceTestResult(success=False, message=describe_connection_error(e))
 
 
 @router.post("/{instance_id}/load-metadata")
@@ -295,6 +333,13 @@ async def load_instance_metadata(
     db: AsyncSession = Depends(get_db)
 ):
     """加载实例元数据（数据库列表）"""
+    instance = await InstanceService.get_instance(db, instance_id)
+    if not instance:
+        raise HTTPException(status_code=404, detail="实例不存在")
+    if current_user.role != "admin" and instance.created_by != current_user.id:
+        from services.permission_service import PermissionService
+        if not await PermissionService.check_instance_access(db, current_user.id, instance_id):
+            raise HTTPException(status_code=403, detail="您没有权限查看此实例")
     result = await InstanceService.load_metadata(db, instance_id)
     
     if result.get("success"):

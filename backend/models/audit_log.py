@@ -7,7 +7,7 @@ class AuditLog(Base):
     __tablename__ = "audit_logs"
 
     id = Column(Integer, primary_key=True, index=True)
-    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     username = Column(String(50), nullable=False)
     # 操作类型：login / logout / query / export / import / schema_view
     action_type = Column(String(30), nullable=False, default="query", index=True)

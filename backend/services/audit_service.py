@@ -41,7 +41,7 @@ class AuditService:
 
         audit = AuditLog(
             user_id=user_id,
-            username=username,
+            username=username or "anonymous",
             action_type=action_type,
             connection_id=connection_id,
             connection_name=connection_name,

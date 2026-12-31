@@ -1,7 +1,8 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
+from core.token_guard import enforce_token_scope
 from .endpoints import auth, users, connections, instances, query, audit, permissions, monitor, knowledge, ops, workflow, masking, dashboard, tablespace, lock, scheduler, ai, sensitive_data, backup, alert, aiops, chatops, changes, topology, slo, cases, triage, verifications, metric_catalog, alert_templates, schema_diff, sql_rules, switchover, approval, sso, maintenance, oncall, playbook
 
-api_router = APIRouter(prefix="/api/v1")
+api_router = APIRouter(prefix="/api/v1", dependencies=[Depends(enforce_token_scope)])
 
 api_router.include_router(auth.router)
 api_router.include_router(users.router)

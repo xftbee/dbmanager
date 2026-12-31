@@ -60,6 +60,8 @@ _ADD_COLUMNS = [
     ("users", "auth_source", "VARCHAR(20) NOT NULL DEFAULT 'local'"),
     ("users", "external_id", "VARCHAR(200) NULL"),
     ("users", "sso_provider_id", "INT NULL"),
+    # 会话版本号：登出时 +1，令该用户已签发的 access/refresh token 全部失效
+    ("users", "token_version", "INT NOT NULL DEFAULT 0"),
     ("sql_workflows", "approval_plan", "TEXT NULL"),
     ("sql_workflows", "current_level", "INT DEFAULT 1"),
     ("sql_workflows", "total_levels", "INT DEFAULT 0"),
@@ -107,6 +109,9 @@ _ADD_COLUMNS = [
 # 放宽可空：SSO 用户没有本地密码
 _LOOSEN_NULLABLE = [
     ("users", "hashed_password", "VARCHAR(200) NULL"),
+    # 登录失败/限流/SSO 失败等匿名审计事件没有 user_id；原先 NOT NULL 会让
+    # 「记录审计」这一步本身 500，反而把限流/失败响应变成内部错误
+    ("audit_logs", "user_id", "INT NULL"),
 ]
 
 _ADD_INDEXES = [

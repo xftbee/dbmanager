@@ -1,19 +1,21 @@
 """SSO 端点：LDAP 直接登录、OIDC 授权码流程、提供方管理。"""
 
+import hmac
 import json
 import secrets
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.security import (check_login_rate_limit, clear_login_failures,
-                           create_access_token, create_refresh_token,
-                           get_current_admin, get_current_user,
-                           record_login_failure)
+from core.config import settings
+from core.security import (create_access_token, create_refresh_token,
+                           get_client_ip, get_current_admin, get_current_user)
+from services import login_guard
 from db.database import get_db
 from models.access import SsoProvider
 from models.user import User
@@ -54,9 +56,10 @@ class ProviderUpdate(BaseModel):
 def _issue_token(user: User) -> Token:
     from datetime import datetime, timezone
     user.last_login = datetime.now(timezone.utc)
+    tv = int(getattr(user, "token_version", 0) or 0)
     return Token(
-        access_token=create_access_token({"sub": str(user.id)}),
-        refresh_token=create_refresh_token({"sub": str(user.id)}),
+        access_token=create_access_token({"sub": str(user.id)}, token_version=tv),
+        refresh_token=create_refresh_token({"sub": str(user.id)}, token_version=tv),
         token_type="bearer",
         user=UserResponse.model_validate(user),
     )
@@ -105,15 +108,16 @@ async def ldap_login(
     db: AsyncSession = Depends(get_db),
 ):
     """LDAP 直接校验（用户名密码走 LDAP，不再查本地密码）。"""
-    client_ip = request.client.host if request.client else None
+    client_ip = get_client_ip(request)
     rate_key = f"{client_ip or 'unknown'}|ldap:{body.username}"
-    err = check_login_rate_limit(rate_key)
+    err = await login_guard.check_login_rate_limit(db, rate_key)
     if err:
         await AuditService.log_action(
             db=db, user_id=None, username=body.username,
             action_type="login", status="blocked", client_ip=client_ip,
             detail=f"SSO-LDAP 登录限流: {err}",
         )
+        await db.commit()
         raise HTTPException(429, err)
 
     provider = await _get_provider(db, body.provider_id)
@@ -126,15 +130,16 @@ async def ldap_login(
         user = await sso_service.map_user(db, provider, identity)
         await db.commit()
     except ValueError as e:
-        record_login_failure(rate_key)
+        await login_guard.record_login_failure(db, rate_key)
         await AuditService.log_action(
             db=db, user_id=None, username=body.username,
             action_type="login", status="fail", client_ip=client_ip,
             detail=f"SSO-LDAP 失败: {e}",
         )
+        await db.commit()
         raise HTTPException(401, str(e))
 
-    clear_login_failures(rate_key)
+    await login_guard.clear_login_failures(db, rate_key)
     token = _issue_token(user)
     await db.commit()
     await AuditService.log_action(
@@ -149,9 +154,10 @@ async def ldap_login(
 @router.get("/oidc/{provider_id}/authorize")
 async def oidc_authorize(
     provider_id: int,
+    response: Response,
     db: AsyncSession = Depends(get_db),
 ):
-    """返回授权地址。前端拿到后自行跳转（优于后端 302：SPA 能保留来源页）。"""
+    """返回授权地址并下发浏览器绑定 Cookie（state 只对发起登录的浏览器有效）。"""
     provider = await _get_provider(db, provider_id)
     if provider.type != "oidc":
         raise HTTPException(400, "该提供方不是 OIDC 类型")
@@ -159,19 +165,33 @@ async def oidc_authorize(
     cfg = sso_service.load_config(provider)
     state = secrets.token_urlsafe(24)
     nonce = secrets.token_urlsafe(24)
-    sso_service.put_pending(state, {
-        "provider_id": provider.id, "nonce": nonce, "type": "oidc",
-    })
+    # state 落库并绑定 HttpOnly Cookie：多 worker 可用，且回调必须是同一浏览器
+    await sso_service.put_state(
+        db, state, {"provider_id": provider.id, "nonce": nonce, "type": "oidc"},
+        binding=state, provider_id=provider.id,
+    )
     try:
         url = sso_service.oidc_authorize_url(cfg, state, nonce)
     except ValueError as e:
         raise HTTPException(400, str(e))
+    is_prod = str(settings.APP_ENV or "").lower() in ("production", "prod")
+    response.set_cookie(
+        key=sso_service.STATE_COOKIE,
+        value=state,
+        max_age=sso_service._STATE_TTL,
+        httponly=True,
+        samesite="lax",
+        secure=is_prod,
+        path="/api/v1/sso/oidc",
+    )
     return {"authorize_url": url, "state": state}
 
 
 @router.get("/oidc/{provider_id}/callback")
 async def oidc_callback(
     provider_id: int,
+    request: Request,
+    response: Response,
     code: Optional[str] = Query(None),
     state: Optional[str] = Query(None),
     error: Optional[str] = Query(None),
@@ -180,20 +200,29 @@ async def oidc_callback(
 ):
     """授权码回调。
 
-    `format=redirect` 时 302 到提供方配置的 `post_login_redirect`（把 token 拼在
-    query 上）；默认返回 JSON，供前端 popup 模式或自动化测试使用。
+    - 必须由发起登录的同一浏览器（携带 state Cookie）回调，防止登录 CSRF；
+    - `format=redirect` 只携带**一次性短期登录码** `login_code`，不再把
+      access/refresh token 拼进 URL（浏览器历史 / 代理日志都会留痕）；
+      前端/调用方用 `POST /sso/oidc/exchange` 换取 Token；
+    - 默认返回 JSON，供前端 popup 模式或自动化测试使用。
     """
     if error:
         raise HTTPException(400, f"提供方返回错误：{error}")
     if not code or not state:
         raise HTTPException(400, "缺少 code 或 state")
 
-    pending = sso_service.pop_pending(state)
+    cookie_state = request.cookies.get(sso_service.STATE_COOKIE) or ""
+    if not cookie_state or not hmac.compare_digest(state, cookie_state):
+        raise HTTPException(400, "state 校验失败：请在同一浏览器中重新发起登录")
+
+    pending = await sso_service.pop_state(db, state, binding=cookie_state)
     if not pending:
-        # 一次性：拿不到就是过期或重放
+        # 一次性：拿不到就是过期、已使用或绑定不符
         raise HTTPException(400, "state 无效或已过期，请重新发起登录")
     if int(pending.get("provider_id")) != int(provider_id):
         raise HTTPException(400, "state 与提供方不匹配")
+    # 先提交 state 消费，避免后续失败导致 state 可重放
+    await db.commit()
 
     provider = await _get_provider(db, provider_id)
     if provider.type != "oidc":
@@ -215,6 +244,7 @@ async def oidc_callback(
             action_type="login", status="fail",
             detail=f"SSO-OIDC 失败: {e}",
         )
+        await db.commit()
         raise HTTPException(401, str(e))
 
     token = _issue_token(user)
@@ -229,10 +259,47 @@ async def oidc_callback(
         target = cfg.get("post_login_redirect")
         if not target:
             raise HTTPException(400, "未配置 post_login_redirect，无法重定向")
+        try:
+            target = sso_service.validate_redirect_target(target)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        login_code = await sso_service.issue_login_code(db, user.id)
+        await db.commit()
         sep = "&" if "?" in target else "?"
-        return RedirectResponse(
-            f"{target}{sep}access_token={token.access_token}"
-            f"&refresh_token={token.refresh_token}")
+        resp = RedirectResponse(
+            f"{target}{sep}login_code={quote(login_code)}", status_code=302)
+        resp.delete_cookie(sso_service.STATE_COOKIE, path="/api/v1/sso/oidc")
+        return resp
+
+    response.delete_cookie(sso_service.STATE_COOKIE, path="/api/v1/sso/oidc")
+    return token
+
+
+class OidcExchangeRequest(BaseModel):
+    login_code: str
+
+
+@router.post("/oidc/exchange", response_model=Token)
+async def oidc_exchange_code(
+    request: Request,
+    body: OidcExchangeRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """用 redirect 模式的一次性 login_code 换取 Token（60 秒有效、仅能用一次）。"""
+    user_id = await sso_service.consume_login_code(db, body.login_code)
+    if user_id is None:
+        raise HTTPException(401, "登录码无效、已过期或已使用，请重新登录")
+    user = await db.get(User, user_id)
+    if not user or not user.is_active:
+        raise HTTPException(401, "用户不存在或已禁用")
+    token = _issue_token(user)
+    await db.commit()
+    await AuditService.log_action(
+        db=db, user_id=user.id, username=user.username,
+        action_type="login", status="success",
+        client_ip=get_client_ip(request),
+        detail="SSO-OIDC 一次性登录码换取 Token",
+    )
     return token
 
 

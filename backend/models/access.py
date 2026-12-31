@@ -113,3 +113,52 @@ class ApiToken(Base):
     last_used_at = Column(DateTime(timezone=True), nullable=True)
     revoked_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+# ── 令牌吊销记录（登出 / refresh rotation 一次性消费，跨进程/重启持久） ──────
+class RevokedToken(Base):
+    """已吊销或已消费的 JWT（只存 sha256 哈希，不存原文）。。
+
+    `expires_at` 用于惰性清理：过期后的令牌本来就会被 exp 校验拒绝，记录可删。
+    """
+    __tablename__ = "token_revocations"
+
+    token_hash = Column(String(64), primary_key=True)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    revoked_at = Column(DateTime, nullable=False)
+    reason = Column(String(30), nullable=False, default="revoked")
+
+
+# ── 登录失败计数（落库，多 worker / 重启后仍生效） ────────────────────────
+class LoginAttempt(Base):
+    """登录失败计数：key = `客户端IP|用户名`（或 `IP|ldap:用户名`）。"""
+    __tablename__ = "login_attempts"
+
+    attempt_key = Column(String(255), primary_key=True)
+    count = Column(Integer, nullable=False, default=0)
+    first_at = Column(DateTime, nullable=False)
+    updated_at = Column(DateTime, nullable=True)
+
+
+# ── OIDC 授权 state / 一次性登录码（落库，多 worker 可用） ────────────────
+class SsoAuthState(Base):
+    """OIDC pending state：一次性消费，带 TTL，绑定发起登录的浏览器 Cookie。"""
+    __tablename__ = "sso_auth_states"
+
+    state_hash = Column(String(64), primary_key=True)
+    provider_id = Column(Integer, nullable=False)
+    payload = Column(Text, nullable=False)          # JSON（nonce 等，不含明文 token）
+    binding_hash = Column(String(64), nullable=False)  # 浏览器 Cookie 值的哈希
+    expires_at = Column(DateTime, nullable=False, index=True)
+    created_at = Column(DateTime, nullable=False)
+
+
+class SsoLoginCode(Base):
+    """redirect 模式的一次性换 token 登录码（替代把 access/refresh 放进 URL）。"""
+    __tablename__ = "sso_login_codes"
+
+    code_hash = Column(String(64), primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    consumed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False)

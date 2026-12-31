@@ -9,11 +9,19 @@ services:
     container_name: dbmanager-backend
     restart: unless-stopped
     environment:
-      - APP_ENV=production
-      - SECRET_KEY=${SECRET_KEY:-change-this-in-production-32chars-min}
-      - DATABASE_URL=mysql+aiomysql://root:@127.0.0.1:3306/dbmanager
-      - ACCESS_TOKEN_EXPIRE_MINUTES=1440
-      - CORS_ORIGINS=http://localhost,http://localhost:80,https://yourdomain.com
+      APP_ENV: production
+      # SECRET_KEY / ENCRYPTION_KEY 不提供默认值：缺失时 compose 直接报错退出。
+      # 公开默认值等于把 JWT 签名与凭据加密密钥写进仓库，任何拿到代码的人
+      # 都能伪造管理员 token 或解密已存实例密码。生成方式见 README「Docker 部署」。
+      SECRET_KEY: "${SECRET_KEY:?SECRET_KEY is required, see README Docker deployment}"
+      ENCRYPTION_KEY: "${ENCRYPTION_KEY:?ENCRYPTION_KEY is required, see README Docker deployment}"
+      DATABASE_URL: mysql+aiomysql://root:@127.0.0.1:3306/dbmanager
+      ACCESS_TOKEN_EXPIRE_MINUTES: 1440
+      # 配置项名是 BACKEND_CORS_ORIGINS（pydantic-settings 按 JSON 数组解析），
+      # 之前写成 CORS_ORIGINS 从未生效过。
+      BACKEND_CORS_ORIGINS: ${BACKEND_CORS_ORIGINS:-["http://localhost","http://localhost:80"]}
+      TRUST_PROXY_HEADERS: "true"
+      TRUSTED_PROXIES: '["127.0.0.1","::1","172.16.0.0/12"]'
     volumes:
       - backend_data:/app/data
       - backend_logs:/app/logs

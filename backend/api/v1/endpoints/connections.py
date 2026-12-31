@@ -13,6 +13,9 @@ from services.db_executor import (
 )
 from core.security import get_current_user
 from core.sql_safety import validate_identifier, SqlSafetyError
+from core.net_guard import (
+    HostNotAllowed, validate_db_host, describe_connection_error,
+)
 from models.user import User
 
 router = APIRouter(prefix="/connections", tags=["数据库连接"])
@@ -64,6 +67,12 @@ async def create_connection(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    if current_user.role == "readonly":
+        raise HTTPException(status_code=403, detail="只读账号不能创建连接")
+    try:
+        await validate_db_host(body.host, current_user.role)
+    except HostNotAllowed as e:
+        raise HTTPException(status_code=400, detail=str(e))
     return await ConnectionService.create_connection(db, body, current_user.id)
 
 
@@ -85,6 +94,13 @@ async def update_connection(
     db: AsyncSession = Depends(get_db)
 ):
     await _get_owned_connection(db, conn_id, current_user)
+    if current_user.role == "readonly":
+        raise HTTPException(status_code=403, detail="只读账号不能修改连接")
+    if body.host:
+        try:
+            await validate_db_host(body.host, current_user.role)
+        except HostNotAllowed as e:
+            raise HTTPException(status_code=400, detail=str(e))
     conn = await ConnectionService.update_connection(db, conn_id, body)
     if not conn:
         raise HTTPException(status_code=404, detail="连接不存在")
@@ -98,6 +114,8 @@ async def delete_connection(
     db: AsyncSession = Depends(get_db)
 ):
     await _get_owned_connection(db, conn_id, current_user)
+    if current_user.role == "readonly":
+        raise HTTPException(status_code=403, detail="只读账号不能删除连接")
     success = await ConnectionService.delete_connection(db, conn_id)
     if not success:
         raise HTTPException(status_code=404, detail="连接不存在")
@@ -116,11 +134,15 @@ async def test_connection(
     if not executor:
         raise HTTPException(status_code=400, detail=f"不支持的数据库类型: {conn.db_type}")
     
-    if conn.db_type == "redis":
-        success, msg, latency = await executor.test_connection(conn, password)
-    else:
-        success, msg, latency = await executor.test_connection(conn, password)
-    
+    if current_user.role == "readonly":
+        raise HTTPException(status_code=403, detail="只读账号不能发起连接测试")
+    try:
+        await validate_db_host(conn.host, current_user.role)
+    except HostNotAllowed as e:
+        return ConnectionTestResult(success=False, message=str(e), latency_ms=0)
+    success, msg, latency = await executor.test_connection(conn, password)
+    if not success:
+        msg = describe_connection_error(msg, conn.db_type)
     return ConnectionTestResult(success=success, message=msg, latency_ms=latency)
 
 
@@ -130,7 +152,13 @@ async def test_new_connection(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """Test a connection without saving it"""
+    """Test a connection without saving it（只读账号禁用，主机按角色做 SSRF 校验）"""
+    if current_user.role == "readonly":
+        raise HTTPException(status_code=403, detail="只读账号不能发起连接测试")
+    try:
+        await validate_db_host(body.host, current_user.role)
+    except HostNotAllowed as e:
+        return ConnectionTestResult(success=False, message=str(e), latency_ms=0)
     from models.connection import DbConnection
     temp_conn = DbConnection(
         name=body.name, db_type=body.db_type,
@@ -141,6 +169,8 @@ async def test_new_connection(
     if not executor:
         raise HTTPException(status_code=400, detail=f"不支持的数据库类型: {body.db_type}")
     success, msg, latency = await executor.test_connection(temp_conn, body.password or "")
+    if not success:
+        msg = describe_connection_error(msg, body.db_type)
     return ConnectionTestResult(success=success, message=msg, latency_ms=latency)
 
 

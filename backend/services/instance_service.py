@@ -1,5 +1,5 @@
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, delete
+from sqlalchemy import select, delete, or_
 from typing import Optional, List
 import json
 from datetime import datetime
@@ -152,7 +152,11 @@ class InstanceService:
             
             return result
         except Exception as e:
-            return {"success": False, "message": str(e)}
+            import logging
+            logging.getLogger(__name__).warning(
+                "加载实例 #%s 元数据失败: %s", instance_id, e)
+            from core.net_guard import describe_connection_error
+            return {"success": False, "message": describe_connection_error(e)}
 
     @staticmethod
     async def _load_oracle_metadata(instance: DbInstance, password: Optional[str]) -> dict:
@@ -292,18 +296,39 @@ class InstanceService:
         await db.flush()
 
     @staticmethod
-    async def get_instances_with_databases(db: AsyncSession) -> List[dict]:
-        """获取所有实例及其数据库（用于权限申请）"""
-        instances = await InstanceService.get_instances(db, 0, "admin")
+    async def get_instances_with_databases(
+        db: AsyncSession, user_id: int, role: str
+    ) -> List[dict]:
+        """获取当前用户可见的实例及其数据库（管理员看全部，其余仅本人创建或已授权实例）。
+
+        之前固定以 admin 身份拉全量，普通用户可枚举全公司实例名与库名 ——
+        与实例权限体系（UserInstanceAccess）的目标直接冲突。
+        """
+        if role == "admin":
+            instances = await InstanceService.get_instances(db, user_id, role)
+        else:
+            from models.permission import UserInstanceAccess
+            granted_ids = list((await db.execute(
+                select(UserInstanceAccess.instance_id).where(
+                    UserInstanceAccess.user_id == user_id
+                )
+            )).scalars().all())
+            cond = [DbInstance.created_by == user_id]
+            if granted_ids:
+                cond.append(DbInstance.id.in_(granted_ids))
+            rows = await db.execute(
+                select(DbInstance).where(or_(*cond))
+                .order_by(DbInstance.group_name, DbInstance.name)
+            )
+            instances = list(rows.scalars().all())
+
         result = []
-        
         for instance in instances:
             databases = await InstanceService.get_instance_databases(db, instance.id)
             result.append({
                 "id": instance.id,
                 "name": instance.name,
                 "db_type": instance.db_type,
-                "databases": [db.name for db in databases]
+                "databases": [db.name for db in databases],
             })
-        
         return result

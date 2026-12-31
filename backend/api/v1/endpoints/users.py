@@ -72,6 +72,8 @@ async def create_my_token(
 ):
     """新建 Token。`token` 字段**只在这次响应里出现**，之后无法再取回。"""
     from services import token_service
+    if token_service.get_context(db) is not None:
+        raise HTTPException(status_code=403, detail="API Token 不能用于签发新 Token")
 
     name = (body.get("name") or "").strip()
     if not name:

@@ -33,3 +33,11 @@ env/
 # 前端构建缓存（不应入库）
 frontend/tsconfig.app.tsbuildinfo
 frontend/tsconfig.node.tsbuildinfo
+
+# 运行时产物（曾被误提交：SQLite 遗留库 / 日志 / 报告；含密码哈希与加密凭据）
+backend/db/*.db
+backend/db/*.db-journal
+backend/logs/
+backend/nohup.out
+nohup.out
+backend/*_report.html

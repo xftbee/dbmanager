@@ -183,6 +183,229 @@ async def main_test():
             err = (res or {}).get("error") or ""
             check("无实例告警查询被拒", "instance_id" in str(err), str(res)[:80])
 
+        print("\n[10] GitHub issue #10：API Token scope 全局强制")
+        r = await c.post("/api/v1/users/me/tokens",
+                         json={"name": "sec-read-token", "scopes": ["read"]}, headers=admin_h)
+        check("签发 read token", r.status_code == 201, f"{r.status_code} {r.text[:80]}")
+        tok_read, tok_read_id = (r.json()["token"], r.json()["id"]) if r.status_code == 201 else ("", None)
+        hr = {"Authorization": f"Bearer {tok_read}"}
+        r = await c.post("/api/v1/users", json={
+            "username": "sec_token_should_not_exist", "email": "sec_tok@example.com",
+            "password": "Admin@123456"}, headers=hr)
+        check("read token 调写/管理接口被拒", r.status_code == 403 and "TOKEN_READONLY" in r.text,
+              f"{r.status_code} {r.text[:80]}")
+        r = await c.post("/api/v1/users/me/tokens", json={"name": "x"}, headers=hr)
+        check("token 不能签发新 token", r.status_code == 403 and "TOKEN_CANNOT_MANAGE" in r.text,
+              f"{r.status_code} {r.text[:80]}")
+        r = await c.post("/api/v1/query/execute",
+                         json={"connection_id": 1, "database": "dbmanager", "sql": "SELECT 1 AS ok"},
+                         headers=hr)
+        check("read token 仍可执行只读查询", r.status_code == 200, f"{r.status_code} {r.text[:80]}")
+
+        r = await c.post("/api/v1/users/me/tokens",
+                         json={"name": "sec-scoped-token", "scopes": {"read": True, "instance_ids": [1]}},
+                         headers=admin_h)
+        tok_scope, tok_scope_id = (r.json()["token"], r.json()["id"]) if r.status_code == 201 else ("", None)
+        hs = {"Authorization": f"Bearer {tok_scope}"}
+        r = await c.get("/api/v1/instances/1", headers=hs)
+        check("限定实例 1 的 token 可读实例 1", r.status_code == 200, f"{r.status_code} {r.text[:60]}")
+        r = await c.get("/api/v1/instances/2", headers=hs)
+        check("限定实例 1 的 token 读实例 2 被拒",
+              r.status_code == 403 and "TOKEN_INSTANCE_SCOPE" in r.text, f"{r.status_code} {r.text[:80]}")
+        r = await c.post("/api/v1/query/export?format=json",
+                         json={"connection_id": 1, "database": "dbmanager", "sql": "SELECT 1"},
+                         headers=hs)
+        check("限定实例 token 导出实例 1 放行", r.status_code == 200, f"{r.status_code} {r.text[:80]}")
+        r = await c.post("/api/v1/query/export?format=json",
+                         json={"connection_id": 2, "database": "dbmanager", "sql": "SELECT 1"},
+                         headers=hs)
+        check("限定实例 token 导出实例 2 被拒",
+              r.status_code == 403 and "TOKEN_INSTANCE_SCOPE" in r.text, f"{r.status_code} {r.text[:80]}")
+        for tid in (tok_read_id, tok_scope_id):
+            if tid:
+                await c.delete(f"/api/v1/users/me/tokens/{tid}", headers=admin_h)
+
+        print("\n[11] GitHub issue #3/#4：实例元数据越权与枚举")
+        r = await c.get("/api/v1/instances/with-databases", headers=user_h)
+        ids = [x.get("id") for x in r.json()] if r.status_code == 200 else []
+        check("with-databases 仅返回可见实例", r.status_code == 200 and 1 in ids and 2 not in ids,
+              f"{r.status_code} ids={ids[:10]}")
+        r = await c.post("/api/v1/instances/2/load-metadata", headers=user_h)
+        check("无权限实例 load-metadata 被拒", r.status_code == 403, f"{r.status_code} {r.text[:60]}")
+        r = await c.post("/api/v1/instances/1/load-metadata", headers=user_h)
+        check("有权限实例 load-metadata 放行（或业务失败非越权）",
+              r.status_code == 200, f"{r.status_code} {r.text[:60]}")
+
+        print("\n[12] GitHub issue #5：连接测试 SSRF 与错误归类")
+        r = await c.post("/api/v1/instances/test-new",
+                         json={"name": "x", "db_type": "mysql", "host": "169.254.169.254",
+                               "port": 80, "username": "x", "password": ""}, headers=admin_h)
+        body = r.json() if r.status_code == 200 else {}
+        check("管理员也不得测云元数据地址",
+              body.get("success") is False and "元数据" in (body.get("message") or ""), str(body)[:80])
+        r = await c.post("/api/v1/instances/test-new",
+                         json={"name": "x", "db_type": "mysql", "host": "127.0.0.1",
+                               "port": 3306, "username": "root", "password": ""}, headers=user_h)
+        body = r.json() if r.status_code == 200 else {}
+        check("普通用户不得测回环/内网地址",
+              body.get("success") is False and ("公网" in (body.get("message") or "")
+                                                or "内网" in (body.get("message") or "")),
+              str(body)[:90])
+        r = await c.post("/api/v1/instances", json={
+            "name": "sec-ssrf", "db_type": "mysql", "host": "169.254.169.254", "port": 80},
+            headers=admin_h)
+        check("创建实例拦截元数据地址", r.status_code == 400, f"{r.status_code} {r.text[:60]}")
+        r = await c.post("/api/v1/connections/test", json={
+            "name": "x", "db_type": "mysql", "host": "169.254.169.254", "port": 80,
+            "username": "x", "password": ""}, headers=admin_h)
+        body = r.json() if r.status_code == 200 else {}
+        check("connections/test 拦截元数据地址",
+              body.get("success") is False and "元数据" in (body.get("message") or ""), str(body)[:80])
+        r = await c.post("/api/v1/instances/test-new",
+                         json={"name": "x", "db_type": "mysql", "host": "127.0.0.1",
+                               "port": 3399, "username": "root", "password": ""}, headers=admin_h)
+        body = r.json() if r.status_code == 200 else {}
+        msg = body.get("message") or ""
+        check("失败信息不回显底层异常原文",
+              body.get("success") is False and "Can't connect" not in msg and "Errno" not in msg
+              and "拒绝" in msg or "超时" in msg, msg[:90])
+
+        print("\n[13] GitHub issue #6：ChatOps 只读校验与访问策略")
+        from core.sql_safety import ensure_readonly_sql, SqlSafetyError
+        bad_sqls = [
+            ("SELECT * FROM t INTO OUTFILE '/tmp/x'", "写文件"),
+            ("SELECT LOAD_FILE('/etc/passwd')", "LOAD_FILE"),
+            ("SELECT * FROM t FOR UPDATE", "加锁读"),
+            ("WITH x AS (SELECT 1) DELETE FROM t", "WITH 写操作"),
+            ("SELECT SLEEP(5)", "SLEEP"),
+        ]
+        allowed_all = True
+        for bad, label in bad_sqls:
+            try:
+                ensure_readonly_sql(bad)
+                allowed_all = False
+            except SqlSafetyError:
+                pass
+        check("ensure_readonly_sql 拦截五类绕过", allowed_all)
+        try:
+            ok = ensure_readonly_sql("SELECT 'delete' AS word, 1")
+        except SqlSafetyError:
+            ok = ""
+        check("字符串字面量里的关键字不误伤", bool(ok))
+
+        from services.chatops_service import ChatOpsService
+        from db.database import AsyncSessionLocal
+        from models.user import User as UserModel
+        from sqlalchemy import select as sa_select
+        async with AsyncSessionLocal() as db:
+            admin_row = (await db.execute(sa_select(UserModel).where(UserModel.id == 1))).scalar_one()
+            out = await ChatOpsService._cmd_sql(db, admin_row,
+                                                "SELECT * FROM users INTO OUTFILE '/tmp/x'")
+            check("ChatOps sql 拦截 INTO OUTFILE", "不允许写文件" in out, out[:70])
+            out = await ChatOpsService._cmd_sql(db, admin_row,
+                                                "WITH x AS (SELECT 1) DELETE FROM audit_logs")
+            check("ChatOps sql 拦截可写 CTE", "写操作" in out, out[:70])
+            out = await ChatOpsService._cmd_sql(db, admin_row, "SELECT 1 AS ok")
+            check("ChatOps sql 正常只读查询可用", "ok" in out, out[:80])
+
+        print("\n[14] GitHub issue #7：登出吊销 refresh / 限流落库")
+        from services import login_guard, token_revocation
+        async with AsyncSessionLocal() as db:
+            key = "sec-regression-rate|user"
+            await login_guard.clear_login_failures(db, key)
+            for _ in range(5):
+                await login_guard.record_login_failure(db, key)
+                await db.commit()
+            err = await login_guard.check_login_rate_limit(db, key)
+            check("登录失败计数落库触发限流", bool(err) and "秒" in (err or ""), str(err))
+            await login_guard.clear_login_failures(db, key)
+            await db.commit()
+            err2 = await login_guard.check_login_rate_limit(db, key)
+            check("清除后限流解除", err2 is None, str(err2))
+
+        # 登出吊销 refresh：用独立登录会话，避免影响前面用例的 admin_h
+        r = await c.post("/api/v1/auth/login",
+                         json={"username": "admin", "password": "Admin@123456"})
+        sep = r.json()
+        sep_h = {"Authorization": f"Bearer {sep['access_token']}"}
+        r = await c.post("/api/v1/auth/logout", headers=sep_h)
+        check("登出成功", r.status_code == 200, str(r.status_code))
+        r = await c.post("/api/v1/auth/refresh", json={"refresh_token": sep["refresh_token"]})
+        check("登出后 refresh token 失效", r.status_code == 401, f"{r.status_code} {r.text[:80]}")
+        r = await c.get("/api/v1/users/me", headers=sep_h)
+        check("登出后 access token 失效", r.status_code == 401, f"{r.status_code} {r.text[:80]}")
+
+        print("\n[15] GitHub issue #8：OIDC state 绑定与一次性登录码")
+        from services import sso_service
+        from models.access import SsoAuthState, SsoLoginCode
+        from sqlalchemy import delete as sa_delete
+        async with AsyncSessionLocal() as db:
+            state = "sec-state-" + os.urandom(6).hex()
+            binding = "sec-bind-" + os.urandom(6).hex()
+            await sso_service.put_state(db, state, {"provider_id": 999},
+                                        binding=binding, provider_id=999)
+            await db.commit()
+            wrong = await sso_service.pop_state(db, state, binding="other")
+            check("state Cookie 绑定不符被拒", wrong is None, str(wrong))
+            got = await sso_service.pop_state(db, state, binding=binding)
+            check("同浏览器绑定可消费 state", got == {"provider_id": 999}, str(got))
+            replay = await sso_service.pop_state(db, state, binding=binding)
+            check("state 一次性（重放拿不到）", replay is None, str(replay))
+
+            code = await sso_service.issue_login_code(db, 1)
+            await db.commit()
+            uid = await sso_service.consume_login_code(db, code)
+            await db.commit()
+            check("一次性登录码可换取 user_id", uid == 1, str(uid))
+            uid2 = await sso_service.consume_login_code(db, code)
+            check("登录码重放被拒", uid2 is None, str(uid2))
+
+            try:
+                sso_service.validate_redirect_target("https://evil.example/steal")
+                bad_redirect = False
+            except ValueError:
+                bad_redirect = True
+            check("post_login_redirect 外部地址被拒", bad_redirect)
+            try:
+                ok_redirect = sso_service.validate_redirect_target("/workspace")
+            except ValueError:
+                ok_redirect = ""
+            check("站内相对路径允许", ok_redirect == "/workspace", ok_redirect)
+
+            await db.execute(sa_delete(SsoAuthState))
+            await db.execute(sa_delete(SsoLoginCode))
+            await db.commit()
+
+        r = await c.get("/api/v1/sso/oidc/1/callback", params={"code": "x", "state": "y"})
+        check("OIDC 回调无 state Cookie 被拒", r.status_code == 400 and "state" in r.text.lower(),
+              f"{r.status_code} {r.text[:80]}")
+        r = await c.post("/api/v1/sso/oidc/exchange", json={"login_code": "bogus"})
+        check("无效一次性登录码被拒", r.status_code == 401, f"{r.status_code} {r.text[:80]}")
+
+        print("\n[16] GitHub issue #2/#9：compose 密钥与仓库产物")
+        from pathlib import Path
+        repo = Path(__file__).resolve().parents[2]
+        compose = (repo / "docker-compose.yml").read_text(encoding="utf-8")
+        check("compose 无公开默认 SECRET_KEY",
+              "change-this-in-production" not in compose and "${SECRET_KEY:?" in compose)
+        check("compose 强制 ENCRYPTION_KEY 并修正 CORS 变量",
+              "${ENCRYPTION_KEY:?" in compose and "BACKEND_CORS_ORIGINS" in compose
+              and "CORS_ORIGINS=" not in compose)
+        gi = (repo / ".gitignore").read_text(encoding="utf-8")
+        check("gitignore 含运行时产物规则",
+              "backend/db/*.db" in gi and "backend/logs/" in gi and "nohup.out" in gi)
+        import subprocess
+        env_bad = os.environ.copy()
+        env_bad.update({"APP_ENV": "production",
+                        "SECRET_KEY": "change-this-in-production-32chars-min",
+                        "ENCRYPTION_KEY": ""})
+        proc = subprocess.run(
+            [sys.executable, "-c", "import sys; sys.path.insert(0, '.'); import core.config"],
+            cwd=str(repo / "backend"), env=env_bad, capture_output=True, text=True, timeout=30)
+        check("生产环境公开默认密钥拒绝启动",
+              proc.returncode != 0 and "密钥配置不合规" in (proc.stderr + proc.stdout),
+              f"rc={proc.returncode}")
+
     print("\n" + "=" * 72)
     print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项")
     if FAIL:

@@ -409,6 +409,15 @@ async def explain_sql(
     if not instance:
         raise HTTPException(status_code=404, detail="实例不存在")
 
+    from services import token_service
+    if (token_service.get_context(db) is not None
+            and not token_service.allowed_instance(db, instance.id)):
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "TOKEN_INSTANCE_SCOPE",
+                    "message": "该 API Token 未被授权访问此实例"},
+        )
+
     # 执行计划也走统一策略：原来只判了「有没有这个库」，任何授权的用户
     # 都能 EXPLAIN 任意表 —— 计划里的表名、索引、行数估算本身就是信息。
     # 行过滤一并注入，保证计划与实际执行的是同一个语句。
@@ -473,6 +482,16 @@ async def export_data(
         if current_user.role != "admin" and getattr(conn, "created_by", None) != current_user.id:
             raise HTTPException(status_code=403, detail="您没有权限使用此连接")
         password = ConnectionService.get_decrypted_password(conn)
+
+    from services import token_service
+    if token_service.get_context(db) is not None:
+        target_iid = getattr(instance, "id", None) if instance is not None else None
+        if not token_service.allowed_instance(db, target_iid):
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "TOKEN_INSTANCE_SCOPE",
+                        "message": "该 API Token 未被授权访问此实例"},
+            )
 
     try:
         if conn.db_type in ("mysql", "tidb", "oceanbase", "starrocks", "doris"):

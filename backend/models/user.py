@@ -22,6 +22,10 @@ class User(Base):
     auth_source = Column(String(20), default="local", nullable=False)
     external_id = Column(String(200), nullable=True, index=True)  # 外部目录中的唯一标识
     sso_provider_id = Column(Integer, nullable=True)              # 来自哪个 SSO 配置
+    # 会话版本号：登出时 +1，使该用户此前签发的全部 access/refresh token 立即失效。
+    # 相比「逐条记录并精确吊销某个 token」，版本号是 O(1) 且天然跨进程/重启生效，
+    # 代价是登出会踢掉该用户的所有设备 —— 作为退出登录的语义是可以接受的取舍。
+    token_version = Column(Integer, nullable=False, default=0, server_default="0")
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
     last_login = Column(DateTime(timezone=True), nullable=True)
