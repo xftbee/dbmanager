@@ -1,5 +1,5 @@
--- DBManager 数据库初始化脚本（全量 56 张表）
--- 生成时间: 2026-12-24
+-- DBManager 数据库初始化脚本（全量 60 张表）
+-- 生成时间: 2026-12-31
 -- 口径: 当前 dbmanager 元数据库实际结构（mysqldump --no-data，已排除测试遗留表 t1）
 -- 使用前请先创建数据库: CREATE DATABASE dbmanager DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 -- 使用方式: mysql -u root -p dbmanager < init_db.sql
@@ -60,7 +60,6 @@ CREATE TABLE `ai_action_verifications` (
   CONSTRAINT `ai_action_verifications_ibfk_2` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`) ON DELETE CASCADE,
   CONSTRAINT `ai_action_verifications_ibfk_3` FOREIGN KEY (`case_id`) REFERENCES `incident_cases` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: ai_conversations
 -- ----------------------------
@@ -83,7 +82,6 @@ CREATE TABLE `ai_conversations` (
   KEY `ix_ai_conversations_id` (`id`),
   CONSTRAINT `ai_conversations_ibfk_1` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: ai_diagnosis_reports
 -- ----------------------------
@@ -114,7 +112,6 @@ CREATE TABLE `ai_diagnosis_reports` (
   KEY `ix_ai_diagnosis_reports_instance_id` (`instance_id`),
   KEY `ix_ai_diag_instance_time` (`instance_id`,`created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: ai_inspection_reports
 -- ----------------------------
@@ -139,7 +136,6 @@ CREATE TABLE `ai_inspection_reports` (
   KEY `ix_ai_inspection_reports_created_at` (`created_at`),
   KEY `ix_ai_inspection_reports_instance_id` (`instance_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: ai_messages
 -- ----------------------------
@@ -164,7 +160,6 @@ CREATE TABLE `ai_messages` (
   KEY `ix_ai_messages_conversation_id` (`conversation_id`),
   CONSTRAINT `ai_messages_ibfk_1` FOREIGN KEY (`conversation_id`) REFERENCES `ai_conversations` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: ai_remediation_actions
 -- ----------------------------
@@ -197,7 +192,6 @@ CREATE TABLE `ai_remediation_actions` (
   KEY `ix_ai_remediation_actions_id` (`id`),
   KEY `ix_ai_remediation_actions_report_id` (`report_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: alert_channels
 -- ----------------------------
@@ -217,7 +211,6 @@ CREATE TABLE `alert_channels` (
   KEY `ix_alert_channels_id` (`id`),
   CONSTRAINT `alert_channels_ibfk_1` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: alert_escalation_logs
 -- ----------------------------
@@ -241,7 +234,6 @@ CREATE TABLE `alert_escalation_logs` (
   CONSTRAINT `alert_escalation_logs_ibfk_1` FOREIGN KEY (`event_id`) REFERENCES `alert_events` (`id`) ON DELETE CASCADE,
   CONSTRAINT `alert_escalation_logs_ibfk_2` FOREIGN KEY (`policy_id`) REFERENCES `escalation_policies` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: alert_events
 -- ----------------------------
@@ -293,7 +285,6 @@ CREATE TABLE `alert_events` (
   CONSTRAINT `alert_events_ibfk_2` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`) ON DELETE CASCADE,
   CONSTRAINT `alert_events_ibfk_3` FOREIGN KEY (`acked_by`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: alert_rule_templates
 -- ----------------------------
@@ -317,7 +308,6 @@ CREATE TABLE `alert_rule_templates` (
   KEY `ix_alert_rule_templates_db_type` (`db_type`),
   KEY `ix_alert_rule_templates_id` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: alert_rules
 -- ----------------------------
@@ -345,7 +335,6 @@ CREATE TABLE `alert_rules` (
   CONSTRAINT `alert_rules_ibfk_1` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`) ON DELETE CASCADE,
   CONSTRAINT `alert_rules_ibfk_2` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: alert_triage_reports
 -- ----------------------------
@@ -386,7 +375,6 @@ CREATE TABLE `alert_triage_reports` (
   CONSTRAINT `alert_triage_reports_ibfk_1` FOREIGN KEY (`event_id`) REFERENCES `alert_events` (`id`) ON DELETE CASCADE,
   CONSTRAINT `alert_triage_reports_ibfk_2` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: api_tokens
 -- ----------------------------
@@ -408,7 +396,6 @@ CREATE TABLE `api_tokens` (
   KEY `ix_api_tokens_user_id` (`user_id`),
   CONSTRAINT `api_tokens_ibfk_1` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: approval_templates
 -- ----------------------------
@@ -431,14 +418,13 @@ CREATE TABLE `approval_templates` (
   KEY `ix_approval_templates_id` (`id`),
   CONSTRAINT `approval_templates_ibfk_1` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: audit_logs
 -- ----------------------------
 DROP TABLE IF EXISTS `audit_logs`;
 CREATE TABLE `audit_logs` (
   `id` int NOT NULL AUTO_INCREMENT,
-  `user_id` int NOT NULL,
+  `user_id` int DEFAULT NULL,
   `username` varchar(50) NOT NULL,
   `action_type` varchar(30) NOT NULL DEFAULT 'query',
   `connection_id` int DEFAULT NULL,
@@ -463,7 +449,6 @@ CREATE TABLE `audit_logs` (
   KEY `idx_audit_action_type` (`action_type`),
   CONSTRAINT `audit_logs_ibfk_1` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: backup_tasks
 -- ----------------------------
@@ -488,7 +473,6 @@ CREATE TABLE `backup_tasks` (
   CONSTRAINT `backup_tasks_ibfk_1` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`),
   CONSTRAINT `backup_tasks_ibfk_2` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: change_events
 -- ----------------------------
@@ -515,7 +499,6 @@ CREATE TABLE `change_events` (
   CONSTRAINT `change_events_ibfk_1` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`) ON DELETE SET NULL,
   CONSTRAINT `change_events_ibfk_2` FOREIGN KEY (`operator_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: chatops_users
 -- ----------------------------
@@ -536,7 +519,6 @@ CREATE TABLE `chatops_users` (
   KEY `ix_chatops_users_id` (`id`),
   CONSTRAINT `chatops_users_ibfk_1` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: db_connections
 -- ----------------------------
@@ -564,7 +546,6 @@ CREATE TABLE `db_connections` (
   KEY `ix_db_connections_id` (`id`),
   CONSTRAINT `db_connections_ibfk_1` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: db_instances
 -- ----------------------------
@@ -596,7 +577,6 @@ CREATE TABLE `db_instances` (
   KEY `ix_db_instances_env` (`env`),
   CONSTRAINT `db_instances_ibfk_1` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: escalation_policies
 -- ----------------------------
@@ -616,7 +596,6 @@ CREATE TABLE `escalation_policies` (
   KEY `ix_escalation_policies_id` (`id`),
   CONSTRAINT `escalation_policies_ibfk_1` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: incident_cases
 -- ----------------------------
@@ -655,7 +634,6 @@ CREATE TABLE `incident_cases` (
   CONSTRAINT `incident_cases_ibfk_1` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`) ON DELETE CASCADE,
   CONSTRAINT `incident_cases_ibfk_2` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: instance_databases
 -- ----------------------------
@@ -672,7 +650,6 @@ CREATE TABLE `instance_databases` (
   KEY `ix_instance_databases_id` (`id`),
   CONSTRAINT `instance_databases_ibfk_1` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: instance_execution_leases
 -- ----------------------------
@@ -687,7 +664,6 @@ CREATE TABLE `instance_execution_leases` (
   `updated_at` datetime DEFAULT NULL,
   PRIMARY KEY (`instance_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: instance_permissions
 -- ----------------------------
@@ -716,7 +692,6 @@ CREATE TABLE `instance_permissions` (
   CONSTRAINT `instance_permissions_ibfk_2` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`),
   CONSTRAINT `instance_permissions_ibfk_3` FOREIGN KEY (`approved_by`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: instance_tables
 -- ----------------------------
@@ -735,7 +710,6 @@ CREATE TABLE `instance_tables` (
   KEY `ix_instance_tables_id` (`id`),
   CONSTRAINT `instance_tables_ibfk_1` FOREIGN KEY (`database_id`) REFERENCES `instance_databases` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: instance_topology
 -- ----------------------------
@@ -761,7 +735,6 @@ CREATE TABLE `instance_topology` (
   CONSTRAINT `instance_topology_ibfk_2` FOREIGN KEY (`parent_instance_id`) REFERENCES `db_instances` (`id`) ON DELETE CASCADE,
   CONSTRAINT `instance_topology_ibfk_3` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: kb_articles
 -- ----------------------------
@@ -789,7 +762,6 @@ CREATE TABLE `kb_articles` (
   CONSTRAINT `kb_articles_ibfk_2` FOREIGN KEY (`category_id`) REFERENCES `kb_categories` (`id`),
   CONSTRAINT `kb_articles_ibfk_3` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: kb_categories
 -- ----------------------------
@@ -806,7 +778,6 @@ CREATE TABLE `kb_categories` (
   UNIQUE KEY `db_type` (`db_type`),
   KEY `ix_kb_categories_id` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: kb_embeddings
 -- ----------------------------
@@ -832,7 +803,6 @@ CREATE TABLE `kb_embeddings` (
   KEY `ix_kb_embeddings_article_id` (`article_id`),
   CONSTRAINT `kb_embeddings_ibfk_1` FOREIGN KEY (`article_id`) REFERENCES `kb_articles` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: kb_sections
 -- ----------------------------
@@ -849,7 +819,17 @@ CREATE TABLE `kb_sections` (
   KEY `ix_kb_sections_id` (`id`),
   CONSTRAINT `kb_sections_ibfk_1` FOREIGN KEY (`category_id`) REFERENCES `kb_categories` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
+-- ----------------------------
+-- Table: login_attempts
+-- ----------------------------
+DROP TABLE IF EXISTS `login_attempts`;
+CREATE TABLE `login_attempts` (
+  `attempt_key` varchar(255) NOT NULL,
+  `count` int NOT NULL,
+  `first_at` datetime NOT NULL,
+  `updated_at` datetime DEFAULT NULL,
+  PRIMARY KEY (`attempt_key`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 -- ----------------------------
 -- Table: maintenance_windows
 -- ----------------------------
@@ -877,7 +857,6 @@ CREATE TABLE `maintenance_windows` (
   KEY `ix_maintenance_windows_start_at` (`start_at`),
   CONSTRAINT `maintenance_windows_ibfk_1` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: masking_rules
 -- ----------------------------
@@ -904,7 +883,6 @@ CREATE TABLE `masking_rules` (
   CONSTRAINT `masking_rules_ibfk_1` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`),
   CONSTRAINT `masking_rules_ibfk_2` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: metric_targets
 -- ----------------------------
@@ -923,7 +901,6 @@ CREATE TABLE `metric_targets` (
   KEY `ix_metric_targets_id` (`id`),
   CONSTRAINT `metric_targets_ibfk_1` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: oncall_overrides
 -- ----------------------------
@@ -947,7 +924,6 @@ CREATE TABLE `oncall_overrides` (
   CONSTRAINT `oncall_overrides_ibfk_2` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
   CONSTRAINT `oncall_overrides_ibfk_3` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: oncall_schedules
 -- ----------------------------
@@ -971,7 +947,6 @@ CREATE TABLE `oncall_schedules` (
   KEY `ix_oncall_schedules_id` (`id`),
   CONSTRAINT `oncall_schedules_ibfk_1` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: playbook_runs
 -- ----------------------------
@@ -1005,7 +980,6 @@ CREATE TABLE `playbook_runs` (
   CONSTRAINT `playbook_runs_ibfk_3` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`) ON DELETE SET NULL,
   CONSTRAINT `playbook_runs_ibfk_4` FOREIGN KEY (`triggered_by`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: playbook_step_runs
 -- ----------------------------
@@ -1029,7 +1003,6 @@ CREATE TABLE `playbook_step_runs` (
   KEY `ix_playbook_step_runs_id` (`id`),
   CONSTRAINT `playbook_step_runs_ibfk_1` FOREIGN KEY (`run_id`) REFERENCES `playbook_runs` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: playbooks
 -- ----------------------------
@@ -1050,7 +1023,6 @@ CREATE TABLE `playbooks` (
   KEY `ix_playbooks_id` (`id`),
   CONSTRAINT `playbooks_ibfk_1` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: query_favorites
 -- ----------------------------
@@ -1075,7 +1047,6 @@ CREATE TABLE `query_favorites` (
   CONSTRAINT `query_favorites_ibfk_1` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`),
   CONSTRAINT `query_favorites_ibfk_2_new` FOREIGN KEY (`connection_id`) REFERENCES `db_instances` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: scheduled_backups
 -- ----------------------------
@@ -1098,7 +1069,6 @@ CREATE TABLE `scheduled_backups` (
   CONSTRAINT `scheduled_backups_ibfk_1` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`),
   CONSTRAINT `scheduled_backups_ibfk_2` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: scheduled_tasks
 -- ----------------------------
@@ -1119,7 +1089,6 @@ CREATE TABLE `scheduled_tasks` (
   `updated_at` datetime DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: scheduler_leases
 -- ----------------------------
@@ -1132,7 +1101,6 @@ CREATE TABLE `scheduler_leases` (
   `updated_at` datetime DEFAULT NULL,
   PRIMARY KEY (`name`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: slo_definitions
 -- ----------------------------
@@ -1156,7 +1124,6 @@ CREATE TABLE `slo_definitions` (
   CONSTRAINT `slo_definitions_ibfk_1` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`) ON DELETE CASCADE,
   CONSTRAINT `slo_definitions_ibfk_2` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: slow_queries
 -- ----------------------------
@@ -1181,7 +1148,6 @@ CREATE TABLE `slow_queries` (
   CONSTRAINT `slow_queries_ibfk_1` FOREIGN KEY (`connection_id`) REFERENCES `db_connections` (`id`),
   CONSTRAINT `slow_queries_ibfk_2` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: sql_audit_rules
 -- ----------------------------
@@ -1215,7 +1181,6 @@ CREATE TABLE `sql_audit_rules` (
   KEY `ix_sql_audit_rules_id` (`id`),
   CONSTRAINT `sql_audit_rules_ibfk_1` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: sql_workflows
 -- ----------------------------
@@ -1257,7 +1222,35 @@ CREATE TABLE `sql_workflows` (
   CONSTRAINT `sql_workflows_ibfk_2` FOREIGN KEY (`applicant_id`) REFERENCES `users` (`id`),
   CONSTRAINT `sql_workflows_ibfk_3` FOREIGN KEY (`approver_id`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
+-- ----------------------------
+-- Table: sso_auth_states
+-- ----------------------------
+DROP TABLE IF EXISTS `sso_auth_states`;
+CREATE TABLE `sso_auth_states` (
+  `state_hash` varchar(64) NOT NULL,
+  `provider_id` int NOT NULL,
+  `payload` text NOT NULL,
+  `binding_hash` varchar(64) NOT NULL,
+  `expires_at` datetime NOT NULL,
+  `created_at` datetime NOT NULL,
+  PRIMARY KEY (`state_hash`),
+  KEY `ix_sso_auth_states_expires_at` (`expires_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+-- ----------------------------
+-- Table: sso_login_codes
+-- ----------------------------
+DROP TABLE IF EXISTS `sso_login_codes`;
+CREATE TABLE `sso_login_codes` (
+  `code_hash` varchar(64) NOT NULL,
+  `user_id` int NOT NULL,
+  `expires_at` datetime NOT NULL,
+  `consumed_at` datetime DEFAULT NULL,
+  `created_at` datetime NOT NULL,
+  PRIMARY KEY (`code_hash`),
+  KEY `user_id` (`user_id`),
+  KEY `ix_sso_login_codes_expires_at` (`expires_at`),
+  CONSTRAINT `sso_login_codes_ibfk_1` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 -- ----------------------------
 -- Table: sso_providers
 -- ----------------------------
@@ -1277,7 +1270,6 @@ CREATE TABLE `sso_providers` (
   UNIQUE KEY `name` (`name`),
   KEY `ix_sso_providers_id` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: switchover_tasks
 -- ----------------------------
@@ -1316,7 +1308,6 @@ CREATE TABLE `switchover_tasks` (
   CONSTRAINT `switchover_tasks_ibfk_2` FOREIGN KEY (`target_instance_id`) REFERENCES `db_instances` (`id`) ON DELETE SET NULL,
   CONSTRAINT `switchover_tasks_ibfk_3` FOREIGN KEY (`operator_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: tablespace_snapshots
 -- ----------------------------
@@ -1341,7 +1332,6 @@ CREATE TABLE `tablespace_snapshots` (
   KEY `ix_tablespace_snapshots_id` (`id`),
   KEY `ix_tablespace_snapshots_captured_on` (`captured_on`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: task_executions
 -- ----------------------------
@@ -1358,7 +1348,18 @@ CREATE TABLE `task_executions` (
   PRIMARY KEY (`id`),
   KEY `ix_task_executions_task_id` (`task_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
+-- ----------------------------
+-- Table: token_revocations
+-- ----------------------------
+DROP TABLE IF EXISTS `token_revocations`;
+CREATE TABLE `token_revocations` (
+  `token_hash` varchar(64) NOT NULL,
+  `expires_at` datetime NOT NULL,
+  `revoked_at` datetime NOT NULL,
+  `reason` varchar(30) NOT NULL,
+  PRIMARY KEY (`token_hash`),
+  KEY `ix_token_revocations_expires_at` (`expires_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 -- ----------------------------
 -- Table: user_instance_access
 -- ----------------------------
@@ -1384,7 +1385,6 @@ CREATE TABLE `user_instance_access` (
   CONSTRAINT `user_instance_access_ibfk_2` FOREIGN KEY (`instance_id`) REFERENCES `db_instances` (`id`),
   CONSTRAINT `user_instance_access_ibfk_3` FOREIGN KEY (`granted_by`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: users
 -- ----------------------------
@@ -1403,13 +1403,13 @@ CREATE TABLE `users` (
   `auth_source` varchar(20) NOT NULL DEFAULT 'local',
   `external_id` varchar(200) DEFAULT NULL,
   `sso_provider_id` int DEFAULT NULL,
+  `token_version` int NOT NULL DEFAULT '0',
   PRIMARY KEY (`id`),
   UNIQUE KEY `ix_users_email` (`email`),
   UNIQUE KEY `ix_users_username` (`username`),
   KEY `ix_users_id` (`id`),
   KEY `ix_users_external_id` (`external_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: workflow_approvals
 -- ----------------------------
@@ -1432,7 +1432,6 @@ CREATE TABLE `workflow_approvals` (
   CONSTRAINT `workflow_approvals_ibfk_1` FOREIGN KEY (`workflow_id`) REFERENCES `sql_workflows` (`id`),
   CONSTRAINT `workflow_approvals_ibfk_2` FOREIGN KEY (`approver_id`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: workflow_execution_attempts
 -- ----------------------------
@@ -1456,7 +1455,6 @@ CREATE TABLE `workflow_execution_attempts` (
   KEY `ix_workflow_execution_attempts_workflow_id` (`workflow_id`),
   CONSTRAINT `workflow_execution_attempts_ibfk_1` FOREIGN KEY (`workflow_id`) REFERENCES `sql_workflows` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- ----------------------------
 -- Table: workflow_rollback_plans
 -- ----------------------------

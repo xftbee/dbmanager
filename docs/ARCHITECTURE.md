@@ -10,13 +10,13 @@
 
 | 维度 | 数值 | 口径 |
 |---|---|---|
-| 后端 API | **306 条**（251 个不同路径） | `main.app.routes` 中 `/api/*` |
+| 后端 API | **307 条**（252 个不同路径） | `main.app.routes` 中 `/api/*` |
 | 后端模块 | **38 个** endpoint 模块 | `api/v1/router.py` |
 | Service | **81 个**顶层文件 | `services/*.py` |
-| ORM 表 | **56 张** | `models/*.py` 的 `__tablename__` |
+| ORM 表 | **60 张** | `models/*.py` 的 `__tablename__` |
 | 指标规格 | **167 个** `dbm_*` 指标 | `services/metrics/specs/` |
 | 支持数据库 | **13 种** | 连接表单下拉，见第五节 |
-| 前端路由 | **41 条**（38 业务页 + 登录 + 2 条兼容旧链接） | `frontend/src/router/index.ts` |
+| 前端路由 | **42 条**（38 业务页 + 登录 + SSO 回调 + 2 条兼容旧链接） | `frontend/src/router/index.ts` |
 | 外部进程依赖 | **1 个**（VictoriaMetrics） | 无 Docker / vmalert / Milvus |
 
 ---
@@ -27,13 +27,13 @@
 flowchart TB
     subgraph L1["① 接入层"]
         direction LR
-        SPA["Vue 3 SPA<br/>41 条页面路由"]
+        SPA["Vue 3 SPA<br/>42 条页面路由"]
         MCP["MCP Server<br/>stdio JSON-RPC · 9 工具"]
         BOT["ChatOps<br/>飞书 / 企微 / 钉钉"]
         TOK["API Token<br/>脚本 / CI 调用"]
     end
 
-    subgraph L2["② 接口层 · FastAPI :8000（306 条路由 / 39 模块）"]
+    subgraph L2["② 接口层 · FastAPI :8000（307 条路由 / 39 模块）"]
         direction LR
         G1["认证域<br/>auth · users · sso · approval"]
         G2["数据域<br/>query · instances · schema_diff · export"]
@@ -54,7 +54,7 @@ flowchart TB
 
     subgraph L4["④ 存储层"]
         direction LR
-        META[("元数据库 MySQL<br/>56 张表")]
+        META[("元数据库 MySQL<br/>60 张表")]
         BIZ[("业务库 13 种<br/>被管实例")]
         TSDB[("VictoriaMetrics :8428<br/>时序指标")]
     end
@@ -245,11 +245,11 @@ flowchart TB
 
 ---
 
-## 八、数据模型（56 张表）分组
+## 八、数据模型（60 张表）分组
 
 | 组 | 张数 | 表 |
 |---|---|---|
-| 身份与权限 | 6 | `users` `api_tokens` `sso_providers` `instance_permissions` `user_instance_access` `approval_templates` |
+| 身份与权限 | 10 | `users` `api_tokens` `sso_providers` `instance_permissions` `user_instance_access` `approval_templates` `token_revocations` `login_attempts` `sso_auth_states` `sso_login_codes` |
 | 资产与元数据 | 5 | `db_instances` `db_connections` `instance_databases` `instance_tables` `instance_topology` |
 | 查询与审计 | 4 | `audit_logs` `slow_queries` `query_favorites` `sql_audit_rules` |
 | 工单与审批 | 6 | `sql_workflows` `workflow_approvals` `workflow_execution_attempts` `workflow_rollback_plans` `instance_execution_leases` `scheduler_leases` |

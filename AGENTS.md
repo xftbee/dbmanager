@@ -12,11 +12,11 @@
 | 技术栈 | Vue 3 + TypeScript + Tailwind CSS v4 / FastAPI + SQLAlchemy 2.0 (async) + MySQL |
 | Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
 | Node | 22.x |
-| 后端 API 路由 | 306 条 /api/v1（39 个 endpoint 模块）+ /metrics + /api/health |
+| 后端 API 路由 | 307 条 /api/v1（39 个 endpoint 模块）+ /metrics + /api/health |
 | Service 服务 | 83 个顶层文件（`services/` 含 metrics 子目录共 114 个 .py） |
-| ORM 模型 | 56 张表（28 个模型文件） |
+| ORM 模型 | 60 张表（28 个模型文件） |
 | Pydantic Schema | 27 个文件 |
-| 前端页面 | 41 条页面路由（63 个 .vue：views 58 + components 4 + App.vue） |
+| 前端页面 | 42 条页面路由（64 个 .vue：views 59 + components 4 + App.vue） |
 | 前端 API 层 | 26 个 TypeScript 文件 |
 | Pinia Store | 4 个 |
 | 采集指标 | 167 个 `dbm_*`（通用 + 各库专属 + 主机） |
@@ -136,10 +136,10 @@ curl http://localhost:8000/api/health
 
 ```mermaid
 flowchart TB
-    subgraph FE["前端 Vue 3 + TS（41 条页面路由）"]
+    subgraph FE["前端 Vue 3 + TS（42 条页面路由）"]
         direction LR
         LAYOUT["WorkspaceLayout<br/>主框架 + 导航"]
-        VIEWS["views 58 个 .vue<br/>41 条路由"]
+        VIEWS["views 59 个 .vue<br/>42 条路由"]
         STORES["stores 4 Pinia"]
         APIC["api 26 模块<br/>http.ts 已解包 data"]
     end
@@ -147,9 +147,9 @@ flowchart TB
     subgraph BE["后端 FastAPI :8000"]
         direction TB
         MAIN["main.py<br/>lifespan: init_db → admin → knowledge → scheduler<br/>middleware: GZip / CORS / Security Headers"]
-        ROUTER["api/v1/router.py<br/>39 模块 · 306 路由"]
+        ROUTER["api/v1/router.py<br/>39 模块 · 307 路由"]
         SVC["services 81 个<br/>+ metrics/ 13 库适配"]
-        MODEL["models 28 文件 · 56 表<br/>schemas 27 文件"]
+        MODEL["models 28 文件 · 60 表<br/>schemas 27 文件"]
         DB["db/database.py<br/>SQLAlchemy 2.0 async"]
         CORE["core: config / security / encryption / logger"]
     end
@@ -168,7 +168,7 @@ flowchart TB
     SVC -.->|"可选，失败降级"| LLM
 ```
 
-> 更细的分层职责、一次查询的六道关、AIOps 闭环、部署拓扑、56 表分组见
+> 更细的分层职责、一次查询的六道关、AIOps 闭环、部署拓扑、60 表分组见
 > [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)。
 
 ASCII 版（含启动流程与横切关注点）：
@@ -196,17 +196,19 @@ ASCII 版（含启动流程与横切关注点）：
 │                                                           │
 │  api/v1/router.py (prefix=/api/v1)                        │
 │      │                                                    │
-│  api/v1/endpoints/ (39 模块, 306 路由)                    │
+│  api/v1/endpoints/ (39 模块, 307 路由)                    │
 │      │                                                    │
 │  services/ (80 服务 + metrics/ 指标框架)                  │
 │      │                                                    │
-│  models/ (28 文件, 56 张 ORM 表)                          │
+│  models/ (28 文件, 60 张 ORM 表)                          │
 │      │                                                    │
 │  db/database.py (SQLAlchemy 2.0 async, aiomysql)          │
 │                                                           │
 │  横切关注点:                                               │
 │  ├── core/config.py       Pydantic Settings + .env        │
-│  ├── core/security.py     JWT + 密码哈希 + 黑名单 + 限流   │
+│  ├── core/security.py     JWT + 密码哈希 + 会话校验         │
+│  ├── core/token_guard.py  API Token 作用域守卫               │
+│  ├── core/net_guard.py    数据库地址 SSRF 校验               │
 │  ├── core/encryption.py   Fernet 对称加密（数据库密码）     │
 │  └── core/logger.py       Loguru 日志                      │
 │                                                           │
@@ -338,7 +340,7 @@ dbmanager/
 │   ├── main.py                  # ★ FastAPI 入口（sys.path 注入 + lifespan + 中间件）
 │   ├── mcp_server.py            # ★ MCP Server（stdio JSON-RPC，复用只读工具集）
 │   ├── requirements.txt         # Python 依赖（版本已锁定）
-│   ├── init_db.sql              # 历史建表脚本（2026-05 快照 38 张，启动 create_all 补齐）
+│   ├── init_db.sql              # 全量建表脚本（2026-12-31 按当前库导出，60 张表）
 │   ├── start_prod.sh            # 生产启动脚本（多 Worker）
 │   ├── Dockerfile               # 后端 Docker
 │   ├── .env                     # 环境变量（不提交 git）
@@ -443,7 +445,7 @@ dbmanager/
 │   │   ├── chatops_service.py  # ChatOps 指令处理
 │   │   └── ...
 │   │
-│   ├── models/                  # SQLAlchemy ORM（28 文件, 56 张表）
+│   ├── models/                  # SQLAlchemy ORM（28 文件, 60 张表）
 │   │   ├── user.py             # User
 │   │   ├── instance.py         # DbInstance, InstanceDatabase, InstanceTable
 │   │   ├── connection.py       # DbConnection
@@ -477,7 +479,10 @@ dbmanager/
 │   │
 │   ├── core/                    # 核心基础设施
 │   │   ├── config.py           # ★ Pydantic Settings（.env + 默认值 + 启动检查）
-│   │   ├── security.py         # ★ JWT 生成/验证 + 密码哈希 + Token 黑名单 + 登录限流
+│   │   ├── security.py         # ★ JWT 生成/验证 + 密码哈希 + token_version 校验 + 客户端 IP
+│   │   ├── token_guard.py      # ★ API Token 全局作用域守卫
+│   │   ├── net_guard.py        # ★ 数据库连接地址校验（SSRF）+ 错误归类
+│   │   ├── sql_safety.py       # ★ 只读 SQL 判定（掩码字面量后检测）
 │   │   ├── encryption.py       # Fernet 对称加密（数据库密码加密存储）
 │   │   └── logger.py           # Loguru 日志配置
 │   │
@@ -612,7 +617,7 @@ dbmanager/
   - `current_admin = Depends(get_current_admin)` 获取管理员用户
 - **新增 API 流程**：`endpoints/xxx.py` → `router.py` 注册 → `schemas/xxx.py` 定义请求/响应模型 → `services/xxx_service.py` 编写逻辑
 - **新增 ORM 模型**：在 `models/xxx.py` 中定义并继承 `db.database.Base`，再在 `db/database.py` 的 `init_db()` 里 import 一次。
-  建表由启动时 `Base.metadata.create_all` 完成（`init_db.sql` 是历史快照，不必同步维护）
+  建表由启动时 `Base.metadata.create_all` 完成（`init_db.sql` 为离线初始化脚本，新增表/列后需同步重新导出）
 
 #### 2. 前端开发规则
 
@@ -740,9 +745,10 @@ dbmanager/
 ### 1. 认证与安全
 
 - JWT 认证：HS256 签名，access_token（24h）+ refresh_token（7d）
-- Token 黑名单：登出时加入，防止 Token 被复用
-- Token Rotation：刷新时旧 refresh_token 立即失效
-- 登录限流：5 次/5 分钟，超限锁定 15 分钟
+- Token 吊销：登出递增 `users.token_version`（一次登出全部 access/refresh 失效），Token 哈希写入 `token_revocations`（持久化，重启/多 worker 共享）
+- Token Rotation：刷新时旧 refresh_token 写入黑名单立即失效，新 Token 带当前 `token_version`
+- 登录限流：5 次/5 分钟，超限锁定 15 分钟（计数落 `login_attempts`，key = IP|用户名）
+- API Token 守卫：`dbm_` 前缀 Token 全局受 `enforce_token_scope` 限制（只读 Token 只能 GET 与查询/导出/EXPLAIN，限定实例越界 403，不能管理或签发 Token）
 - 密码策略：PBKDF2-SHA256（260000 次迭代），复杂度校验
 - 用户角色：`admin`（管理员）/ `user`（普通用户）/ `readonly`（只读）
 
@@ -1033,8 +1039,10 @@ MCP 对接（Claude Desktop / Cursor）：
 | 环境分级 | `env ∈ prod/staging/dev/test`；`prod` 的写操作必须走工单（`require_workflow`），未知环境按 prod 处理 |
 | 多级审批 | 按环境 + 权限级别算级数（1/2/3 级），支持会签；模板存 `approval_templates` |
 | 计划快照 | 审批通过时把「要执行的 SQL / 参数」整体快照进工单，防「批的和跑的不一样」 |
-| SSO | LDAP / OIDC，`sso_providers` 存加密凭据；组 → 角色映射，`external_id` 复用账号 |
-| API Token | `api_tokens` 存哈希，可限库与有效期；撤销即失效 |
+| SSO | LDAP / OIDC，`sso_providers` 存加密凭据；组 → 角色映射，`external_id` 复用账号；OIDC 走 state+Cookie 绑定 + 一次性 `login_code` 换取 Token（`POST /sso/oidc/exchange`），redirect 仅允许站内相对路径或 `SSO_ALLOWED_REDIRECT_ORIGINS` |
+| API Token | `api_tokens` 存哈希，可限库与有效期；撤销即失效；独立短会话认证，由 `core/token_guard.py::enforce_token_scope` 全局兜底（不能管 Token、只读 Token 仅允许 GET 与 `/query/execute\|explain\|export`、限定实例越界 403），且 Token 不能签发新 Token |
+| 会话吊销 | 登出递增 `users.token_version`（JWT 带 `ver`），一次登出使该用户全部 access/refresh 失效；已吊销 Token 哈希落 `token_revocations` 表（重启不丢） |
+| 登录限流 | 失败计数落 `login_attempts` 表（key = IP\|用户名，原子累加；5 次/5 分钟锁 15 分钟）；客户端 IP 仅在 `TRUST_PROXY_HEADERS` 且直连对端命中 `TRUSTED_PROXIES` 时取 XFF |
 | 审计补齐 | 审批、权限变更、Token 签发与撤销全部落 `audit_logs` |
 
 文档：`ACCESS-CONTROL-2026-12-01.md`。已知缺口：OIDC 未对接真实 IdP 联调、无 MFA、无变更窗口。
@@ -1368,9 +1376,9 @@ MCP 对接（Claude Desktop / Cursor）：
 ---
 
 ## 数据库表结构
-共 **56 张表**，元数据库 MySQL。建表以 `models/` 为准，启动时 `create_all` 建缺失表、
-`db/database.py` 的 `_ADD_COLUMNS` 给老库补列（`init_db.sql` 是 2026-05 的历史快照，仅 38 张）。
-按用途分组：身份与权限 6 · 资产与元数据 5 · 查询与审计 4 · 工单 6 · 数据安全 1 ·
+共 **60 张表**，元数据库 MySQL。建表以 `models/` 为准，启动时 `create_all` 建缺失表、
+`db/database.py` 的 `_ADD_COLUMNS` 给老库补列（`init_db.sql` 已按当前库重新导出，60 张表一致）。
+按用途分组：身份与权限 10 · 资产与元数据 5 · 查询与审计 4 · 工单 6 · 数据安全 1 ·
 运维任务 7 · 告警与 SLO 6 · 值班与升级 4 · 剧本编排 3 · AIOps 诊断 7 · 知识库 4 · 指标 2 · ChatOps 1
 （分组视图见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) 第八节）。
 
@@ -1414,6 +1422,10 @@ MCP 对接（Claude Desktop / Cursor）：
 | `ai_action_verifications` | ActionVerification | 处置后验证（action_id 唯一 + 基线/回采/判定 + 案例回写） |
 | `api_tokens` | ApiToken | API Token（存哈希 + 限定库 + 有效期 + 撤销） |
 | `sso_providers` | SsoProvider | SSO 配置（LDAP / OIDC，凭据加密，组→角色映射） |
+| `token_revocations` | RevokedToken | 已吊销 Token 哈希（登出/刷新轮换；过期惰性清理） |
+| `login_attempts` | LoginAttempt | 登录失败限流计数（key = IP\|用户名，原子累加，过期惰性清理） |
+| `sso_auth_states` | SsoAuthState | OIDC authorize state（哈希 + Cookie 绑定哈希 + TTL 600s，一次消费） |
+| `sso_login_codes` | SsoLoginCode | OIDC 回调一次性 login_code（TTL 60s，条件 UPDATE 保证并发唯一消费） |
 | `approval_templates` | ApprovalTemplate | 多级审批模板（按环境/权限级别算级数，支持会签） |
 | `workflow_approvals` | WorkflowApproval | 工单各级审批记录 + 计划快照 |
 | `workflow_execution_attempts` | WorkflowExecutionAttempt | 工单执行尝试（running/succeeded/failed/result_unknown，先落库再执行） |
@@ -1437,8 +1449,7 @@ MCP 对接（Claude Desktop / Cursor）：
 
 ## API 端点列表
 
-后端共 **306 条 `/api/v1` 路由**（251 个不同路径，39 个模块），另有 `/api/health`、`/metrics` 两个根级端点。
-下表路由数按 `@router.*` 装饰器统计（合计 309 条，含根级端点），与 306 的差额来自同路径多方法合并。
+后端共 **307 条 `/api/v1` 路由**（252 个不同路径，39 个模块），另有 `/api/health`、`/metrics`、`/metrics/{target}`、`/sd/targets` 4 个根级端点（`APIRoute` 合计 311 条）。
 
 | 模块 | 前缀 | 路由数 | 说明 |
 |------|------|--------|------|
@@ -1476,7 +1487,7 @@ MCP 对接（Claude Desktop / Cursor）：
 | **sql_rules** | `/sql-rules` | **8** | **SQL 审核规则 CRUD / 预览 / 命中统计 / 动作枚举** |
 | **switchover** | `/switchover` | **7** | **切换编排：预检 / 执行 / 任务列表 / 回滚门禁** |
 | **approval** | `/approval` | **6** | **审批策略模板 CRUD / 路由预览** |
-| **sso** | `/sso` | **8** | **SSO 提供商 CRUD / 测试连接 / LDAP·OIDC 登录** |
+| **sso** | `/sso` | **9** | **SSO 提供商 CRUD / 测试连接 / LDAP·OIDC 登录 / OIDC 登录码换取 Token** |
 | **maintenance** | `/alerts/maintenance-windows` | **6** | **维护窗口 CRUD / 提前结束 / 生效列表（顶部横幅）** |
 | **oncall** | `/alerts/oncall` | **14** | **排班·顶班·升级策略 CRUD / 当前值班人 / 升级轨迹 / 手动升级** |
 | **playbook** | `/playbooks` | **14** | **剧本 CRUD / 步骤类型 / 整组校验 / 干跑 / 启动运行 / 运行列表与详情 / 续跑·取消** |
@@ -1487,11 +1498,12 @@ MCP 对接（Claude Desktop / Cursor）：
 
 ## 前端页面路由
 
-共 **41 条页面路由**（38 个业务页 + 登录页 + 2 条兼容旧链接 `/connections` `/import-export`），默认首页 `/query`。
+共 **42 条页面路由**（38 个业务页 + 登录页 + SSO 回调页 `/sso/callback` + 2 条兼容旧链接 `/connections` `/import-export`），默认首页 `/query`。
 
 | 路径 | 页面 | 说明 |
 |------|------|------|
 | `/login` | LoginView | 登录页（公开） |
+| `/sso/callback` | SsoCallbackView | OIDC 回调页（公开）：用 URL 中的一次性 `login_code` 换取 Token |
 | `/query` | QueryView | SQL 查询编辑器（默认首页） |
 | `/instances` | InstancesView | 实例管理 |
 | `/connections` | ConnectionsView | 连接管理（旧版兼容） |
@@ -1546,11 +1558,12 @@ MCP 对接（Claude Desktop / Cursor）：
 
 | 层级 | 机制 | 说明 |
 |------|------|------|
-| 身份认证 | JWT Bearer Token | access（24h）+ refresh（7d）+ 黑名单 |
+| 身份认证 | JWT Bearer Token | access（24h）+ refresh（7d）+ `token_revocations` 持久化吊销 + `users.token_version` 会话版本（登出即全部失效） |
 | 密码安全 | PBKDF2-SHA256 | 260000 迭代 + 随机 salt + 复杂度校验 |
-| 密钥管理 | `.env` 文件 | SECRET_KEY（JWT）+ ENCRYPTION_KEY（Fernet） |
-| Token 安全 | 类型区分 | refresh token 不能当 access token 用 |
-| 登录防护 | IP 限流 | 5 次/5 分钟，超限锁定 15 分钟 |
+| 密钥管理 | `.env` 文件 | SECRET_KEY（JWT）+ ENCRYPTION_KEY（Fernet）；`APP_ENV=production` 时缺省/示例值直接拒绝启动 |
+| Token 安全 | 类型区分 + 作用域守卫 | refresh 不能当 access 用；`token_guard` 限制 Token 可及路径与实例；Token 不能签发 Token |
+| 登录防护 | IP+用户名限流 | 5 次/5 分钟，超限锁定 15 分钟，计数落 `login_attempts`（重启不丢）；代理头仅在受信代理时采信 |
+| 会话吊销 | 持久化黑名单 | 登出/刷新轮换把 Token 哈希写入 `token_revocations`，多 worker 共享 |
 
 ### 应用安全
 
@@ -1560,11 +1573,11 @@ MCP 对接（Claude Desktop / Cursor）：
 | Clickjacking | X-Frame-Options | DENY |
 | MIME 嗅探 | X-Content-Type-Options | nosniff |
 | CSRF | SameSite Cookie | FastAPI 默认 + CORS 白名单 |
-| SSRF | ai_service.py | 内网地址检测 + 端口白名单 |
+| SSRF | `core/net_guard.py` | 元数据地址（169.254.169.254 等）全角色拒；非 admin 解析后要求全为公网 IP，可配 `DB_ALLOWED_HOSTS` 白名单（主机名/IP/CIDR）；连接错误归类为中文提示不回显底层异常 |
 | SQL 注入 | SQLAlchemy ORM | 参数化查询 |
 | 命令注入 | backup_service.py | `subprocess.run([...])` 列表参数 |
 | 路径遍历 | backup_service.py | `_safe_path()` 校验 |
-| IDOR | instances.py | `created_by` 所有权校验 |
+| IDOR | instances.py / instance_service.py | `created_by` 所有权校验 + `UserInstanceAccess` 授权；实例列表按用户过滤；metadata/加载元数据同样校验 |
 | 错误泄露 | global_exception_handler | 生产环境隐藏内部错误 |
 | API 暴露 | docs_url/redoc_url | `DEBUG=False` 时关闭文档 |
 
@@ -2584,6 +2597,59 @@ follower 定期重试抢，leader 挂了（TTL 60s 过期）follower 接管。�
 `finally` 里先 `RELEASE_LOCK` 再关 `lock_conn`（关连接本身也会释放锁）；非 MySQL 场景捕获异常退回无锁执行。
 专题分类的章节与数据库分类不同（行业章节 vs 通用四章），用 `CATEGORY_SECTION_DEFS` 按分类覆盖。
 
+### 71. Token 作用域要靠「全局守卫」而不是各接口自觉
+
+只在个别端点里判断 Token 权限，漏一个接口就全开。做法：路由层 `api_router` 挂一次
+`Depends(enforce_token_scope)`，只对 `dbm_` 前缀的 Authorization 生效（浏览器会话 JWT 不受影响），
+统一处理三件事：禁止管理 Token（否则只读 Token 能给自己提权）、只读 Token 只放行 GET/HEAD/OPTIONS
+与 `/query/execute|explain|export` 三个只读 POST、带 `instance_ids` 时从路径/query/JSON body 提取实例越界即拒。
+签发端再加一道「Token 不能签发 Token」，导出与 EXPLAIN 补 `allowed_instance` 校验。
+别把 token 的 scope 挂在 ORM `user` 对象上（session 内共享，会污染其他代码），挂 `request.state`。
+
+### 72. 限流/失败计数「先抛异常再提交」等于没记
+
+登录失败分支里若直接 `raise HTTPException(401)` 而不先 `await db.commit()`，`get_db` 依赖退出时回滚，
+刚写入的失败计数随事务一起消失 —— 表现是限流永不触发、第 6 次依然 401。
+做法：计数写入后显式 `commit` 再抛错；并发下用 `INSERT ... ON DUPLICATE KEY UPDATE` 原子累加，
+不要「先查再写」。吊销表写入用 `begin_nested()` 保存点，避免并发 `IntegrityError` 回滚掉同请求的其它修改。
+匿名失败写审计时 `user_id` 为 NULL，所以 `audit_logs.user_id` 必须可空、用户名缺省写 `anonymous`，
+否则审计写入失败把 401 变成 500。客户端 IP 仅在 `TRUST_PROXY_HEADERS` 且直连对端在 `TRUSTED_PROXIES`
+时采信 XFF，否则任何人伪造 `X-Forwarded-For` 都能绕过限流。
+
+### 73. 登出只黑名单当前 access token 挡不住 refresh
+
+只把 access token 加黑名单，攻击者拿 refresh 仍能换新 token。做法：`users.token_version` + JWT 写 `ver`，
+登出递增版本号，`get_current_user` 与 `/auth/refresh` 都校验 `ver == user.token_version`，一次登出全部失效；
+refresh 轮换时把旧 refresh 写入黑名单防重放。黑名单存库（`token_revocations`）而不是进程内 set，
+多 worker / 重启都不失忆。
+
+### 74. OIDC 的 state 与「回调直接发 token」都不该无状态
+
+- state 必须与浏览器绑定：authorize 时把 `state` 哈希与 HttpOnly Cookie 的绑定值哈希一起落库，
+  回调先用 `hmac.compare_digest` 比对 Cookie，再原子 DELETE 消费（`rowcount==1` 才算有效），消费后立即 commit；
+  否则 state 可被重放 / 攻击者能把自己的 state 塞给受害者。
+- 重定向跳回前端时不能在 URL 上直接带 JWT（会进日志/Referer）：改为签发 60 秒一次性 `login_code`，
+  前端拿 code 调 `POST /sso/oidc/exchange` 换 Token；消费用条件 UPDATE `WHERE consumed_at IS NULL` 保证并发唯一。
+- 跳转目标只能是站内相对路径（拒绝 `//host`），外域必须显式配置 `SSO_ALLOWED_REDIRECT_ORIGINS`。
+
+### 75. 数据库连接 SSRF 防护要区分「谁能连内网」
+
+用户填的实例地址会真的发起连接，只拦 `127.0.0.1` 挡不住 `169.254.169.254` 云元数据、私网段和 DNS 解析到内网。
+做法：`core/net_guard.py::validate_db_host` —— 元数据地址所有角色拒；非 admin 用 `getaddrinfo` 解析后要求
+每个 IP 都是公网（`is_global` 且非 private/loopback/link_local/multicast/reserved/unspecified）；admin 可连私网但拒链路本地。
+白名单 `DB_ALLOWED_HOSTS` 支持下主机名/IP/CIDR 供内网部署放开。前端看到的错误统一映射成中文提示，
+底层异常只进 `logger.warning`（原样回显会泄露内网拓扑）。DNS rebinding 属已知残余风险。
+
+### 76. 「只读 SQL」不能只看开头是不是 SELECT
+
+ChatOps 查 SQL 原来用 `startswith("select")` 之类判断，被 `SELECT ... INTO OUTFILE`、`LOAD_FILE()`、
+`SLEEP()/BENCHMARK()`、`FOR UPDATE`、`WITH ... DELETE` 轻松绕过。做法：统一走
+`core/sql_safety.py::ensure_readonly_sql`（掩码字符串/注释后再检测上述模式），并叠加
+`data_access_policy.resolve` → `policy.check`（表列范围 + 行过滤改写）→ 执行改写后 SQL → `policy.mask`（脱敏），
+策略判断失败即拒，审计 detail 记录策略描述。
+
 ---
 
-*最后更新：2026-12-30（知识库分片键设计专题：8 行业章节 11 篇案例 / 启动差量同步 + GET_LOCK / 旧库种子漂移补齐 / 回归套件 33 套）*
+*最后更新：2026-12-31（GitHub issue #2–#10 安全修复：Token 全局守卫 / 数据库连接 SSRF 防护 / 实例越权 /
+ChatOps 只读审核 / 会话吊销与限流持久化 / OIDC state 与一次性登录码 / compose 必填密钥 / 仓库卫生；
+新增 4 表共 60 张，init_db.sql 重新导出）*

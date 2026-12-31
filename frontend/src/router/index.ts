@@ -11,6 +11,12 @@ const router = createRouter({
       meta: { public: true }
     },
     {
+      path: '/sso/callback',
+      name: 'SsoCallback',
+      component: () => import('../views/auth/SsoCallbackView.vue'),
+      meta: { public: true }
+    },
+    {
       path: '/',
       component: () => import('../views/workspace/WorkspaceLayout.vue'),
       meta: { requiresAuth: true },

@@ -10,13 +10,17 @@ export const useAuthStore = defineStore('auth', () => {
   const isLoggedIn = computed(() => !!accessToken.value && !!user.value)
   const isAdmin = computed(() => user.value?.role === 'admin')
 
-  async function login(username: string, password: string) {
-    const res: any = await authApi.login({ username, password })
+  function setSession(res: any) {
     accessToken.value = res.access_token
     user.value = res.user
     localStorage.setItem('access_token', res.access_token)
     localStorage.setItem('refresh_token', res.refresh_token)
     localStorage.setItem('user', JSON.stringify(res.user))
+  }
+
+  async function login(username: string, password: string) {
+    const res: any = await authApi.login({ username, password })
+    setSession(res)
   }
 
   async function logout() {
@@ -36,5 +40,5 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
-  return { user, accessToken, isLoggedIn, isAdmin, login, logout, loadFromStorage }
+  return { user, accessToken, isLoggedIn, isAdmin, login, setSession, logout, loadFromStorage }
 })

@@ -63,6 +63,9 @@ export const ssoApi = {
   oidcAuthorize: (id: number) =>
     http.get<any, { authorize_url: string; state: string }>(`/sso/oidc/${id}/authorize`) as unknown as Promise<{ authorize_url: string; state: string }>,
 
+  oidcExchange: (login_code: string) =>
+    http.post<any, any>('/sso/oidc/exchange', { login_code }) as unknown as Promise<any>,
+
   adminList: () => http.get<any, SsoProvider[]>('/sso/admin/providers') as unknown as Promise<SsoProvider[]>,
 
   adminCreate: (body: SsoPayload) =>

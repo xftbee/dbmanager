@@ -1,7 +1,7 @@
 # DBManager — 企业级数据库管理平台
 
 > 类似阿里云 DMS / 华为云 DAS：SQL 开发、数据治理、工单审批、监控告警、AIOps 一体化。
-> 支持 **13 种数据库**，**306 条 API**、**41 条页面路由**，内置数据权限（表 / 列 / 行 / 脱敏）与
+> 支持 **13 种数据库**，**307 条 API**、**42 条页面路由**，内置数据权限（表 / 列 / 行 / 脱敏）与
 > 智能运维闭环（采集 · 告警 · 初诊 · 诊断 · 处置 · 验证 · 沉淀）。
 
 ![License](https://img.shields.io/badge/license-MIT-blue)
@@ -15,12 +15,12 @@
 
 | 维度 | 数值 |
 |---|---|
-| 后端 API | 306 条（251 个路径 / 39 个模块） |
-| ORM 表 | 56 张 |
+| 后端 API | 307 条（252 个路径 / 39 个模块） |
+| ORM 表 | 60 张 |
 | Service | 81 个 |
 | 采集指标 | 167 个 `dbm_*` |
 | 支持数据库 | 13 种 |
-| 前端 | 41 条页面路由（38 业务页 + 登录 + 2 条兼容旧链接） |
+| 前端 | 42 条页面路由（38 业务页 + 登录 + SSO 回调 + 2 条兼容旧链接） |
 | 外部进程依赖 | 1 个（VictoriaMetrics） |
 
 ---
@@ -80,8 +80,8 @@
 | 认证 | JWT（access + refresh），admin / user 角色 |
 | 权限申请 | 按实例 + 库申请，可同时申请表列范围与行过滤条件，管理员审批时可再收紧 |
 | 多级审批 | 按环境与权限级别算级数，支持会签，**计划快照**固定审批时的执行内容 |
-| SSO | LDAP / OIDC，组→角色映射，凭据加密存储 |
-| API Token | 脚本 / CI 调用，可限库与有效期，撤销即失效 |
+| SSO | LDAP / OIDC，组→角色映射，凭据加密存储；OIDC state 与浏览器 Cookie 绑定、一次消费，回调只下发一次性 `login_code` 再由前端换取 Token |
+| API Token | 脚本 / CI 调用，可限库与有效期，撤销即失效；全局守卫限制只读 Token 的能力范围与实例范围，Token 不能签发 Token |
 | 工单 | 提交 → 审批 → 执行，禁止自审批，计划快照防「批的和跑的不一样」；执行走 **CAS 抢单 + 内容哈希复核 + 实例租约 + attempt 留痕**，中断超时转 `RESULT_UNKNOWN` 等人工核对（不自动重试）；执行成功自动留**回滚预案**（DDL 结构快照 diff / DML binlog 反向语句），回滚同样走规则评估与审批，执行后原单置 `ROLLED_BACK`；建单固化**审核证据快照**（规则集摘要 / 结论 / 命中明细），详情页可回答「当时为什么这样判」 |
 | ChatOps | 飞书 / 企微 / 钉钉回调，`open_id` 白名单，指令：状态 / 告警 / 诊断 / 查 SQL |
 | MCP Server | stdio JSON-RPC 2.0，9 个只读工具，可接 Claude Desktop / Cursor |
@@ -127,11 +127,11 @@
 flowchart LR
     subgraph IN["接入"]
         direction TB
-        SPA["Vue 3 SPA<br/>41 条路由"]
+        SPA["Vue 3 SPA<br/>42 条路由"]
         MCP["MCP / ChatOps<br/>Token 调用"]
     end
 
-    subgraph API["FastAPI :8000 · 306 路由"]
+    subgraph API["FastAPI :8000 · 307 路由"]
         direction TB
         A["数据开发"]
         B["数据治理<br/>权限 / 脱敏 / 审计"]
@@ -179,7 +179,7 @@ flowchart LR
 
 ```bash
 mysql -u root -p -e "CREATE DATABASE dbmanager DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
-# 建表以启动时的 create_all 为准；init_db.sql 只是 2026-05 的历史快照（38 张）
+# 建表以启动时的 create_all 为准；init_db.sql 为按当前库导出的全量脚本（60 张表），可离线初始化
 mysql -u root -p dbmanager < backend/init_db.sql   # 可选
 
 cp backend/.env.example backend/.env
@@ -229,10 +229,18 @@ python tests/scope_http_smoke.py     # 权限链路真实 HTTP 冒烟（需后�
 
 ### Docker 部署（生产）
 
+compose 不再内置任何密钥默认值，启动前必须先生成并导出：
 ```bash
+export SECRET_KEY=$(python3 -c "import secrets; print(secrets.token_urlsafe(48))")
+export ENCRYPTION_KEY=$(python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
+# 可选：允许跨域的前端来源（JSON 数组）
+export BACKEND_CORS_ORIGINS='["https://dbmanager.example.com"]'
 docker-compose up -d --build
 docker-compose logs -f
 ```
+> 两个密钥都**必须固定保存**（如写入部署平台的 secret / `.env`）：`SECRET_KEY` 变了所有
+> 已签发 JWT 失效；`ENCRYPTION_KEY` 变了已加密存储的实例密码无法解密。`SECRET_KEY`
+> 缺失或被写成公开示例值时，compose 与运行时会直接拒绝启动。
 
 > compose 只编排 backend + frontend(nginx)，**不含 VictoriaMetrics**；容器环境下把
 > `VM_BASE_URL` 指向 `host.docker.internal:8428` 或自行追加 VM 服务。
@@ -264,14 +272,14 @@ python-oracledb / dmPython · APScheduler · Fernet · Loguru
 
 ```
 dbmanager/
-├── backend/                 # FastAPI（39 路由模块 / 306 路由 / 56 表 / 81 service）
+├── backend/                 # FastAPI（39 路由模块 / 307 路由 / 60 表 / 81 service）
 │   ├── api/v1/              # 路由层
 │   ├── services/            # 业务逻辑（含 metrics/ 指标适配 13 种库）
 │   ├── models/ schemas/     # ORM（23 文件）与序列化契约（23 文件）
 │   ├── tests/               # 32 套回归 + HTTP 冒烟
 │   ├── mcp_server.py        # MCP Server（stdio）
 │   └── init_db.sql
-├── frontend/                # Vue 3（41 条路由 / 29 个 API 模块 / 4 store）
+├── frontend/                # Vue 3（42 条路由 / 29 个 API 模块 / 4 store）
 ├── scripts/                 # start-vm.sh / stop-vm.sh
 ├── docs/                    # 架构与各专题（见下）
 └── docker-compose.yml
