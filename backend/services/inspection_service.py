@@ -14,6 +14,7 @@ AI 巡检报告服务（P3）
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -93,6 +94,25 @@ class InspectionService:
         for inst in instances:
             metric_rows.append(await cls._metric_summary(inst, vm_ok))
 
+        # 3.5 账号与参数只读巡检（issue #16）：并发采集、单实例超时降级
+        audit_rows: List[Dict[str, Any]] = []
+        if instances:
+            from services import instance_audit_service as ias
+            try:
+                audit_rows = list(await asyncio.gather(*[
+                    ias.run_with_timeout(i, timeout=6.0) for i in instances
+                ]))
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"账号与参数巡检采集失败（不阻断巡检报告）: {e}")
+                audit_rows = []
+        audit_summary = {
+            "instances": len(audit_rows),
+            "supported": sum(1 for r in audit_rows if r.get("supported")),
+            "findings": sum(int((r.get("summary") or {}).get("total", 0)) for r in audit_rows),
+            "critical": sum(int((r.get("summary") or {}).get("critical", 0)) for r in audit_rows),
+            "high": sum(int((r.get("summary") or {}).get("high", 0)) for r in audit_rows),
+        }
+
         # 4. 汇总
         scores = [h.get("score") for h in health_map.values() if h.get("score") is not None]
         overall = round(sum(scores) / len(scores), 1) if scores else None
@@ -106,6 +126,7 @@ class InspectionService:
             "overall_score": overall,
             "alerts": alert_stats,
             "vm_available": vm_ok,
+            "audit": audit_summary,
             "generated_ms": 0,
         }
 
@@ -114,7 +135,8 @@ class InspectionService:
             narrative = await cls._narrate(stats, health_map, metric_rows, recent_alerts)
 
         content = cls._render_markdown(period_start, period_end, level, overall,
-                                       stats, health_map, metric_rows, recent_alerts, narrative)
+                                       stats, health_map, metric_rows, recent_alerts, narrative,
+                                       audit_rows=audit_rows)
         stats["generated_ms"] = int((time.time() - started) * 1000)
 
         title = f"数据库巡检报告 {period_end.strftime('%Y-%m-%d %H:%M')}"
@@ -259,7 +281,8 @@ class InspectionService:
                          overall: Optional[float], stats: Dict[str, Any],
                          health_map: Dict[int, Dict[str, Any]],
                          metric_rows: List[Dict[str, Any]],
-                         alerts: List[Dict[str, Any]], narrative: str) -> str:
+                         alerts: List[Dict[str, Any]], narrative: str,
+                         audit_rows: Optional[List[Dict[str, Any]]] = None) -> str:
         lines: List[str] = []
         lines.append(f"# 数据库巡检报告")
         lines.append("")
@@ -319,7 +342,40 @@ class InspectionService:
                 lines.append(f"| {a['fired_at']} | {a['instance_id']} | {a['level']} | {a['message']} | {a['status']} |")
         lines.append("")
 
-        lines.append("## 五、建议")
+        # 账号与参数基线（issue #16）
+        audit_rows = audit_rows or []
+        lines.append("## 五、账号与参数基线")
+        lines.append("")
+        audit_findings: List[Dict[str, Any]] = []
+        if not audit_rows:
+            lines.append("本周期未采集账号/参数基线。")
+        else:
+            lines.append("| 实例 | 类型 | 账号数 | 参数项 | 基线异常 |")
+            lines.append("|---|---|---|---|---|")
+            for r in audit_rows:
+                if not r.get("supported"):
+                    lines.append(f"| {r.get('instance_name')} | {r.get('db_type')} | — | — | 不支持/采集失败：{r.get('reason') or '—'} |")
+                    continue
+                acc = r.get("accounts") or {}
+                par = r.get("parameters") or {}
+                lines.append(
+                    f"| {r.get('instance_name')} | {r.get('db_type')} "
+                    f"| {len(acc.get('items') or []) if acc.get('available') else '不可用'} "
+                    f"| {len(par.get('items') or []) if par.get('available') else '不可用'} "
+                    f"| {int((r.get('summary') or {}).get('total', 0))} |"
+                )
+                for f in r.get("findings") or []:
+                    audit_findings.append(dict(f, instance_name=r.get("instance_name")))
+            if audit_findings:
+                lines.append("")
+                lines.append("基线异常明细：")
+                for f in audit_findings[:30]:
+                    lines.append(
+                        f"- **[{f.get('level')}] {f.get('instance_name')}** "
+                        f"{f.get('code')}（{f.get('target')}）：{f.get('message')}")
+        lines.append("")
+
+        lines.append("## 六、建议")
         lines.append("")
         tips: List[str] = []
         for m in metric_rows:
@@ -332,6 +388,8 @@ class InspectionService:
                 tips.append(f"{m['name']}：采集显示不可达，请检查实例状态与账号权限")
         if stats["alerts"].get("critical"):
             tips.append(f"存在 {stats['alerts']['critical']} 条严重告警，请优先在告警中心确认并关单")
+        if audit_findings:
+            tips.append(f"账号/参数基线发现 {len(audit_findings)} 项异常，可调用「实例账号与参数巡检」接口查看详情并按需上报告警")
         if not tips:
             tips.append("各项指标平稳，保持当前运维节奏即可。")
         for t in tips:

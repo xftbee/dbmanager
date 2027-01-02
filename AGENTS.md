@@ -2755,6 +2755,22 @@ ChatOps 查 SQL 原来用 `startswith("select")` 之类判断，被 `SELECT ... 
   detail 含旧级别 → 新级别与原因）。
 - 扫描同步（discover 内）只新增不覆盖：已有记录（尤其 `source=manual`）不动。
 
+### 84. 实例账号巡检：可见实例不能用 get_instances，权限不足要降级不冒充正常
+
+- `InstanceService.get_instances(db, user_id, role)` 对非管理员只过滤 `created_by == user_id`，
+  **不含 UserInstanceAccess 授权**；账号巡检若照搬会出现「有授权却 403」。可见实例要用
+  `created_by == self OR id IN (user_instance_access.instance_id)`（同 `get_instances_with_databases`）。
+- 账号巡检只发 `SELECT` / `SHOW`（`mysql.user` / `information_schema.USER_PRIVILEGES` /
+  `SHOW VARIABLES` / `pg_roles` / `pg_settings`）；不取 `authentication_string` 本身，只取
+  「是否为空」的布尔列；结果与日志里不得出现密码。
+- 某维度因权限不足失败只标该维度 `available=False` + 原因，另一维度照常返回；没采到
+  不等于「没问题」。
+- `mysql.user` 无权限（没给 SELECT）时应明确提示需要权限，而不是把账号清单报成 0 个。
+- 巡检报告里采集账号/参数用并发 + 单实例 6s 超时（`inspect_instance` 直接连库，串行遇
+  不可达实例会把整份报告拖住）；`run_with_timeout` 把超时降级成「不可用」。
+- 告警上报走 `AlertEvent(source="baseline", dedup_key="audit:{iid}:{code}:{target}")`，
+  按同 dedup_key 活跃事件去重；只生成告警，不做任何在线改密/改参。
+
 ---
 
 *最后更新：2027-01-02（运维区治理：gh-ost/归档 prod 门禁 + 审计与变更时间轴 + alter 校验 + gh-ost 路径白名单；
