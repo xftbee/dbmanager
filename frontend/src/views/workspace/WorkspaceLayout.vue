@@ -149,6 +149,12 @@
                        hover:text-white hover:bg-white/5 transition-colors">
                 <UserCog class="w-3.5 h-3.5 text-gray-400" /> 个人设置
               </button>
+              <button @click="showUserMenu = false; showTwoFactor = true"
+                class="flex items-center gap-2.5 w-full px-3 py-2 text-xs text-gray-300
+                       hover:text-white hover:bg-white/5 transition-colors">
+                <ShieldCheck class="w-3.5 h-3.5 text-gray-400" /> 二次验证
+                <span v-if="twoFactorHint" class="ml-auto w-1.5 h-1.5 rounded-full bg-warning"></span>
+              </button>
               <div class="border-t border-white/10 my-1"></div>
               <button @click="handleLogout"
                 class="flex items-center gap-2.5 w-full px-3 py-2 text-xs text-red-400
@@ -175,6 +181,7 @@
         </router-view>
       </main>
     </div>
+    <TwoFactorModal v-if="showTwoFactor" @close="closeTwoFactor" />
   </div>
 </template>
 
@@ -189,6 +196,7 @@ import {
 import { useAuthStore } from '../../stores/auth'
 import { useConnectionStore } from '../../stores/connections'
 import ConnectionSidebar from '../../components/layout/ConnectionSidebar.vue'
+import TwoFactorModal from '../../components/common/TwoFactorModal.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -200,6 +208,14 @@ const showMoreMenu = ref(false)
 const moreMenuRef = ref<HTMLElement | null>(null)
 const moreDropdownRef = ref<HTMLElement | null>(null)
 const dropdownPosition = ref({})
+const showTwoFactor = ref(false)
+const twoFactorHint = ref(localStorage.getItem('two_factor_setup_required') === '1')
+
+function closeTwoFactor() {
+  showTwoFactor.value = false
+  twoFactorHint.value = false
+  localStorage.removeItem('two_factor_setup_required')
+}
 
 // 核心导航（始终显示在顶部）
 const coreNavItems = computed(() => [

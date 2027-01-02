@@ -95,6 +95,26 @@
             </div>
           </div>
 
+          <!-- 2FA 第二因素（开启 TOTP 后出现） -->
+          <div v-if="step === 'totp'">
+            <label class="block text-text-secondary text-xs font-medium mb-1.5 uppercase tracking-wider">
+              二次验证
+            </label>
+            <div class="relative">
+              <ShieldCheck class="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-primary" />
+              <input v-model="form.code" type="text" inputmode="text" autocomplete="one-time-code"
+                placeholder="6 位验证码或一次性备份码"
+                class="w-full pl-10 pr-4 py-2.5 rounded-lg text-sm text-text-primary placeholder-text-secondary
+                       focus:outline-none transition-all duration-200"
+                style="background: rgba(255,255,255,0.04); border: 1px solid rgba(30,144,255,0.45);" />
+            </div>
+            <div class="flex items-center justify-between mt-2">
+              <span class="text-[11px] text-text-secondary">已通过密码校验，请输入验证器 App 中的 6 位码</span>
+              <button type="button" @click="backToPassword"
+                class="text-[11px] text-primary hover:underline">换个账号</button>
+            </div>
+          </div>
+
           <!-- Error -->
           <div v-if="error"
             class="flex items-center gap-2 text-error text-sm rounded-lg px-3 py-2.5 animate-fade-in"
@@ -112,7 +132,7 @@
             :style="!loading ? 'background: linear-gradient(135deg, #1E90FF, #0066CC)' : ''">
             <Loader2 v-if="loading" class="w-4 h-4 animate-spin" />
             <LogIn v-else class="w-4 h-4" />
-            <span>{{ loading ? '登录中...' : '安全登录' }}</span>
+            <span>{{ loading ? '登录中...' : (step === 'totp' ? '验证并登录' : '安全登录') }}</span>
           </button>
         </form>
 
@@ -140,13 +160,14 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { Database, User, Lock, Eye, EyeOff, AlertCircle, Loader2, LogIn } from 'lucide-vue-next'
+import { Database, User, Lock, Eye, EyeOff, AlertCircle, Loader2, LogIn, ShieldCheck } from 'lucide-vue-next'
 import { useAuthStore } from '../../stores/auth'
 
 const router = useRouter()
 const auth = useAuthStore()
 
-const form = ref({ username: '', password: '' })
+const form = ref({ username: '', password: '', code: '' })
+const step = ref<'password' | 'totp'>('password')
 const loading = ref(false)
 const error = ref('')
 const showPassword = ref(false)
@@ -168,14 +189,37 @@ const floatingItems = [
   { icon: '🌐', x: '50%', y: '8%', delay: '0.8s', size: '1.6rem' },
 ]
 
+function backToPassword() {
+  step.value = 'password'
+  form.value.code = ''
+  error.value = ''
+}
+
 async function handleLogin() {
   error.value = ''
   loading.value = true
   try {
-    await auth.login(form.value.username, form.value.password)
+    const code = form.value.code.trim()
+    const extra = step.value === 'totp'
+      ? (/^\d{6}$/.test(code) ? { totp_code: code } : { backup_code: code })
+      : undefined
+    const res = await auth.login(form.value.username, form.value.password, extra)
+    if (res?.two_factor_required && !res?.access_token) {
+      step.value = 'totp'
+      form.value.code = ''
+      return
+    }
+    if (res?.two_factor_setup_required) {
+      // 管理员默认要求 2FA：登录成功后提示尽快绑定
+      localStorage.setItem('two_factor_setup_required', '1')
+    }
     router.push('/')
   } catch (e: any) {
-    error.value = e?.detail || e?.message || '登录失败，请检查账号密码'
+    const detail = e?.detail
+    error.value = (detail && typeof detail === 'object')
+      ? (detail.message || detail.code || '登录失败')
+      : (detail || e?.message || '登录失败，请检查账号密码')
+    if (step.value === 'totp') form.value.code = ''
   } finally {
     loading.value = false
   }

@@ -76,10 +76,19 @@ class UserResponse(BaseModel):
 
 
 class Token(BaseModel):
-    access_token: str
-    refresh_token: str
+    """登录 / 刷新令牌响应。
+
+    #17 之后登录可能进入「等待第二因素」状态：此时不签发任何 token，
+    access_token / refresh_token / user 为 None，two_factor_required=True，
+    客户端需带上验证码重新调用 /auth/login。正常登录与刷新响应字段不变。
+    """
+    access_token: Optional[str] = None
+    refresh_token: Optional[str] = None
     token_type: str = "bearer"
-    user: UserResponse
+    user: Optional[UserResponse] = None
+    two_factor_required: bool = False
+    two_factor_setup_required: bool = False
+    two_factor_methods: list = []
 
 
 class TokenRefresh(BaseModel):
@@ -89,3 +98,6 @@ class TokenRefresh(BaseModel):
 class LoginRequest(BaseModel):
     username: str
     password: str
+    # 第二因素：TOTP 6 位数字，或一次性备份码（XXXX-XXXX / 8 位）
+    totp_code: Optional[str] = None
+    backup_code: Optional[str] = None

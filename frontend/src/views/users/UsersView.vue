@@ -55,6 +55,8 @@
                   :class="user.is_active ? 'text-warning' : 'text-success'">
                   {{ user.is_active ? '禁用' : '启用' }}
                 </button>
+                <button v-if="user.id !== currentUser?.id" @click="resetTwoFactor(user)"
+                  class="text-xs text-warning hover:underline">重置2FA</button>
                 <button v-if="user.id !== currentUser?.id" @click="confirmDelete(user)"
                   class="text-xs text-error hover:underline">删除</button>
               </div>
@@ -119,7 +121,7 @@
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted } from 'vue'
 import { Users, UserPlus, X, Loader2 } from 'lucide-vue-next'
-import { userApi } from '../../api'
+import { userApi, twoFactorApi } from '../../api'
 import { useAuthStore } from '../../stores/auth'
 import type { User } from '../../types'
 import ConfirmModal from '../common/ConfirmModal.vue'
@@ -178,6 +180,17 @@ async function saveUser() {
 async function toggleActive(user: User) {
   await userApi.update(user.id, { is_active: !user.is_active })
   await loadUsers()
+}
+
+async function resetTwoFactor(user: User) {
+  if (!confirm(`确认重置用户 ${user.username} 的 2FA？其现有登录会话将全部失效。`)) return
+  try {
+    const res: any = await twoFactorApi.reset(user.id)
+    alert(res?.message || '已重置')
+  } catch (e: any) {
+    const d = e?.detail
+    alert((d && typeof d === 'object') ? (d.message || d.code) : (d || '重置失败'))
+  }
 }
 
 function confirmDelete(user: User) {

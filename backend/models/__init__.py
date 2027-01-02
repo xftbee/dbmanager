@@ -45,6 +45,7 @@ from models import (  # noqa: F401
     topology,
     triage,
     user,
+    user_totp,
     verification,
     workflow,
 )

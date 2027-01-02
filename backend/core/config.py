@@ -45,6 +45,19 @@ class Settings(BaseSettings):
     LOGIN_MAX_ATTEMPTS: int = 5       # 登录最大尝试次数
     LOGIN_WINDOW_SECONDS: int = 300   # 登录窗口（秒）
     LOGIN_LOCKOUT_SECONDS: int = 900  # 锁定时间（秒）
+
+    # ── 本地账号 TOTP 二次验证（issue #17）─────────────────────────────
+    # 仅 local 账号启用；SSO/LDAP/OIDC 账号由外部 IdP 管认证，不启用本地 2FA
+    TOTP_ISSUER: str = "DBManager"
+    TOTP_PERIOD: int = 30             # 时间步长（秒）
+    TOTP_DIGITS: int = 6
+    TOTP_WINDOW: int = 1              # 允许前后各 N 个时间窗（手机时钟漂移）
+    TOTP_BACKUP_CODE_COUNT: int = 10  # 一次性备份码数量
+    # 管理员默认要求 2FA：未绑定时默认放行但登录响应标记 two_factor_setup_required=true
+    # 提示绑定（避免存量部署升级后全体管理员被锁死）；置 True 则严格拦截（403 +
+    # 仅能用于绑定 2FA 的短期 setup_token），存量部署启用前需先自行绑定。
+    TOTP_ENFORCE_ADMIN_BINDING: bool = False
+    TOTP_SETUP_TOKEN_TTL: int = 600   # 严格模式绑定票据有效期（秒）
     # 反向代理场景：仅当直连对端在 TRUSTED_PROXIES 内时才信任 X-Forwarded-For，
     # 否则客户端可伪造 XFF 绕过按 IP 的维度。直连公网部署请保持 false。
     # gh-ost 二进制路径（留空则使用默认白名单路径 / PATH 中查找）

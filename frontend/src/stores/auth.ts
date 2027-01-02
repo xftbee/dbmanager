@@ -18,9 +18,14 @@ export const useAuthStore = defineStore('auth', () => {
     localStorage.setItem('user', JSON.stringify(res.user))
   }
 
-  async function login(username: string, password: string) {
-    const res: any = await authApi.login({ username, password })
-    setSession(res)
+  async function login(username: string, password: string,
+    extra?: { totp_code?: string; backup_code?: string }) {
+    const res: any = await authApi.login({ username, password, ...(extra || {}) })
+    // 开启了 2FA 时第一步响应不含 token：由登录页继续收集第二因素
+    if (res?.access_token) {
+      setSession(res)
+    }
+    return res
   }
 
   async function logout() {

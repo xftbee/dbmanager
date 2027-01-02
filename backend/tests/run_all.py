@@ -294,6 +294,14 @@ def build_suites(full: bool) -> List[Dict]:
             "timeout": 300,
         },
         {
+            "name": "totp",
+            "title": "本地账号 TOTP 二次验证（绑定/校验/备份码/重置/强制策略/限流/审计）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "totp_regression.py")],
+            "needs": ["mysql"],
+            "timeout": 300,
+        },
+        {
             "name": "masking",
             "title": "敏感数据发现 ↔ 脱敏规则联动（覆盖判定/精确查找/口径对齐）",
             "layer": "L2",

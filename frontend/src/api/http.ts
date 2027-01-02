@@ -17,6 +17,10 @@ http.interceptors.response.use(
   (response) => response.data,
   async (error) => {
     if (error.response?.status === 401) {
+      // 登录接口的 401 是账号密码/验证码错误，不能拿旧 refresh token 自动重试
+      if (String(error.config?.url || '').includes('/auth/login')) {
+        return Promise.reject(error.response?.data || error)
+      }
       // Try to refresh
       const refreshToken = localStorage.getItem('refresh_token')
       if (refreshToken) {

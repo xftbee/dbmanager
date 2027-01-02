@@ -9,7 +9,7 @@ from core.security import (
     create_access_token, create_refresh_token, decode_token,
     get_current_user, get_client_ip, validate_password_strength,
 )
-from services import login_guard, token_revocation
+from services import login_guard, token_revocation, totp_service
 from core.config import settings
 from models.user import User
 
@@ -48,15 +48,71 @@ async def login(
     if not user.is_active:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="账户已被禁用")
 
-    # 登录成功 - 清除失败计数
-    await login_guard.clear_login_failures(db, rate_key)
+    # ── 本地账号 TOTP 二次验证（issue #17）─────────────────────────────
+    # 失败计数与密码共用同一 `login_attempts` 键（IP|用户名）与窗口口径：
+    # 密码对了但第二因素没过，不会清除失败计数；第二因素通过才清零。
+    local_account = totp_service.is_local_account(user)
+    totp_record = await totp_service.get_record(db, user.id) if local_account else None
+    totp_enabled = bool(totp_record and totp_record.enabled)
+    setup_required = False
+    detail = "登录成功"
+
+    if local_account and totp_enabled:
+        supplied = (body.totp_code or body.backup_code or "").strip()
+        if not supplied:
+            # 第一步通过：不签发任何 token，也不计为失败，等客户端带验证码再来
+            await AuditService.log_action(
+                db=db, user_id=user.id, username=user.username,
+                action_type="login", status="pending", client_ip=client_ip,
+                detail="密码校验通过，等待 2FA 第二因素",
+            )
+            await db.commit()
+            return Token(
+                two_factor_required=True,
+                two_factor_methods=["totp", "backup_code"],
+            )
+        ok, method, reason = await totp_service.verify_second_factor(db, user, supplied)
+        if not ok:
+            await totp_service.record_verify_failure(db, user, reason, client_ip)
+            await login_guard.record_login_failure(db, rate_key)
+            await db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={"code": "TOTP_INVALID", "message": reason},
+            )
+        await totp_service.record_login_verify(db, user, method or "totp", client_ip)
+        await login_guard.clear_login_failures(db, rate_key)
+        detail = "登录成功（2FA 校验通过：" + ("TOTP" if method == "totp" else "一次性备份码") + "）"
+    elif local_account:
+        setup_required = totp_service.is_required_for_role(user)
+        if setup_required and getattr(settings, "TOTP_ENFORCE_ADMIN_BINDING", False):
+            await AuditService.log_action(
+                db=db, user_id=user.id, username=user.username,
+                action_type="login", status="blocked", client_ip=client_ip,
+                detail="管理员未绑定 2FA，严格模式拒绝登录",
+            )
+            await db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "TOTP_SETUP_REQUIRED",
+                    "message": "管理员账号必须先绑定 2FA 才能登录",
+                    "setup_token": totp_service.issue_setup_token(user),
+                },
+            )
+        if setup_required:
+            detail = "登录成功（管理员未绑定 2FA，需尽快在「二次验证」中绑定）"
+        await login_guard.clear_login_failures(db, rate_key)
+    else:
+        # SSO/LDAP/OIDC 账号由外部 IdP 管理认证，不启用本地 2FA
+        await login_guard.clear_login_failures(db, rate_key)
 
     # 登录成功 - 先写审计日志（同步方式，确保 session 还在）
     await AuditService.log_action(
         db=db,
         user_id=user.id, username=user.username,
         action_type="login", status="success",
-        client_ip=client_ip, detail="登录成功"
+        client_ip=client_ip, detail=detail,
     )
 
     access_token = create_access_token({"sub": str(user.id)},
@@ -69,7 +125,8 @@ async def login(
         access_token=access_token,
         refresh_token=refresh_token,
         token_type="bearer",
-        user=UserResponse.model_validate(user)
+        user=UserResponse.model_validate(user),
+        two_factor_setup_required=setup_required,
     )
 
 

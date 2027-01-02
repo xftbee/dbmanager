@@ -47,7 +47,18 @@ export const userApi = {
 }
 
 export const authApi = {
-  login: (data: { username: string; password: string }) => http.post('/auth/login', data),
+  login: (data: { username: string; password: string; totp_code?: string; backup_code?: string }) =>
+    http.post('/auth/login', data),
   logout: () => http.post('/auth/logout'),
   refresh: (data: { refresh_token: string }) => http.post('/auth/refresh', data),
+}
+
+// 本地账号 TOTP 二次验证（2FA）
+export const twoFactorApi = {
+  status: () => http.get('/auth/2fa/status'),
+  setup: () => http.post('/auth/2fa/setup', {}),
+  bind: (code: string) => http.post('/auth/2fa/bind', { code }),
+  disable: (code: string) => http.post('/auth/2fa/disable', { code }),
+  regenerateBackupCodes: (code: string) => http.post('/auth/2fa/backup-codes/regenerate', { code }),
+  reset: (userId: number) => http.post(`/auth/2fa/reset/${userId}`),
 }
