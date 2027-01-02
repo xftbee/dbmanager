@@ -175,6 +175,13 @@ class Settings(BaseSettings):
     # 建单时 SQL 语句数上限：超限直接拒绝提交，避免评估与快照被超大脚本拖垮
     SQL_MAX_STATEMENTS: int = 1000
 
+    # CI 只读 SQL 审核（issue #13）：批量扫描的上限，超限直接 400
+    SQL_AUDIT_MAX_FILE_BYTES: int = 1_000_000      # 单文件 1MB
+    SQL_AUDIT_MAX_TOTAL_BYTES: int = 4_000_000     # 单次请求全部内容 4MB
+    SQL_AUDIT_MAX_FILES: int = 50
+    SQL_AUDIT_MAX_INLINE: int = 200                # 内联 SQL 条数
+    SQL_AUDIT_MAX_STATEMENTS: int = 1000           # 切分后语句总数
+
     # 后台任务选主（多 worker 下只让一个进程注册调度器/评估器/升级/巡检等）
     # 关闭后每个 worker 都会启动后台任务 —— 只在明确单 worker 部署时关闭
     LEADER_ELECTION_ENABLED: bool = True

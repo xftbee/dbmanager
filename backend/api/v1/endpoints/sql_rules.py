@@ -18,7 +18,7 @@
 import logging
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,6 +27,7 @@ from db.database import get_db
 from models.sql_rule import SqlAuditRule
 from models.user import User
 from schemas.sql_rule import (
+    SqlRuleAuditRequest, SqlRuleAuditResponse,
     SqlRuleCreate, SqlRuleUpdate, SqlRuleResponse, SqlRuleTestRequest,
 )
 from services import sql_rule_service as engine
@@ -304,3 +305,154 @@ async def test_rule(
     for h in analysis["hits"]:
         h["is_draft"] = h.get("code") == "__draft__"
     return analysis
+
+@router.post("/audit", response_model=SqlRuleAuditResponse)
+async def audit_sql_batch(
+    body: SqlRuleAuditRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """CI 只读批量 SQL 审核（issue #13）。
+
+    - 只做规则判定，不连接业务库、不执行 SQL、不落 SQL 原文
+    - 支持内联 `sqls` 与文件 `files`（.sql 脚本按语句切分；MyBatis mapper XML
+      抽取 select/insert/update/delete 动态片段后逐条审核）
+    - 有界：文件大小/文件数/内联条数/语句总数超限直接 400
+    - 只读 API Token 可调用（token_guard 已放行该只读 POST）；实例范围在
+      这里再校验一次，避免超大请求体绕过守卫的 JSON 嗅探上限
+    """
+    import json
+
+    from core.config import settings
+    from services import sql_audit_scan as scan
+    from services.audit_service import AuditService
+
+    fmt = (body.format or "json").strip().lower()
+    if fmt not in ("json", "summary"):
+        raise HTTPException(400, "format 仅支持 json 或 summary")
+    if not body.sqls and not body.files:
+        raise HTTPException(400, "请至少提供一条 SQL（sqls）或一个文件（files）")
+    if len(body.sqls) > int(settings.SQL_AUDIT_MAX_INLINE):
+        raise HTTPException(
+            400, f"内联 SQL 条数 {len(body.sqls)} 超过上限 {settings.SQL_AUDIT_MAX_INLINE}")
+    if len(body.files) > int(settings.SQL_AUDIT_MAX_FILES):
+        raise HTTPException(
+            400, f"文件数 {len(body.files)} 超过上限 {settings.SQL_AUDIT_MAX_FILES}")
+
+    total_bytes = 0
+    for i, f in enumerate(body.files):
+        name = f.filename or f"file[{i}]"
+        size = len((f.content or "").encode("utf-8"))
+        if size > int(settings.SQL_AUDIT_MAX_FILE_BYTES):
+            raise HTTPException(
+                400,
+                f"文件「{name}」大小 {size} 字节超过上限 {settings.SQL_AUDIT_MAX_FILE_BYTES}")
+        total_bytes += size
+    for raw in body.sqls:
+        total_bytes += len((raw or "").encode("utf-8"))
+    if total_bytes > int(settings.SQL_AUDIT_MAX_TOTAL_BYTES):
+        raise HTTPException(
+            400,
+            f"请求内容总大小 {total_bytes} 字节超过上限 {settings.SQL_AUDIT_MAX_TOTAL_BYTES}")
+
+    # Token 实例范围：守卫只嗅探 <=256KB 的 JSON，这里对完整 body 再校验
+    token_ctx = (db.info or {}).get("token_ctx") or {}
+    allowed = (token_ctx.get("scopes") or {}).get("instance_ids")
+    if allowed and body.instance_id is not None:
+        if int(body.instance_id) not in {int(x) for x in allowed}:
+            raise HTTPException(
+                403, f"该 API Token 未被授权访问实例 #{body.instance_id}")
+
+    db_type = body.db_type
+    if body.instance_id is not None and not db_type:
+        from models.instance import DbInstance
+        inst = (await db.execute(
+            select(DbInstance).where(DbInstance.id == body.instance_id)
+        )).scalar_one_or_none()
+        if inst is None:
+            raise HTTPException(404, f"实例 #{body.instance_id} 不存在")
+        db_type = getattr(inst, "db_type", None)
+
+    # 与主链路一致：先按 TTL 重载规则快照，避免 CI 用到过期口径
+    try:
+        await reload_rules(db)
+    except Exception as e:  # pragma: no cover - reload 内部已吞异常
+        logger.debug("审核前规则重载异常（忽略）: %s", e)
+
+    max_stmts = int(settings.SQL_AUDIT_MAX_STATEMENTS)
+    items = []
+    source_meta = []
+    try:
+        for i, raw in enumerate(body.sqls):
+            res = scan.audit_source(
+                f"inline[{i}]", raw or "", "sql",
+                db_type=db_type, instance_id=body.instance_id,
+                remaining=max_stmts - len(items))
+            items.extend(res["items"])
+            source_meta.append({
+                "source": res["source"], "kind": res["kind"],
+                "statements": res["statement_count"], "error": res["error"],
+            })
+        for i, f in enumerate(body.files):
+            name = f.filename or f"file[{i}]"
+            kind = scan.detect_kind(f.filename, f.content, f.kind)
+            res = scan.audit_source(
+                name, f.content, kind,
+                db_type=db_type, instance_id=body.instance_id,
+                remaining=max_stmts - len(items))
+            items.extend(res["items"])
+            source_meta.append({
+                "source": res["source"], "kind": res["kind"],
+                "statements": res["statement_count"], "error": res["error"],
+            })
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+    agg = scan.summarize(items, source_meta)
+    overall = agg["overall_action"]
+    summary = agg["summary"]
+    summary_text = scan.format_summary_text(overall, summary, items)
+
+    # 审计留痕：谁 / 哪些文件 / 结论；不落 SQL 原文（只留截断预览）
+    detail = {
+        "source": "ci_audit",
+        "format": fmt,
+        "db_type": db_type,
+        "instance_id": body.instance_id,
+        "inline_count": len(body.sqls),
+        "files": [(f.filename or f"file[{i}]")[:120]
+                  for i, f in enumerate(body.files)][:50],
+        "overall_action": overall,
+        "summary": summary,
+        "rule_fallback_used": bool(snapshot_info().get("fallback_used")),
+    }
+    detail_text = json.dumps(detail, ensure_ascii=False)[:2000]
+    try:
+        await AuditService.log_action(
+            db=db,
+            user_id=current_user.id,
+            username=current_user.username,
+            action_type="sql_audit",
+            status="success",
+            client_ip=(request.client.host if request.client else None),
+            detail=detail_text,
+        )
+        await db.commit()
+    except Exception as e:  # noqa: BLE001 - 审计写入失败只记日志，不阻断审核结果返回
+        await db.rollback()
+        logger.warning("SQL 批量审核审计写入失败: %s", e)
+
+    resp = {
+        "format": fmt,
+        "overall_action": overall,
+        "summary": summary,
+        "summary_text": summary_text,
+        "sources": source_meta,
+        "items": items,
+    }
+    if fmt == "summary":
+        # 摘要模式只给结论与统计，减少 CI 日志噪音
+        resp["sources"] = []
+        resp["items"] = []
+    return resp

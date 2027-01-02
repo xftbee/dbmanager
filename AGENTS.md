@@ -2689,6 +2689,23 @@ ChatOps 查 SQL 原来用 `startswith("select")` 之类判断，被 `SELECT ... 
   统一落到默认 schema `"public"`。回滚解析同样要认双引号标识符、`schema.table` 与
   `ALTER TABLE ONLY` / `CREATE INDEX IF NOT EXISTS`。
 
+### 80. CI 只读审核：Token 守卫的大请求体盲区与「抽取失败≠通过」
+
+- `core/token_guard.py` 的实例范围校验只嗅探 `Content-Length <= 256KB` 的 JSON 请求体
+  （避免为每个写请求读大 body）。新增 `/sql-rules/audit` 这类可接收 MB 级脚本的端点
+  时，必须在端点内用 `db.info["token_ctx"]` 的 `instance_ids` 再校验一次，否则大 body
+  能绕过实例范围限制。
+- 只读 Token 允许调用该 POST：加到 `_READONLY_POST_PATHS`；端点本身只做规则判定，
+  不执行 SQL、不碰业务库。
+- 批量审核里「没命中规则」不等于通过：空文件/纯注释、未闭合引号/注释、括号不平衡、
+  未知语句起始词、MyBatis XML 解析失败或找不到语句块，都要落 `action="error"`，
+  再由汇总把 error 视为阻断（不能静默算 pass）。
+- MyBatis 抽取：`<where>`→`WHERE`、`<set>`→`SET`、`<trim prefix>`、`<include refid>`
+  内联同文件 `<sql>`、`<foreach open/close>` 展开、`<choose>` 各分支全部展开；否则
+  `DELETE FROM t <where>...` 会被误判成「无 WHERE 删除」。
+- 审计 `action_type="sql_audit"`，detail 只存文件名/计数/结论（JSON 截断），`sql_text`
+  留空；响应里的语句只回截断预览（200 字符）。
+
 ---
 
 *最后更新：2027-01-02（运维区治理：gh-ost/归档 prod 门禁 + 审计与变更时间轴 + alter 校验 + gh-ost 路径白名单；

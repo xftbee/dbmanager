@@ -39,6 +39,8 @@ _READONLY_POST_PATHS = {
     "/api/v1/query/execute",
     "/api/v1/query/explain",
     "/api/v1/query/export",
+    # CI 只读审核：只做规则判定，不执行 SQL、不写业务数据
+    "/api/v1/sql-rules/audit",
 }
 _TOKEN_MANAGEMENT_PREFIX = "/api/v1/users/me/tokens"
 _MAX_JSON_SNIFF = 256 * 1024

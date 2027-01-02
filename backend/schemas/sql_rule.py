@@ -1,5 +1,5 @@
 from pydantic import BaseModel
-from typing import Optional, List
+from typing import Any, Dict, Optional, List
 from datetime import datetime
 
 
@@ -96,3 +96,43 @@ class SqlRuleTestResponse(BaseModel):
     fallback_used: bool
     normalized: str
     statement_count: int
+
+
+class SqlAuditFile(BaseModel):
+    """CI 批量审核的一个文件（.sql 脚本或 MyBatis mapper XML）。"""
+    filename: Optional[str] = None
+    content: str
+    #: auto / sql / mybatis；为空时按扩展名与内容自动识别
+    kind: Optional[str] = None
+
+
+class SqlRuleAuditRequest(BaseModel):
+    """批量只读 SQL 审核（issue #13）。"""
+    sqls: List[str] = []
+    files: List[SqlAuditFile] = []
+    db_type: Optional[str] = None
+    instance_id: Optional[int] = None
+    #: json（结构化逐条结果） / summary（仅摘要文本）
+    format: str = "json"
+
+
+class SqlRuleAuditItem(BaseModel):
+    source: str
+    kind: Optional[str] = None
+    statement_id: Optional[str] = None
+    statement_index: int
+    sql_preview: str
+    sql_type: str
+    action: str
+    risk_level: str
+    hits: List[Dict[str, Any]] = []
+    error: Optional[str] = None
+
+
+class SqlRuleAuditResponse(BaseModel):
+    format: str
+    overall_action: str
+    summary: Dict[str, Any]
+    summary_text: str
+    sources: List[Dict[str, Any]] = []
+    items: List[SqlRuleAuditItem] = []
