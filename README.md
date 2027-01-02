@@ -16,7 +16,7 @@
 | 维度 | 数值 |
 |---|---|
 | 后端 API | 307 条（252 个路径 / 39 个模块） |
-| ORM 表 | 60 张 |
+| ORM 表 | 61 张 |
 | Service | 81 个 |
 | 采集指标 | 167 个 `dbm_*` |
 | 支持数据库 | 13 种 |
@@ -139,7 +139,7 @@ flowchart LR
         D["AIOps"]
     end
 
-    subgraph SVC["服务层 · 81 service"]
+    subgraph SVC["服务层 · 85 service"]
         direction TB
         P["DataAccessPolicy"]
         X["db_executor<br/>13 种库"]
@@ -179,7 +179,7 @@ flowchart LR
 
 ```bash
 mysql -u root -p -e "CREATE DATABASE dbmanager DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
-# 建表以启动时的 create_all 为准；init_db.sql 为按当前库导出的全量脚本（60 张表），可离线初始化
+# 建表以启动时的 create_all 为准；init_db.sql 为按当前库导出的全量脚本（61 张表），可离线初始化
 mysql -u root -p dbmanager < backend/init_db.sql   # 可选
 
 cp backend/.env.example backend/.env
@@ -220,7 +220,7 @@ curl -X POST localhost:8000/api/v1/ai/rag/reindex -H "Authorization: Bearer <tok
 
 ```bash
 cd backend && source venv/bin/activate
-python tests/run_all.py              # 32 套件，全量回归
+python tests/run_all.py              # 34 套件，全量回归
 python tests/run_all.py --offline    # 不连外部实例（CI / 无实验环境）
 python tests/scope_http_smoke.py     # 权限链路真实 HTTP 冒烟（需后端已启动）
 ```
@@ -272,7 +272,7 @@ python-oracledb / dmPython · APScheduler · Fernet · Loguru
 
 ```
 dbmanager/
-├── backend/                 # FastAPI（39 路由模块 / 307 路由 / 60 表 / 81 service）
+├── backend/                 # FastAPI（39 路由模块 / 307 路由 / 61 表 / 85 service）
 │   ├── api/v1/              # 路由层
 │   ├── services/            # 业务逻辑（含 metrics/ 指标适配 13 种库）
 │   ├── models/ schemas/     # ORM（23 文件）与序列化契约（23 文件）

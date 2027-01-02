@@ -14,13 +14,13 @@
 | Node | 22.x |
 | 后端 API 路由 | 307 条 /api/v1（39 个 endpoint 模块）+ /metrics + /api/health |
 | Service 服务 | 83 个顶层文件（`services/` 含 metrics 子目录共 114 个 .py） |
-| ORM 模型 | 60 张表（28 个模型文件） |
+| ORM 模型 | 61 张表（29 个模型文件） |
 | Pydantic Schema | 27 个文件 |
 | 前端页面 | 42 条页面路由（64 个 .vue：views 59 + components 4 + App.vue） |
 | 前端 API 层 | 26 个 TypeScript 文件 |
 | Pinia Store | 4 个 |
 | 采集指标 | 167 个 `dbm_*`（通用 + 各库专属 + 主机） |
-| 回归套件 | 33 套（`tests/run_all.py`）+ 3 个 HTTP 冒烟脚本 |
+| 回归套件 | 34 套（`tests/run_all.py`）+ 3 个 HTTP 冒烟脚本 |
 | 支持数据库类型 | 13 种（M5 新增 Oracle，thin 模式无需 Instant Client） |
 | 知识库文档 | 93 篇（14 种数据库 82 篇 + 分片键设计专题 11 篇） |
 | 外部依赖进程 | 1 个（VictoriaMetrics:8428，本地二进制）；Docker 仅用于生产容器化 |
@@ -117,7 +117,7 @@ npm run build        # 构建到 dist/
 
 ```bash
 cd dbmanager/backend && source venv/bin/activate
-python tests/run_all.py            # 全量 28 个套件，约 75s（详见「踩坑记录」第 17 条）
+python tests/run_all.py            # 全量 34 个套件，约 120s（详见「踩坑记录」第 17 条）
 
 # 一次性启用 pre-push 钩子（新克隆必做，钩子文件本身随仓库分发）
 git config core.hooksPath .githooks
@@ -149,7 +149,7 @@ flowchart TB
         MAIN["main.py<br/>lifespan: init_db → admin → knowledge → scheduler<br/>middleware: GZip / CORS / Security Headers"]
         ROUTER["api/v1/router.py<br/>39 模块 · 307 路由"]
         SVC["services 81 个<br/>+ metrics/ 13 库适配"]
-        MODEL["models 28 文件 · 60 表<br/>schemas 27 文件"]
+        MODEL["models 29 文件 · 61 表<br/>schemas 27 文件"]
         DB["db/database.py<br/>SQLAlchemy 2.0 async"]
         CORE["core: config / security / encryption / logger"]
     end
@@ -168,7 +168,7 @@ flowchart TB
     SVC -.->|"可选，失败降级"| LLM
 ```
 
-> 更细的分层职责、一次查询的六道关、AIOps 闭环、部署拓扑、60 表分组见
+> 更细的分层职责、一次查询的六道关、AIOps 闭环、部署拓扑、61 表分组见
 > [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)。
 
 ASCII 版（含启动流程与横切关注点）：
@@ -200,7 +200,7 @@ ASCII 版（含启动流程与横切关注点）：
 │      │                                                    │
 │  services/ (80 服务 + metrics/ 指标框架)                  │
 │      │                                                    │
-│  models/ (28 文件, 60 张 ORM 表)                          │
+│  models/ (29 文件, 61 张 ORM 表)                          │
 │      │                                                    │
 │  db/database.py (SQLAlchemy 2.0 async, aiomysql)          │
 │                                                           │
@@ -340,7 +340,7 @@ dbmanager/
 │   ├── main.py                  # ★ FastAPI 入口（sys.path 注入 + lifespan + 中间件）
 │   ├── mcp_server.py            # ★ MCP Server（stdio JSON-RPC，复用只读工具集）
 │   ├── requirements.txt         # Python 依赖（版本已锁定）
-│   ├── init_db.sql              # 全量建表脚本（2026-12-31 按当前库导出，60 张表）
+│   ├── init_db.sql              # 全量建表脚本（2027-01-02 按当前库导出，61 张表）
 │   ├── start_prod.sh            # 生产启动脚本（多 Worker）
 │   ├── Dockerfile               # 后端 Docker
 │   ├── .env                     # 环境变量（不提交 git）
@@ -445,7 +445,7 @@ dbmanager/
 │   │   ├── chatops_service.py  # ChatOps 指令处理
 │   │   └── ...
 │   │
-│   ├── models/                  # SQLAlchemy ORM（28 文件, 60 张表）
+│   ├── models/                  # SQLAlchemy ORM（29 文件, 61 张表）
 │   │   ├── user.py             # User
 │   │   ├── instance.py         # DbInstance, InstanceDatabase, InstanceTable
 │   │   ├── connection.py       # DbConnection
@@ -855,8 +855,8 @@ monitor_service / metrics_exporter  →  GET /metrics?target=N  →  VictoriaMet
 
 | Tab | 说明 |
 |-----|------|
-| DDL 工具 | 在线 DDL 执行 |
-| 归档 | 按条件归档历史数据 |
+| DDL 工具 | 在线 DDL 执行（gh-ost）：任务落 `ops_tasks`；**prod/staging 禁止运维区直连**（必须走工单），发起/取消写审计与变更时间轴 |
+| 归档 | 按条件归档历史数据：后台执行 + 任务落 `ops_tasks`；**prod/staging 禁止直连**；`delete_after` 删源数据同样受门禁 |
 | Binlog 解析 | MySQL Binlog 实时解析 |
 | 主从复制 | 主从状态 + 延迟监控 |
 | 表空间 | Top-N 大表 + 碎片率 + 增长预测（写满天数）+ 库表汇总（跨实例合并） |
@@ -1376,10 +1376,10 @@ MCP 对接（Claude Desktop / Cursor）：
 ---
 
 ## 数据库表结构
-共 **60 张表**，元数据库 MySQL。建表以 `models/` 为准，启动时 `create_all` 建缺失表、
-`db/database.py` 的 `_ADD_COLUMNS` 给老库补列（`init_db.sql` 已按当前库重新导出，60 张表一致）。
+共 **61 张表**，元数据库 MySQL。建表以 `models/` 为准，启动时 `create_all` 建缺失表、
+`db/database.py` 的 `_ADD_COLUMNS` 给老库补列（`init_db.sql` 已按当前库重新导出，61 张表一致）。
 按用途分组：身份与权限 10 · 资产与元数据 5 · 查询与审计 4 · 工单 6 · 数据安全 1 ·
-运维任务 7 · 告警与 SLO 6 · 值班与升级 4 · 剧本编排 3 · AIOps 诊断 7 · 知识库 4 · 指标 2 · ChatOps 1
+运维任务 8 · 告警与 SLO 6 · 值班与升级 4 · 剧本编排 3 · AIOps 诊断 7 · 知识库 4 · 指标 2 · ChatOps 1
 （分组视图见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) 第八节）。
 
 | 表名 | ORM 模型 | 说明 |
@@ -1432,6 +1432,7 @@ MCP 对接（Claude Desktop / Cursor）：
 | `workflow_rollback_plans` | WorkflowRollbackPlan | 原工单回滚预案（available/unavailable/consumed + 反向 SQL + 证据 JSON，一原单一份） |
 | `instance_execution_leases` | InstanceExecutionLease | 单实例执行租约（一实例一行；TTL + 心跳，未知态期间保留） |
 | `scheduler_leases` | SchedulerLease | 后台任务选主租约（多 worker 只有一个 leader 跑后台任务） |
+| `ops_tasks` | OpsTask | 运维长任务状态（gh-ost DDL / 数据归档；心跳对账、多 worker 可见、取消） |
 | `sql_audit_rules` | SqlAuditRule | SQL 审核规则（动作 + 作用对象 + 正则/长度上限） |
 | `alert_rule_templates` | AlertRuleTemplate | 按库类型的默认告警规则集（幂等 seed / apply） |
 | `switchover_tasks` | SwitchoverTask | 切换编排任务（MySQL 主从 / MGR / Oracle DG，含回滚门禁） |
@@ -2648,8 +2649,35 @@ ChatOps 查 SQL 原来用 `startswith("select")` 之类判断，被 `SELECT ... 
 `data_access_policy.resolve` → `policy.check`（表列范围 + 行过滤改写）→ 执行改写后 SQL → `policy.mask`（脱敏），
 策略判断失败即拒，审计 detail 记录策略描述。
 
+
+### 77. 管理员直连运维区 = 「prod 写操作必须走工单」被绕过
+
+`/ops/{id}/ddl/start`（gh-ost）和 `/ops/{id}/archive/run`（归档，`delete_after` 会真的 DELETE 源数据）
+都是**管理员专属**，不是「任何人能点」——但正因为是管理员，反而绕开了 `require_workflow(env)`
+这条 prod/staging 门禁：不进工单、不过审核规则、不留审计、不进变更时间轴。修复三件事：
+1. 两个写入口统一 `ensure_direct_ops_allowed(instance)`：staging/prod（含未知/空 env，按 prod 处理）403
+   并提示走工单；dev/test 才允许直连。
+2. 发起/取消都写 `audit_logs`（`action_type=ddl|archive`）与 `change_events`（完成/失败也在后台补一条）；
+   审计写入失败只记日志不阻断主流程，但必须先 commit 再返回。
+3. `--alter` 片段走 `core/sql_safety.validate_ghost_alter`（剥掉可选 `ALTER TABLE t` 前缀，禁分号/注释/
+   控制字符/`DROP TABLE`/`TRUNCATE TABLE` 等整对象语句，起始词必须在允许子句表内）；`gh_ost_path`
+   只接受白名单路径（`GH_OST_PATH` 或 `/usr/local/bin`、`/usr/bin`、`/opt/gh-ost`），否则等于让请求指定任意二进制。
+注意 `archive/run` 原来在请求内同步跑完才返回：长归档占着 HTTP 连接、失败重试还会因 `archived` 不增而死循环；
+现在改为后台 asyncio 任务立即返回 running，进度/结果走状态接口。
+
+### 78. 长任务状态别放进程内字典（DDL / 归档重演限流旧坑）
+
+`DDLService._tasks` / `ArchiveService._tasks` 与登录限流曾是同一个毛病：重启状态全丢、多 worker
+互相看不见也取消不了。统一落 `ops_tasks`（`kind=ddl|archive`，`params/state` 存 JSON，**不存密码**），
+约定：
+- 执行方每 ~1 秒（DDL）或每批（归档）刷新 `heartbeat_at`；启动时 `reconcile_stale_tasks()` 把心跳超时
+  （默认 300s）的任务标 `unknown`（DDL）/ `interrupted`（归档），心跳新鲜的（别的 worker 在跑）绝不动。
+- 终态/进度写入带 `only_if_active`（WHERE status 仍为活动态）：避免「刚取消，后台进程退出又把状态写回 failed」。
+- 取消是写库：DDL 同机杀 pid；归档本进程无 runner 直接置 `cancelled`，有 runner 置 `cancelling`，
+  归档循环在**每个批次边界读库**感知取消，所以跨 worker 也生效。
+- 心跳/进度更新失败只记日志，不让「状态写不进去」把正在跑的任务打断。
+
 ---
 
-*最后更新：2026-12-31（GitHub issue #2–#10 安全修复：Token 全局守卫 / 数据库连接 SSRF 防护 / 实例越权 /
-ChatOps 只读审核 / 会话吊销与限流持久化 / OIDC state 与一次性登录码 / compose 必填密钥 / 仓库卫生；
-新增 4 表共 60 张，init_db.sql 重新导出）*
+*最后更新：2027-01-02（运维区治理：gh-ost/归档 prod 门禁 + 审计与变更时间轴 + alter 校验 + gh-ost 路径白名单；
+DDL/归档任务状态落 `ops_tasks` 并做启动对账；新增 1 表共 61 张，init_db.sql 重新导出；回归套件 34 套）*

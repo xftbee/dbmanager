@@ -13,7 +13,7 @@
 | 后端 API | **307 条**（252 个不同路径） | `main.app.routes` 中 `/api/*` |
 | 后端模块 | **38 个** endpoint 模块 | `api/v1/router.py` |
 | Service | **81 个**顶层文件 | `services/*.py` |
-| ORM 表 | **60 张** | `models/*.py` 的 `__tablename__` |
+| ORM 表 | **61 张** | `models/*.py` 的 `__tablename__` |
 | 指标规格 | **167 个** `dbm_*` 指标 | `services/metrics/specs/` |
 | 支持数据库 | **13 种** | 连接表单下拉，见第五节 |
 | 前端路由 | **42 条**（38 业务页 + 登录 + SSO 回调 + 2 条兼容旧链接） | `frontend/src/router/index.ts` |
@@ -42,7 +42,7 @@ flowchart TB
         G5["AIOps 域<br/>aiops · alert · slo · cases · triage"]
     end
 
-    subgraph L3["③ 服务层（81 个 service）"]
+    subgraph L3["③ 服务层（85 个 service）"]
         direction LR
         POL["DataAccessPolicy<br/>表列 + 行过滤 + 脱敏"]
         EXEC["db_executor<br/>13 种库适配"]
@@ -54,7 +54,7 @@ flowchart TB
 
     subgraph L4["④ 存储层"]
         direction LR
-        META[("元数据库 MySQL<br/>60 张表")]
+        META[("元数据库 MySQL<br/>61 张表")]
         BIZ[("业务库 13 种<br/>被管实例")]
         TSDB[("VictoriaMetrics :8428<br/>时序指标")]
     end
@@ -245,7 +245,7 @@ flowchart TB
 
 ---
 
-## 八、数据模型（60 张表）分组
+## 八、数据模型（61 张表）分组
 
 | 组 | 张数 | 表 |
 |---|---|---|
@@ -254,7 +254,7 @@ flowchart TB
 | 查询与审计 | 4 | `audit_logs` `slow_queries` `query_favorites` `sql_audit_rules` |
 | 工单与审批 | 6 | `sql_workflows` `workflow_approvals` `workflow_execution_attempts` `workflow_rollback_plans` `instance_execution_leases` `scheduler_leases` |
 | 数据安全 | 1 | `masking_rules` |
-| 运维任务 | 7 | `scheduled_tasks` `task_executions` `scheduled_backups` `backup_tasks` `switchover_tasks` `change_events` `tablespace_snapshots` |
+| 运维任务 | 8 | `scheduled_tasks` `task_executions` `scheduled_backups` `backup_tasks` `switchover_tasks` `change_events` `tablespace_snapshots` `ops_tasks` |
 | 告警与 SLO | 6 | `alert_channels` `alert_rules` `alert_events` `alert_rule_templates` `alert_triage_reports` `maintenance_windows` |
 | 值班与升级 | 4 | `oncall_schedules` `oncall_overrides` `escalation_policies` `alert_escalation_logs` |
 | 剧本编排 | 3 | `playbooks` `playbook_runs` `playbook_step_runs` |

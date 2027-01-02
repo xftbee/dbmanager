@@ -1,5 +1,5 @@
--- DBManager 数据库初始化脚本（全量 60 张表）
--- 生成时间: 2026-12-31
+-- DBManager 数据库初始化脚本（全量 61 张表）
+-- 生成时间: 2027-01-02
 -- 口径: 当前 dbmanager 元数据库实际结构（mysqldump --no-data，已排除测试遗留表 t1）
 -- 使用前请先创建数据库: CREATE DATABASE dbmanager DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 -- 使用方式: mysql -u root -p dbmanager < init_db.sql
@@ -946,6 +946,44 @@ CREATE TABLE `oncall_schedules` (
   KEY `ix_oncall_schedules_enabled` (`enabled`),
   KEY `ix_oncall_schedules_id` (`id`),
   CONSTRAINT `oncall_schedules_ibfk_1` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+-- ----------------------------
+-- Table: ops_tasks
+-- ----------------------------
+DROP TABLE IF EXISTS `ops_tasks`;
+CREATE TABLE `ops_tasks` (
+  `id` int NOT NULL AUTO_INCREMENT,
+  `task_id` varchar(48) NOT NULL,
+  `kind` varchar(16) NOT NULL,
+  `instance_id` int NOT NULL,
+  `instance_name` varchar(100) DEFAULT NULL,
+  `started_by` int DEFAULT NULL,
+  `started_by_name` varchar(64) DEFAULT NULL,
+  `database_name` varchar(128) DEFAULT NULL,
+  `table_name` varchar(128) DEFAULT NULL,
+  `status` varchar(24) NOT NULL,
+  `phase` varchar(32) DEFAULT NULL,
+  `progress_pct` float NOT NULL,
+  `total_rows` int DEFAULT NULL,
+  `processed_rows` int DEFAULT NULL,
+  `deleted_rows` int DEFAULT NULL,
+  `current_batch` int DEFAULT NULL,
+  `total_batches` int DEFAULT NULL,
+  `pid` int DEFAULT NULL,
+  `params` text,
+  `state` text,
+  `error_message` text,
+  `heartbeat_at` datetime DEFAULT NULL,
+  `started_at` datetime DEFAULT NULL,
+  `completed_at` datetime DEFAULT NULL,
+  `created_at` datetime DEFAULT NULL,
+  `updated_at` datetime DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `ix_ops_tasks_task_id` (`task_id`),
+  KEY `ix_ops_tasks_status` (`status`),
+  KEY `ix_ops_tasks_kind` (`kind`),
+  KEY `ix_ops_tasks_instance_id` (`instance_id`),
+  KEY `ix_ops_tasks_id` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 -- ----------------------------
 -- Table: playbook_runs
