@@ -71,6 +71,7 @@ PASS, FAIL = [], []
 ADMIN = None          # type: User
 INST_MYSQL = None     # type: DbInstance
 INST_PG = None        # type: DbInstance
+INST_CH = None        # type: DbInstance
 CLIENT = None         # type: httpx.AsyncClient
 AUTH = None           # type: dict
 
@@ -109,6 +110,38 @@ class _PatchExecutor:
 
     async def __aexit__(self, *exc):
         MySQLExecutor.execute_query = self._orig
+
+
+class _PatchPGExecutor:
+    """替换 PostgreSQLExecutor.execute_query：记账 / 可注入异常 / 退出还原。"""
+
+    def __init__(self, result=None, error=None):
+        self.calls = 0
+        self.databases = []
+        self.sqls = []
+        self.result = result if result is not None else {"affected_rows": 1}
+        self.error = error
+        self._orig = None
+
+    async def __aenter__(self):
+        from services.db_executor import PostgreSQLExecutor
+        self._orig = PostgreSQLExecutor.execute_query
+        outer = self
+
+        async def fake(conn, password, database, sql, limit=1000):
+            outer.calls += 1
+            outer.databases.append(database)
+            outer.sqls.append(sql)
+            if outer.error:
+                raise Exception(outer.error)
+            return dict(outer.result)
+
+        PostgreSQLExecutor.execute_query = staticmethod(fake)
+        return self
+
+    async def __aexit__(self, *exc):
+        from services.db_executor import PostgreSQLExecutor
+        PostgreSQLExecutor.execute_query = staticmethod(self._orig)
 
 
 # ── 数据准备与清理 ────────────────────────────────────────────────────────
@@ -394,22 +427,23 @@ async def test_instance_lease():
         await db.commit()
 
 
-# ── G. 非 MySQL 实例明确拒绝 ─────────────────────────────────────────────
+# ── G. 未支持的库类型明确拒绝（MySQL 系与 PG 系之外）────────────────────
 
-async def test_non_mysql_rejected():
-    wf_id = await _mk_wf(INST_PG, sql="SELECT 1")
-    async with _PatchExecutor() as ex:
+async def test_unsupported_type_rejected():
+    wf_id = await _mk_wf(INST_CH, sql="SELECT 1")
+    async with _PatchExecutor() as ex, _PatchPGExecutor() as pex:
         r = await CLIENT.post(f"/api/v1/workflow/{wf_id}/execute", headers=AUTH)
-    eq("非 MySQL 实例执行返回 400", r.status_code, 400)
+    eq("不支持的库类型执行返回 400", r.status_code, 400)
     check("文案明确未开放自动执行", "暂未开放工单自动执行" in str(r.json().get("detail")),
           str(r.json().get("detail"))[:70])
-    eq("非 MySQL 不调执行器", ex.calls, 0)
+    eq("不支持类型不调 MySQL 执行器", ex.calls, 0)
+    eq("不支持类型不调 PG 执行器", pex.calls, 0)
     wf = await _load_wf(wf_id)
-    eq("非 MySQL 工单 FAILED", wf.status, "FAILED")
+    eq("不支持类型工单 FAILED", wf.status, "FAILED")
     ats = await _attempts(wf_id)
-    check("非 MySQL 留 failed attempt", len(ats) == 1 and ats[0].outcome == "failed",
+    check("不支持类型留 failed attempt", len(ats) == 1 and ats[0].outcome == "failed",
           [(a.attempt_no, a.outcome) for a in ats])
-    eq("非 MySQL 失败后释放租约", len(await _leases(INST_PG.id)), 0)
+    eq("不支持类型失败后释放租约", len(await _leases(INST_CH.id)), 0)
 
 
 # ── H. 超时扫描 + 人工对账 ────────────────────────────────────────────────
@@ -1067,10 +1101,141 @@ async def test_review_snapshot_db():
         settings.SQL_MAX_STATEMENTS = orig_limit
 
 
+# ── N. PG 协议族（PostgreSQL / openGauss / Greenplum）工单执行 ────────────
+
+async def test_pg_workflow():
+    from services import rollback_service as rb
+    from services.db_executor import (
+        GreenplumExecutor, MySQLExecutor, OpenGaussExecutor, PostgreSQLExecutor,
+    )
+    from services.schema_snapshot import ColumnSnap, SchemaSnap, TableSnap
+    from services import schema_snapshot as ss
+    from services.workflow_service import (
+        EXECUTABLE_DB_TYPES, MYSQL_FAMILY_DB_TYPES, PG_FAMILY_DB_TYPES,
+        workflow_executor_for,
+    )
+
+    # 1) 协议族分发
+    eq("分发：postgresql → PostgreSQLExecutor",
+       workflow_executor_for("postgresql"), PostgreSQLExecutor)
+    eq("分发：postgres → PostgreSQLExecutor",
+       workflow_executor_for("postgres"), PostgreSQLExecutor)
+    eq("分发：opengauss → OpenGaussExecutor",
+       workflow_executor_for("opengauss"), OpenGaussExecutor)
+    eq("分发：greenplum → GreenplumExecutor",
+       workflow_executor_for("greenplum"), GreenplumExecutor)
+    eq("分发：mysql → MySQLExecutor", workflow_executor_for("mysql"), MySQLExecutor)
+    eq("分发：clickhouse 不支持", workflow_executor_for("clickhouse"), None)
+    eq("分发：oracle 不支持", workflow_executor_for("oracle"), None)
+    check("EXECUTABLE 含 MySQL 族与 PG 族",
+          EXECUTABLE_DB_TYPES == (MYSQL_FAMILY_DB_TYPES | PG_FAMILY_DB_TYPES))
+
+    # 2) PG 方言解析（仅影响回滚预案解析，不改变工单判定）
+    p = rb.parse_plan('ALTER TABLE "public"."t" ADD COLUMN c INT', "pgdb", pg=True)
+    eq("PG 双引号 schema.table ALTER", (p["mode"], p["tables"]), ("ddl", ["t"]))
+    p = rb.parse_plan("ALTER TABLE ONLY public.t ADD COLUMN c INT", "pgdb", pg=True)
+    eq("PG ONLY 修饰的 ALTER", (p["mode"], p["tables"]), ("ddl", ["t"]))
+    p = rb.parse_plan("CREATE INDEX IF NOT EXISTS ix ON public.t (a)", "pgdb", pg=True)
+    eq("PG CREATE INDEX IF NOT EXISTS", (p["mode"], p["tables"]), ("ddl", ["t"]))
+    p = rb.parse_plan("DROP INDEX ix ON public.t", "pgdb", pg=True)
+    eq("PG DROP INDEX ... ON", (p["mode"], p["tables"]), ("ddl", ["t"]))
+    p = rb.parse_plan('INSERT INTO "public"."t" (id) VALUES (1)', "pgdb", pg=True)
+    eq("PG DML 识别", (p["mode"], p["tables"]), ("dml", ["t"]))
+    p = rb.parse_plan("UPDATE other.t SET a=1", "pgdb", pg=True)
+    eq("PG 非 public schema 拒绝", p["mode"], "unsupported")
+    check("非 public 拒绝带原因", "跨 schema" in (p["reason"] or ""), p["reason"])
+
+    # 3) PG DML 执行成功：状态机/attempt/租约与 MySQL 一致；回滚预案 unavailable
+    wf_dml = await _mk_wf(
+        INST_PG, sql="UPDATE t SET name = 'after' WHERE id = 1",
+        database="postgres", title=f"{TAG}pg_dml")
+    async with _PatchPGExecutor({"affected_rows": 1}) as pex:
+        r = await CLIENT.post(f"/api/v1/workflow/{wf_dml}/execute", headers=AUTH)
+    eq("PG DML 工单执行 200", r.status_code, 200)
+    eq("PG 执行器被调用一次", pex.calls, 1)
+    check("执行器收到 PG 目标库", pex.databases == ["postgres"], pex.databases)
+    check("执行器收到原始 SQL", pex.sqls and "UPDATE t" in pex.sqls[0], pex.sqls)
+    wf = await _load_wf(wf_dml)
+    eq("PG DML 工单 SUCCESS", wf.status, "SUCCESS")
+    ats = await _attempts(wf_dml)
+    check("PG DML attempt succeeded",
+          len(ats) == 1 and ats[0].outcome == "succeeded", [(a.attempt_no, a.outcome) for a in ats])
+    eq("PG DML affected_rows 落库", ats[0].affected_rows if ats else None, 1)
+    eq("PG DML 执行后释放租约", len(await _leases(INST_PG.id)), 0)
+    plan = await _plan_of(wf_dml)
+    eq("PG DML 回滚预案 unavailable", (plan or {}).get("state"), "unavailable")
+    reason = str((plan or {}).get("reason") or "")
+    check("原因说明 PG 无 binlog 等价物", "PostgreSQL" in reason and "binlog" in reason, reason[:80])
+    rp = await CLIENT.post(f"/api/v1/workflow/{wf_dml}/rollback", headers=AUTH)
+    eq("PG DML 无可用预案申请回滚 409", rp.status_code, 409)
+
+    # 4) PG 执行失败：FAILED + failed attempt + 释放租约（不自动重试）
+    wf_fail = await _mk_wf(
+        INST_PG, sql="UPDATE t SET name = 'x' WHERE id = 2",
+        database="postgres", title=f"{TAG}pg_fail")
+    async with _PatchPGExecutor(error="permission denied for table t") as pex:
+        r = await CLIENT.post(f"/api/v1/workflow/{wf_fail}/execute", headers=AUTH)
+    eq("PG 执行失败仍返回 200（工单落 FAILED）", r.status_code, 200)
+    eq("PG 执行失败调用一次执行器", pex.calls, 1)
+    wf = await _load_wf(wf_fail)
+    eq("PG 执行失败工单 FAILED", wf.status, "FAILED")
+    check("失败原因透传", "permission denied" in (wf.execution_result or ""), wf.execution_result)
+    ats = await _attempts(wf_fail)
+    check("PG 失败 attempt failed",
+          len(ats) == 1 and ats[0].outcome == "failed", [(a.attempt_no, a.outcome) for a in ats])
+    eq("PG 失败后释放租约", len(await _leases(INST_PG.id)), 0)
+    r2 = await CLIENT.post(f"/api/v1/workflow/{wf_fail}/execute", headers=AUTH)
+    eq("PG 失败后不可重复执行 400", r2.status_code, 400)
+
+    # 5) PG 完全失败库类型（如 oracle）仍显式拒绝：OpenGauss 走同一执行器
+    #    这里只验证分发，不连真实库。
+
+    # 6) PG DDL 回滚预案：结构快照反向，DDL 限定 public schema
+    before = SchemaSnap(database="postgres", db_type="postgresql",
+                        instance_id=INST_PG.id, instance_name=INST_PG.name)
+    before.tables["t"] = TableSnap(
+        database="postgres", table="t",
+        columns=[ColumnSnap(name="id", position=1, data_type="integer", nullable=False)])
+    after = SchemaSnap(database="postgres", db_type="postgresql",
+                       instance_id=INST_PG.id, instance_name=INST_PG.name)
+    after.tables["t"] = TableSnap(
+        database="postgres", table="t",
+        columns=[
+            ColumnSnap(name="id", position=1, data_type="integer", nullable=False),
+            ColumnSnap(name="note", position=2, data_type="text", nullable=True),
+        ])
+    capture = {
+        "mode": "ddl", "reason": None, "error": None,
+        "plan": {"mode": "ddl", "tables": ["t"], "warnings": [], "statement_count": 1},
+        "_snap_before": before,
+    }
+    orig_collect = ss.collect_snapshot
+
+    async def _fake_collect(*args, **kwargs):
+        return after
+
+    ss.collect_snapshot = _fake_collect
+    try:
+        plan_ddl = await rb.build_plan(INST_PG, "", "postgres", capture, affected_rows=0)
+    finally:
+        ss.collect_snapshot = orig_collect
+    eq("PG DDL 预案 available", plan_ddl.get("state"), "available")
+    sql_ddl = plan_ddl.get("sql_content") or ""
+    check("PG DDL 反向为 DROP COLUMN",
+          'ALTER TABLE "public"."t" DROP COLUMN "note"' in sql_ddl, sql_ddl)
+    check("PG DDL 不再把库名当 schema", '"postgres"."t' not in sql_ddl, sql_ddl)
+
+    # 7) capture_before 自身对 PG DML 明确 unavailable（不尝试连库）
+    cap = await rb.capture_before(INST_PG, "", "postgres", "DELETE FROM t WHERE id=1")
+    eq("PG DML 采集返回 error", bool(cap.get("error")), True)
+    plan_u = await rb.build_plan(INST_PG, "", "postgres", cap, affected_rows=1)
+    eq("PG DML build_plan unavailable", plan_u.get("state"), "unavailable")
+
+
 # ── 主流程 ───────────────────────────────────────────────────────────────
 
 async def main_async():
-    global ADMIN, INST_MYSQL, INST_PG, CLIENT, AUTH
+    global ADMIN, INST_MYSQL, INST_PG, INST_CH, CLIENT, AUTH
     print("═" * 78)
     print("工单执行加固回归（CHG-2026-12-18-01）")
     print("═" * 78)
@@ -1086,6 +1251,7 @@ async def main_async():
     async with AsyncSessionLocal() as db:
         INST_MYSQL = await _mk_inst(db, "inst_mysql", "mysql")
         INST_PG = await _mk_inst(db, "inst_pg", "postgresql")
+        INST_CH = await _mk_inst(db, "inst_ch", "clickhouse")
 
     CLIENT = httpx.AsyncClient(transport=ASGITransport(app=main.app),
                                base_url="http://test", timeout=60.0)
@@ -1102,7 +1268,8 @@ async def main_async():
         await test_state_and_concurrency()
         await test_hash_mismatch()
         await test_instance_lease()
-        await test_non_mysql_rejected()
+        await test_unsupported_type_rejected()
+        await test_pg_workflow()
         await test_stale_and_reconcile()
         await test_legacy_null_hash()
         await test_remediation_routes_through_workflow()

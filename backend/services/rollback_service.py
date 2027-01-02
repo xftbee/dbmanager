@@ -45,7 +45,7 @@ _DDL_DETAIL_MAX = 4000
 _BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
 _LINE_COMMENT_RE = re.compile(r"(?:--|#)[^\n]*")
 
-_IDENT = r"(?:`(?:[^`]|``)+`|[A-Za-z0-9_$]+)"
+_IDENT = r'(?:`(?:[^`]|``)+`|"(?:[^"]|"")+"|[A-Za-z0-9_$]+)'
 _REF = rf"(?P<ref>{_IDENT}(?:\s*\.\s*{_IDENT})?)"
 
 
@@ -56,14 +56,22 @@ def _strip_comments(sql: str) -> str:
 
 
 def _unquote(name: str) -> str:
+    """去掉标识符引用符（MySQL 反引号 / PG 双引号）。"""
     s = name.strip()
     if len(s) >= 2 and s[0] == "`" and s[-1] == "`":
         return s[1:-1].replace("``", "`")
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        return s[1:-1].replace('""', '"')
     return s
 
 
-def _parse_table_ref(ref: str, database: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
-    """解析 `[db.]table` → (表名, 错误原因)。跨库视为不支持。"""
+def _parse_table_ref(ref: str, database: Optional[str], *, pg: bool = False
+                     ) -> Tuple[Optional[str], Optional[str]]:
+    """解析 `[db.]table`（PG 为 `[schema.]table`）→ (表名, 错误原因)。
+
+    MySQL 两段式的第一段是库名，必须与目标库一致；PG 两段式的第一段是
+    schema，采集只覆盖 public，其他 schema 明确不支持。
+    """
     m = re.fullmatch(rf"\s*({_IDENT})\s*(?:\.\s*({_IDENT})\s*)?", ref or "")
     if not m:
         return None, f"无法解析表名：{ref!r}"
@@ -72,6 +80,10 @@ def _parse_table_ref(ref: str, database: Optional[str]) -> Tuple[Optional[str], 
     if b is None:
         return a, None
     db_part, tbl = a, _unquote(b)
+    if pg:
+        if db_part.lower() != "public":
+            return None, f"跨 schema 表引用 `{db_part}`.`{tbl}` 不在自动回滚支持范围（仅支持 public）"
+        return tbl, None
     if database and db_part.lower() != str(database).lower():
         return None, f"跨库表引用 `{db_part}`.`{tbl}` 不在自动回滚支持范围"
     return tbl, None
@@ -82,23 +94,24 @@ def _first_word(upper_sql: str) -> str:
     return m.group(1) if m else ""
 
 
-def _ddl_tables(stmt: str, up: str, database: Optional[str]) -> Tuple[List[str], Optional[str], Optional[str]]:
+def _ddl_tables(stmt: str, up: str, database: Optional[str], *, pg: bool = False
+                ) -> Tuple[List[str], Optional[str], Optional[str]]:
     """解析单条 DDL → (涉及表, 不支持原因, 提示性 warning)。
 
     只认白名单形式；白名单之外一律返回原因（宁可不支持，不猜）。
     """
-    # ALTER TABLE [ONLINE|IGNORE] tbl ...
-    m = re.match(rf"^\s*ALTER\s+(?:(?:ONLINE|IGNORE)\s+)*TABLE\s+{_REF}", stmt, re.I)
+    # ALTER TABLE [ONLINE|IGNORE] tbl ...（MySQL）/ ALTER TABLE [ONLY] tbl ...（PG）
+    m = re.match(rf"^\s*ALTER\s+(?:(?:ONLINE|IGNORE)\s+)*TABLE\s+(?:ONLY\s+)?{_REF}", stmt, re.I)
     if m:
         if re.search(r"\bRENAME\b", up):
             return [], "ALTER TABLE ... RENAME 的自动反向语句无法保证数据不丢，不做自动回滚", None
-        t, err = _parse_table_ref(m.group("ref"), database)
+        t, err = _parse_table_ref(m.group("ref"), database, pg=pg)
         return ([t] if t else []), err, None
 
     # CREATE [TEMPORARY] TABLE [IF NOT EXISTS] tbl
     m = re.match(rf"^\s*CREATE\s+(?:TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{_REF}", stmt, re.I)
     if m:
-        t, err = _parse_table_ref(m.group("ref"), database)
+        t, err = _parse_table_ref(m.group("ref"), database, pg=pg)
         if err:
             return [], err, None
         return [t], None, (
@@ -106,11 +119,12 @@ def _ddl_tables(stmt: str, up: str, database: Optional[str]) -> Tuple[List[str],
 
     # CREATE [UNIQUE|FULLTEXT|SPATIAL] INDEX idx ON tbl
     m = re.match(
-        rf"^\s*CREATE\s+(?:(?:UNIQUE|FULLTEXT|SPATIAL)\s+)?INDEX\s+{_IDENT}\s+"
+        rf"^\s*CREATE\s+(?:(?:UNIQUE|FULLTEXT|SPATIAL)\s+)?INDEX\s+"
+        rf"(?:IF\s+NOT\s+EXISTS\s+)?{_IDENT}\s+"
         rf"(?:USING\s+\w+\s+)?ON\s+{_REF}",
         stmt, re.I)
     if m:
-        t, err = _parse_table_ref(m.group("ref"), database)
+        t, err = _parse_table_ref(m.group("ref"), database, pg=pg)
         return ([t] if t else []), err, None
 
     # DROP TABLE ...
@@ -120,7 +134,7 @@ def _ddl_tables(stmt: str, up: str, database: Optional[str]) -> Tuple[List[str],
     # DROP INDEX idx ON tbl
     m = re.match(rf"^\s*DROP\s+INDEX\s+{_IDENT}\s+ON\s+{_REF}", stmt, re.I)
     if m:
-        t, err = _parse_table_ref(m.group("ref"), database)
+        t, err = _parse_table_ref(m.group("ref"), database, pg=pg)
         return ([t] if t else []), err, None
 
     # TRUNCATE [TABLE] tbl
@@ -132,7 +146,8 @@ def _ddl_tables(stmt: str, up: str, database: Optional[str]) -> Tuple[List[str],
     return [], f"不支持的 DDL 类型（{verb}）：无法自动生成可靠的反向语句", None
 
 
-def _dml_table(stmt: str, database: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+def _dml_table(stmt: str, database: Optional[str], *, pg: bool = False
+               ) -> Tuple[Optional[str], Optional[str]]:
     """解析单表 DML 的目标表 → (表名, 不支持原因)。
 
     多表 UPDATE / DELETE ... JOIN 等一律不支持：binlog 里的反向语句虽然能逐行还原，
@@ -144,7 +159,7 @@ def _dml_table(stmt: str, database: Optional[str]) -> Tuple[Optional[str], Optio
         rf"(?:(?:LOW_PRIORITY|DELAYED|HIGH_PRIORITY|IGNORE)\s+)*(?:INTO\s+)?{_REF}",
         stmt, re.I)
     if m:
-        return _parse_table_ref(m.group("ref"), database)
+        return _parse_table_ref(m.group("ref"), database, pg=pg)
 
     # UPDATE：表引用后到 SET 之间必须是空白（若有别名 / JOIN / 逗号 → 多表）
     m = re.match(rf"^\s*UPDATE\s+(?:(?:LOW_PRIORITY|IGNORE)\s+)*{_REF}", stmt, re.I)
@@ -156,7 +171,7 @@ def _dml_table(stmt: str, database: Optional[str]) -> Tuple[Optional[str], Optio
         between = rest[:ms.start()].strip()
         if between:
             return None, "多表/带别名的 UPDATE 不在自动回滚支持范围"
-        return _parse_table_ref(m.group("ref"), database)
+        return _parse_table_ref(m.group("ref"), database, pg=pg)
 
     # DELETE：只认 `DELETE ... FROM tbl [WHERE ...]`
     m = re.match(
@@ -166,16 +181,18 @@ def _dml_table(stmt: str, database: Optional[str]) -> Tuple[Optional[str], Optio
         rest = stmt[m.end():].lstrip()
         if rest.startswith(",") or re.match(r"^(?:JOIN|USING)\b", rest, re.I):
             return None, "多表 / JOIN 的 DELETE 不在自动回滚支持范围"
-        return _parse_table_ref(m.group("ref"), database)
+        return _parse_table_ref(m.group("ref"), database, pg=pg)
 
     return None, "无法解析 DML 的目标表（仅支持单表 INSERT/UPDATE/DELETE/REPLACE）"
 
 
-def parse_plan(sql: str, database: Optional[str] = None) -> Dict[str, Any]:
+def parse_plan(sql: str, database: Optional[str] = None, *, pg: bool = False) -> Dict[str, Any]:
     """识别脚本能否生成回滚预案。
 
     返回 {"mode": "ddl"|"dml"|"unsupported", "reason": str|None,
           "tables": [str], "warnings": [str], "statement_count": int}
+
+    pg=True 时按 PostgreSQL 方言解析标识符（双引号、schema.table）。
     """
     text = _strip_comments(sql)
     stmts = [s for s in _split_statements(text) if s.strip()]
@@ -198,7 +215,7 @@ def parse_plan(sql: str, database: Optional[str] = None) -> Dict[str, Any]:
             out["reason"] = "WITH（CTE）语句不在自动回滚支持范围"
             return out
         if first in ("INSERT", "UPDATE", "DELETE", "REPLACE"):
-            t, err = _dml_table(stmt, database)
+            t, err = _dml_table(stmt, database, pg=pg)
             if err:
                 out["reason"] = err
                 return out
@@ -209,7 +226,7 @@ def parse_plan(sql: str, database: Optional[str] = None) -> Dict[str, Any]:
             if first == "RENAME":
                 out["reason"] = "RENAME TABLE 不做自动回滚（重建表会丢数据，请人工处理）"
                 return out
-            ts, err, warn = _ddl_tables(stmt, up, database)
+            ts, err, warn = _ddl_tables(stmt, up, database, pg=pg)
             if err:
                 out["reason"] = err
                 return out
@@ -562,15 +579,26 @@ async def capture_before(instance: Any, password: str, database: str,
                                "plan": None, "error": None}
     password = password or ""
     try:
-        plan = parse_plan(sql, database)
+        from services.workflow_service import MYSQL_FAMILY_DB_TYPES, PG_FAMILY_DB_TYPES
+        db_type = str(getattr(instance, "db_type", "") or "mysql").lower()
+        is_pg = db_type in PG_FAMILY_DB_TYPES
+        plan = parse_plan(sql, database, pg=is_pg)
         capture["plan"] = plan
         capture["mode"] = plan["mode"]
         if plan["mode"] == "unsupported":
             capture["reason"] = plan["reason"]
             return capture
 
-        db_type = str(getattr(instance, "db_type", "") or "mysql").lower()
-        if db_type not in {"mysql", "mariadb", "tidb", "oceanbase", "doris", "starrocks"}:
+        if is_pg:
+            # PG 没有与 MySQL binlog 等价的「带前后行镜像的变更捕获」，DML 无法
+            # 自动生成反向 SQL —— 明确标 unavailable 并说明原因，交人工准备。
+            # DDL 仍走结构快照对比，下面继续采集执行前快照。
+            if plan["mode"] == "dml":
+                capture["error"] = (
+                    "PostgreSQL 协议族没有与 MySQL binlog 等价的变更捕获，"
+                    "DML 不支持自动生成回滚 SQL；请在工单外人工准备回滚脚本")
+                return capture
+        elif db_type not in MYSQL_FAMILY_DB_TYPES:
             capture["error"] = f"实例类型 {db_type} 暂不支持自动生成回滚预案"
             capture["mode"] = "unsupported"
             return capture

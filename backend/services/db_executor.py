@@ -163,7 +163,11 @@ class PostgreSQLExecutor:
                 result = await connection.execute(sql)
                 exec_time = (time.time() - start) * 1000
                 await connection.close()
-                affected = int(result.split()[-1]) if result else 0
+                # asyncpg 的状态串：DML 是 "INSERT 0 1"/"UPDATE 3"，DDL 是
+                # "ALTER TABLE" 这种没有行数的文本 —— 直接 int(最后一段) 会在
+                # DDL 上抛 ValueError，把已经成功的 DDL 误报成执行失败。
+                last = (result or "").strip().split()[-1:] or [""]
+                affected = int(last[0]) if last[0].isdigit() else 0
                 return {"columns": [], "rows": [], "total_rows": 0, "execution_time_ms": exec_time, "affected_rows": affected, "sql_type": sql.strip().split()[0].upper(), "message": f"执行成功，影响 {affected} 行"}
         except Exception as e:
             raise Exception(f"PostgreSQL执行错误: {str(e)}")

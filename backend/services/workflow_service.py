@@ -89,9 +89,35 @@ def approval_detail(analysis: Dict[str, Any], action: str = "require_approval") 
     }
 
 
-#: 允许工单自动执行的 db_type —— 走 MySQL 协议执行器（含 MySQL 系兼容库）。
+#: 工单自动执行支持的 db_type，按协议族分组：
+#: - MySQL 系走 MySQLExecutor
+#: - PG 系（PostgreSQL / openGauss / Greenplum）走 PostgreSQL 协议执行器
 #: 其他库必须显式拒绝：静默丢给 MySQLExecutor 只会连到错误的协议上报个怪错。
-EXECUTABLE_DB_TYPES = {"mysql", "mariadb", "tidb", "oceanbase", "doris", "starrocks"}
+MYSQL_FAMILY_DB_TYPES = {"mysql", "mariadb", "tidb", "oceanbase", "doris", "starrocks"}
+PG_FAMILY_DB_TYPES = {"postgresql", "postgres", "opengauss", "greenplum"}
+EXECUTABLE_DB_TYPES = MYSQL_FAMILY_DB_TYPES | PG_FAMILY_DB_TYPES
+
+
+def workflow_executor_for(db_type: Optional[str]):
+    """按库类型选工单执行器；不支持的库返回 None。
+
+    显式映射而不是按「有没有 mysql 关键字」猜：opengauss/greenplum 虽然
+    名字里没有 postgres，但协议与 asyncpg 驱动完全一致（各自的 Executor
+    类只是委托 PostgreSQLExecutor）。
+    """
+    dt = (db_type or "mysql").lower()
+    if dt in MYSQL_FAMILY_DB_TYPES:
+        from services.db_executor import MySQLExecutor
+        return MySQLExecutor
+    if dt in PG_FAMILY_DB_TYPES:
+        from services.db_executor import (
+            GreenplumExecutor, OpenGaussExecutor, PostgreSQLExecutor,
+        )
+        return {
+            "opengauss": OpenGaussExecutor,
+            "greenplum": GreenplumExecutor,
+        }.get(dt, PostgreSQLExecutor)
+    return None
 
 ATTEMPT_RUNNING = "running"
 ATTEMPT_SUCCEEDED = "succeeded"
@@ -513,11 +539,12 @@ class WorkflowService:
             raise WorkflowError("实例不存在", 404)
 
         db_type = (getattr(instance, "db_type", None) or "mysql").lower()
-        if db_type not in EXECUTABLE_DB_TYPES:
-            # 其余库只开放查询/采集；静默走 MySQLExecutor 会报出莫名其妙的协议错，
+        executor = workflow_executor_for(db_type)
+        if executor is None:
+            # 其他库只开放查询/采集；静默走 MySQLExecutor 会报出莫名其妙的协议错，
             # 这里明确拒绝并留下 attempt，便于前端解释「为什么没执行」。
             msg = (f"实例 #{wf.instance_id}（{db_type}）暂未开放工单自动执行"
-                   f"（当前仅支持 MySQL 兼容协议）")
+                   f"（当前仅支持 MySQL 兼容协议与 PostgreSQL 协议族）")
             wf.status = "FAILED"
             wf.execution_result = msg
             attempt.outcome = ATTEMPT_FAILED
@@ -538,7 +565,6 @@ class WorkflowService:
         plan_data: Optional[Dict[str, Any]] = None
         try:
             from services.instance_service import InstanceService
-            from services.db_executor import MySQLExecutor
             password = InstanceService.get_decrypted_password(instance)
             if gen_plan:
                 try:
@@ -548,7 +574,7 @@ class WorkflowService:
                 except Exception as e:  # noqa: BLE001 - 证据采集失败不影响执行
                     capture = None
                     logger.warning(f"工单 #{wf.id} 回滚证据采集失败（不影响执行）: {e}")
-            result = await MySQLExecutor.execute_query(
+            result = await executor.execute_query(
                 instance, password, wf.database_name, wf.sql_content)
             affected_rows = int(result.get("affected_rows", 0) or 0)
             wf.status = "SUCCESS"

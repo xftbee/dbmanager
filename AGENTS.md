@@ -1262,7 +1262,7 @@ MCP 对接（Claude Desktop / Cursor）：
 | attempt | 调执行器**之前**落 `workflow_execution_attempts(outcome=running)` 并 commit | 进程被杀时 DB 里必须已有「这次开始了」的记录，否则只能看到 EXECUTING，分不清跑没跑 |
 | 未知态 | 60s 扫描器：running attempt 超过 `EXECUTION_STALE_SECONDS` → attempt `result_unknown` + 工单 `RESULT_UNKNOWN`；**保留租约**、不自动重试 | 未知态只回答「不知道」；自动重放 SQL 可能造成双写 |
 | 人工对账 | `POST /reconcile {outcome, note}`：仅执行人或 admin、说明必填、仅 `RESULT_UNKNOWN`；确认后释放租约 + 写审计；同结论重复调用幂等，不同结论 409 | 核对只改结论标签，不执行 SQL；结果串带「人工核对：」标记供幂等识别 |
-| 非 MySQL | `EXECUTABLE_DB_TYPES` 之外的实例明确 400「暂未开放工单自动执行」+ 留 failed attempt | 原先一律丢给 MySQLExecutor，报的是协议怪错；其余 12 种库目前只开放查询/采集 |
+| 协议族分发 | `workflow_executor_for(db_type)`：MySQL 系 6 种走 `MySQLExecutor`，PG 系（postgresql/postgres/opengauss/greenplum）走对应 PG 执行器；其余库显式 400「暂未开放工单自动执行」+ 留 failed attempt | 原先一律丢给 MySQLExecutor，报的是协议怪错；PG 族无 binlog 等价物，DML 回滚预案标 unavailable，DDL 仍走结构快照反向 |
 | 处置收口 | `remediation_service` 的 `SQL_ACTIONS` 不再直接 `_exec_sql` 改状态，改调 `WorkflowService.execute_workflow(record_change=False)`；已 SUCCESS 的工单不再重跑 | 否则 CAS/哈希/租约/attempt 可被「AI 处置动作」整条绕过 |
 | 多 worker 选主 | `scheduler_leases` + `LeaderGuard`：lifespan 只在抢到租约的 worker 启动调度器/评估/升级/剧本/巡检/表空间/工单超时扫描；follower 每 15s 重试；Dockerfile 与 `start_prod.sh` 默认 `--workers 1` | 原来每个 worker 各启一套后台任务 → 告警评估 N 次、升级推进 N 次、同事件通知 N 次；进程内 `max_instances` 只在单进程内有效 |
 
@@ -2676,6 +2676,18 @@ ChatOps 查 SQL 原来用 `startswith("select")` 之类判断，被 `SELECT ... 
 - 取消是写库：DDL 同机杀 pid；归档本进程无 runner 直接置 `cancelled`，有 runner 置 `cancelling`，
   归档循环在**每个批次边界读库**感知取消，所以跨 worker 也生效。
 - 心跳/进度更新失败只记日志，不让「状态写不进去」把正在跑的任务打断。
+
+### 79. PG 工单：异步驱动返回串与 DDL 限定符
+
+- `asyncpg` 的 `connection.execute()` 对 DML 返回 `"INSERT 0 1"` / `"UPDATE 3"`，对 DDL 只返回
+  `"ALTER TABLE"` 这类无行数文本；直接 `int(result.split()[-1])` 会在 DDL 上抛 `ValueError`，
+  把**已经执行成功**的 DDL 误报成失败。只有末段是纯数字时才取影响行数，否则为 0。
+- PG 没有与 MySQL binlog 等价的「前后行镜像」变更捕获：DML 回滚预案明确 `unavailable`
+  并在 reason 里说明；DDL 仍用执行前后结构快照对比生成反向 DDL。
+- `schema_diff._qual` 对 postgres 家族不能拿 `TableSnap.database`（PG 采集里存的是**库名**）
+  拼 `db.table` —— PG 的库名不能当 schema 限定符，SQL 会报 relation does not exist；
+  统一落到默认 schema `"public"`。回滚解析同样要认双引号标识符、`schema.table` 与
+  `ALTER TABLE ONLY` / `CREATE INDEX IF NOT EXISTS`。
 
 ---
 

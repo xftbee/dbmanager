@@ -63,6 +63,11 @@ def _q(name: str, family: str) -> str:
 
 
 def _qual(db: str, table: str, family: str) -> str:
+    if family == "postgres":
+        # TableSnap.database 在 PG 采集里是数据库名而不是 schema（PG 的库名不能
+        # 作为表限定符），生成 DDL 时必须落到默认 schema public，否则 SQL 在库上
+        # 直接报 relation "dbname.tbl" does not exist。
+        return f'"public".{_q(table, family)}'
     return f"{_q(db, family)}.{_q(table, family)}"
 
 
@@ -311,7 +316,7 @@ def _drop_index_ddl(t: TableSnap, idx: IndexSnap, family: str) -> Tuple[Optional
             return f"ALTER TABLE {_qual(t.database, t.table, family)} DROP PRIMARY KEY;", None
         return f"ALTER TABLE {_qual(t.database, t.table, family)} DROP INDEX {_q(idx.name, family)};", None
     if family == "postgres":
-        return f"DROP INDEX {_q(t.database, family)}.{_q(idx.name, family)};", None
+        return f"DROP INDEX \"public\".{_q(idx.name, family)};", None
     if family == "oracle":
         return f"DROP INDEX {_q(t.database, family)}.{_q(idx.name, family)};", None
     return None, "ClickHouse 的排序键/跳数索引需重建表"
