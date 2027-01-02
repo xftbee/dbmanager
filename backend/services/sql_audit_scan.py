@@ -358,6 +358,12 @@ def analyze_statement(stmt: str, index: int, *, db_type: Optional[str] = None,
             "error": issue,
         }
     analysis = rules.evaluate_sync(stmt, db_type=db_type, instance_id=instance_id)
+    # 影子双跑：只记录差异，不影响判定（issue #12）
+    try:
+        from services import sql_shadow
+        sql_shadow.record(stmt, analysis, db_type=db_type, source="sql_audit")
+    except Exception:  # noqa: BLE001 - 影子路径绝不干扰主流程
+        pass
     return {
         "statement_index": index,
         "sql_preview": _preview(stmt),

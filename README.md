@@ -1,7 +1,7 @@
 # DBManager — 企业级数据库管理平台
 
 > 类似阿里云 DMS / 华为云 DAS：SQL 开发、数据治理、工单审批、监控告警、AIOps 一体化。
-> 支持 **13 种数据库**，**307 条 API**、**42 条页面路由**，内置数据权限（表 / 列 / 行 / 脱敏）与
+> 支持 **13 种数据库**，**309 条 API**、**42 条页面路由**，内置数据权限（表 / 列 / 行 / 脱敏）与
 > 智能运维闭环（采集 · 告警 · 初诊 · 诊断 · 处置 · 验证 · 沉淀）。
 
 ![License](https://img.shields.io/badge/license-MIT-blue)
@@ -15,7 +15,7 @@
 
 | 维度 | 数值 |
 |---|---|
-| 后端 API | 307 条（252 个路径 / 39 个模块） |
+| 后端 API | 309 条（254 个路径 / 39 个模块） |
 | ORM 表 | 61 张 |
 | Service | 81 个 |
 | 采集指标 | 167 个 `dbm_*` |
@@ -131,7 +131,7 @@ flowchart LR
         MCP["MCP / ChatOps<br/>Token 调用"]
     end
 
-    subgraph API["FastAPI :8000 · 307 路由"]
+    subgraph API["FastAPI :8000 · 309 路由"]
         direction TB
         A["数据开发"]
         B["数据治理<br/>权限 / 脱敏 / 审计"]
@@ -139,7 +139,7 @@ flowchart LR
         D["AIOps"]
     end
 
-    subgraph SVC["服务层 · 85 service"]
+    subgraph SVC["服务层 · 87 service"]
         direction TB
         P["DataAccessPolicy"]
         X["db_executor<br/>13 种库"]
@@ -220,7 +220,7 @@ curl -X POST localhost:8000/api/v1/ai/rag/reindex -H "Authorization: Bearer <tok
 
 ```bash
 cd backend && source venv/bin/activate
-python tests/run_all.py              # 34 套件，全量回归
+python tests/run_all.py              # 36 套件，全量回归
 python tests/run_all.py --offline    # 不连外部实例（CI / 无实验环境）
 python tests/scope_http_smoke.py     # 权限链路真实 HTTP 冒烟（需后端已启动）
 ```
@@ -272,7 +272,7 @@ python-oracledb / dmPython · APScheduler · Fernet · Loguru
 
 ```
 dbmanager/
-├── backend/                 # FastAPI（39 路由模块 / 307 路由 / 61 表 / 85 service）
+├── backend/                 # FastAPI（39 路由模块 / 309 路由 / 61 表 / 87 service）
 │   ├── api/v1/              # 路由层
 │   ├── services/            # 业务逻辑（含 metrics/ 指标适配 13 种库）
 │   ├── models/ schemas/     # ORM（23 文件）与序列化契约（23 文件）

@@ -48,6 +48,12 @@ def _require_admin(user: User) -> None:
         raise HTTPException(status_code=403, detail="需要管理员权限")
 
 
+def _shadow():
+    """影子解析模块惰性导入：sqlglot 缺失时模块本身仍可导入。"""
+    from services import sql_shadow
+    return sql_shadow
+
+
 def _validate(body: Dict[str, Any], *, partial: bool = False) -> None:
     """字段校验。集中一处，避免 create 与 update 的规则悄悄跑偏。"""
     if body.get("match_type") is not None:
@@ -114,7 +120,17 @@ async def rules_meta(current_user: User = Depends(get_current_user)):
         "action_rank": ACTION_RANK,
         "snapshot": snapshot_info(),
         "builtin_codes": [r["code"] for r in engine.BUILTIN_RULES],
+        "shadow": _shadow().status(),
     }
+
+
+@router.get("/shadow-stats")
+async def shadow_stats(current_user: User = Depends(get_current_user)):
+    """sqlglot 影子双跑统计（issue #12）：按语句类型 / 差异原因查看。
+
+    只读内存统计；影子模式只记录差异，不改变任何放行/拒绝判定。
+    """
+    return _shadow().shadow_stats()
 
 
 @router.post("/reload")
@@ -302,6 +318,11 @@ async def test_rule(
 
     analysis = evaluate_sync(body.sql, db_type=db_type, instance_id=body.instance_id,
                              rules=rules, fallback_used=fallback)
+    # sqlglot 影子双跑：只记账不改变判定（issue #12）
+    try:
+        _shadow().record(body.sql, analysis, db_type=db_type, source="sql_rule_test")
+    except Exception:  # noqa: BLE001 - 影子异常不影响试跑结果
+        pass
     for h in analysis["hits"]:
         h["is_draft"] = h.get("code") == "__draft__"
     return analysis

@@ -262,6 +262,14 @@ def build_suites(full: bool) -> List[Dict]:
             "timeout": 300,
         },
         {
+            "name": "sql_shadow",
+            "title": "sqlglot 影子解析（契约/差异统计/降级/判定不变）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "sql_shadow_regression.py")],
+            "needs": ["mysql"],
+            "timeout": 300,
+        },
+        {
             "name": "masking",
             "title": "敏感数据发现 ↔ 脱敏规则联动（覆盖判定/精确查找/口径对齐）",
             "layer": "L2",

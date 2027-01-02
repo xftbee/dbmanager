@@ -12,7 +12,7 @@
 | 技术栈 | Vue 3 + TypeScript + Tailwind CSS v4 / FastAPI + SQLAlchemy 2.0 (async) + MySQL |
 | Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
 | Node | 22.x |
-| 后端 API 路由 | 307 条 /api/v1（39 个 endpoint 模块）+ /metrics + /api/health |
+| 后端 API 路由 | 309 条 /api/v1（39 个 endpoint 模块）+ /metrics + /api/health |
 | Service 服务 | 83 个顶层文件（`services/` 含 metrics 子目录共 114 个 .py） |
 | ORM 模型 | 61 张表（29 个模型文件） |
 | Pydantic Schema | 27 个文件 |
@@ -20,7 +20,7 @@
 | 前端 API 层 | 26 个 TypeScript 文件 |
 | Pinia Store | 4 个 |
 | 采集指标 | 167 个 `dbm_*`（通用 + 各库专属 + 主机） |
-| 回归套件 | 34 套（`tests/run_all.py`）+ 3 个 HTTP 冒烟脚本 |
+| 回归套件 | 36 套（`tests/run_all.py`）+ 3 个 HTTP 冒烟脚本 |
 | 支持数据库类型 | 13 种（M5 新增 Oracle，thin 模式无需 Instant Client） |
 | 知识库文档 | 93 篇（14 种数据库 82 篇 + 分片键设计专题 11 篇） |
 | 外部依赖进程 | 1 个（VictoriaMetrics:8428，本地二进制）；Docker 仅用于生产容器化 |
@@ -117,7 +117,7 @@ npm run build        # 构建到 dist/
 
 ```bash
 cd dbmanager/backend && source venv/bin/activate
-python tests/run_all.py            # 全量 34 个套件，约 120s（详见「踩坑记录」第 17 条）
+python tests/run_all.py            # 全量 36 个套件，约 120s（详见「踩坑记录」第 17 条）
 
 # 一次性启用 pre-push 钩子（新克隆必做，钩子文件本身随仓库分发）
 git config core.hooksPath .githooks
@@ -147,7 +147,7 @@ flowchart TB
     subgraph BE["后端 FastAPI :8000"]
         direction TB
         MAIN["main.py<br/>lifespan: init_db → admin → knowledge → scheduler<br/>middleware: GZip / CORS / Security Headers"]
-        ROUTER["api/v1/router.py<br/>39 模块 · 307 路由"]
+        ROUTER["api/v1/router.py<br/>39 模块 · 309 路由"]
         SVC["services 81 个<br/>+ metrics/ 13 库适配"]
         MODEL["models 29 文件 · 61 表<br/>schemas 27 文件"]
         DB["db/database.py<br/>SQLAlchemy 2.0 async"]
@@ -196,7 +196,7 @@ ASCII 版（含启动流程与横切关注点）：
 │                                                           │
 │  api/v1/router.py (prefix=/api/v1)                        │
 │      │                                                    │
-│  api/v1/endpoints/ (39 模块, 307 路由)                    │
+│  api/v1/endpoints/ (39 模块, 309 路由)                    │
 │      │                                                    │
 │  services/ (80 服务 + metrics/ 指标框架)                  │
 │      │                                                    │
@@ -1450,7 +1450,7 @@ MCP 对接（Claude Desktop / Cursor）：
 
 ## API 端点列表
 
-后端共 **307 条 `/api/v1` 路由**（252 个不同路径，39 个模块），另有 `/api/health`、`/metrics`、`/metrics/{target}`、`/sd/targets` 4 个根级端点（`APIRoute` 合计 311 条）。
+后端共 **309 条 `/api/v1` 路由**（254 个不同路径，39 个模块），另有 `/api/health`、`/metrics`、`/metrics/{target}`、`/sd/targets` 4 个根级端点（`APIRoute` 合计 313 条）。
 
 | 模块 | 前缀 | 路由数 | 说明 |
 |------|------|--------|------|
@@ -2706,7 +2706,24 @@ ChatOps 查 SQL 原来用 `startswith("select")` 之类判断，被 `SELECT ... 
 - 审计 `action_type="sql_audit"`，detail 只存文件名/计数/结论（JSON 截断），`sql_text`
   留空；响应里的语句只回截断预览（200 字符）。
 
+### 81. sqlglot 只能当影子，不能当放行依据
+
+- `services/sql_shadow.py`：sqlglot 是可选依赖（`requirements.txt` 已列但允许缺失），
+  惰性导入；缺失/解析异常只计数（`shadow_unavailable` / `shadow_parse_error`），
+  绝不让异常冒到主链路。
+- 契约是**失败闭合**：`extract_refs()` 仅在 sqlglot 可用且解析成功时 `unparsed=False`；
+  失败/缺依赖一律 `unparsed=True`。当前阶段只做影子：`record()` 对比语句类型 /
+  表集合 / 列集合，差异只进日志与内存统计（`GET /sql-rules/shadow-stats`），
+  **不改变任何现有放行/拒绝判定**。
+- 影子挂在 `/sql-rules/test` 与 `/sql-rules/audit`（规则分类先覆盖）；列权限 / 行过滤 /
+  导出链路暂不接，别把影子结果直接拿去判定。
+- sqlglot AST 口径要对齐现有 `classify`：`WITH ... SELECT` 里的 CTE 名要从表集合里
+  剔除（否则把 CTE 当真实表）；`EXPLAIN SELECT` 需下钻 `Describe/Explain.this` 取内层
+  类型；`REPLACE` 会回落 `Command`（legacy 也归 OTHER，不算差异）。
+
 ---
 
 *最后更新：2027-01-02（运维区治理：gh-ost/归档 prod 门禁 + 审计与变更时间轴 + alter 校验 + gh-ost 路径白名单；
-DDL/归档任务状态落 `ops_tasks` 并做启动对账；新增 1 表共 61 张，init_db.sql 重新导出；回归套件 34 套）*
+DDL/归档任务状态落 `ops_tasks` 并做启动对账；新增 1 表共 61 张，init_db.sql 重新导出；
+PG 协议族接入工单执行（#11）；CI 只读 SQL 审核端点 + SQL/MyBatis 批量扫描（#13）；
+sqlglot 影子双跑与统计（#12）；新增 2 服务 2 路由 2 套件，回归套件 36 套 / 309 路由 / 87 service）*
