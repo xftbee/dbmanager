@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends
 from core.token_guard import enforce_token_scope
-from .endpoints import auth, users, connections, instances, query, audit, permissions, monitor, knowledge, ops, workflow, masking, dashboard, tablespace, lock, scheduler, ai, sensitive_data, backup, alert, aiops, chatops, changes, topology, slo, cases, triage, verifications, metric_catalog, alert_templates, schema_diff, sql_rules, switchover, approval, sso, maintenance, oncall, playbook, instance_audit, two_factor
+from .endpoints import auth, users, connections, instances, query, audit, permissions, monitor, knowledge, ops, workflow, masking, dashboard, tablespace, lock, scheduler, ai, sensitive_data, backup, alert, aiops, chatops, changes, topology, slo, cases, triage, verifications, metric_catalog, alert_templates, schema_diff, sql_rules, switchover, approval, sso, maintenance, oncall, playbook, instance_audit, two_factor, slow_log_import
 
 api_router = APIRouter(prefix="/api/v1", dependencies=[Depends(enforce_token_scope)])
 
@@ -44,5 +44,6 @@ api_router.include_router(oncall.router)         # 值班排班与升级
 api_router.include_router(playbook.router)       # 剧本多步编排
 api_router.include_router(instance_audit.router)  # 实例账号与参数只读巡检
 api_router.include_router(two_factor.router)      # 本地账号 TOTP 二次验证（2FA）
+api_router.include_router(slow_log_import.router)  # 云 RDS 慢日志文本导入（reuse digest 归因）
 
 

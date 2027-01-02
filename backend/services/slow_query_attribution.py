@@ -17,6 +17,7 @@ PostgreSQL      pg_stat_statements（需扩展）
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import re
 import time
@@ -125,6 +126,46 @@ class SlowQueryAttributionService:
             items = await cls._snapshot(inst, password, limit)
             source = source or "slow_query_snapshot"
 
+        # 时间分布：用指标库的慢查询速率曲线判断高峰
+        peak = await cls._peak_window(instance_id, hours)
+        return cls.build_attribution(
+            items,
+            instance_id=instance_id,
+            instance_name=inst.name,
+            db_type=inst.db_type,
+            source=source,
+            limit=limit,
+            peak=peak,
+            warnings=warnings,
+        )
+
+    # ── 归因聚合（实时采集与慢日志导入共用同一套口径）────────────────
+    @classmethod
+    def build_attribution(
+        cls,
+        items: List[Dict[str, Any]],
+        *,
+        instance_id: Optional[int] = None,
+        instance_name: str = "",
+        db_type: str = "",
+        source: str = "",
+        limit: int = 10,
+        peak: Optional[Dict[str, Any]] = None,
+        warnings: Optional[List[str]] = None,
+        total_items: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """把一条条（已按指纹聚合的）慢 SQL 归因成统一结构。
+
+        `items` 每项须有 fingerprint / calls / total_ms / tables 等字段；
+        这里补 digest（指纹 sha1 前 16 位）、建议、表维度聚合与总结。
+        实时采集（analyze）与慢日志文本导入（#18）都走这里，避免两套排序/口径。
+        """
+        items = [dict(i) for i in items]
+        for it in items:
+            fp = str(it.get("fingerprint") or "")
+            it["digest"] = hashlib.sha1(fp.encode("utf-8")).hexdigest()[:16] if fp else ""
+            it["suggestions"] = _suggestions(it)
+
         # 归因：表维度聚合
         table_hits: Dict[str, Dict[str, Any]] = {}
         for it in items:
@@ -136,25 +177,19 @@ class SlowQueryAttributionService:
         for t in tables:
             t["total_ms"] = round(t["total_ms"], 1)
 
-        for it in items:
-            it["suggestions"] = _suggestions(it)
-
         total_ms = sum(i.get("total_ms") or 0 for i in items)
-        # 时间分布：用指标库的慢查询速率曲线判断高峰
-        peak = await cls._peak_window(instance_id, hours)
-
         return {
             "instance_id": instance_id,
-            "instance_name": inst.name,
-            "db_type": inst.db_type,
+            "instance_name": instance_name,
+            "db_type": db_type,
             "source": source,
             "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "total_sql_fingerprints": len(items),
+            "total_sql_fingerprints": int(total_items if total_items is not None else len(items)),
             "total_exec_ms": round(total_ms, 1),
             "items": items[:limit],
             "tables": tables,
             "peak": peak,
-            "warnings": warnings,
+            "warnings": list(warnings or []),
             "conclusion": cls._conclude(items, tables, peak),
         }
 

@@ -37,6 +37,7 @@ from models import (  # noqa: F401
     playbook,
     query_favorite,
     scheduled_task,
+    slow_log_import,
     slow_query,
     slo,
     sql_rule,

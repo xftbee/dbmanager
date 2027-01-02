@@ -58,6 +58,12 @@ class Settings(BaseSettings):
     # 仅能用于绑定 2FA 的短期 setup_token），存量部署启用前需先自行绑定。
     TOTP_ENFORCE_ADMIN_BINDING: bool = False
     TOTP_SETUP_TOKEN_TTL: int = 600   # 严格模式绑定票据有效期（秒）
+
+    # ── 云 RDS 慢日志文本导入（issue #18）───────────────────────────────
+    SLOW_LOG_IMPORT_MAX_BYTES: int = 5 * 1024 * 1024   # 单文件上限 5MB
+    SLOW_LOG_IMPORT_MAX_LINES: int = 50000             # 单文件最大行数
+    SLOW_LOG_IMPORT_DIR: str = ""                      # 目录导入根目录；留空=禁用目录拉取
+    SLOW_LOG_IMPORT_DIR_MAX_FILES: int = 20            # 单次目录导入最多处理文件数
     # 反向代理场景：仅当直连对端在 TRUSTED_PROXIES 内时才信任 X-Forwarded-For，
     # 否则客户端可伪造 XFF 绕过按 IP 的维度。直连公网部署请保持 false。
     # gh-ost 二进制路径（留空则使用默认白名单路径 / PATH 中查找）

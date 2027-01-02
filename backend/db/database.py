@@ -42,7 +42,7 @@ async def init_db():
                         slow_query, knowledge, workflow, masking_rule, alert, ai, change,
                         topology, slo, case, triage, verification, sql_rule, switchover,
                         access, tablespace, oncall, playbook, lease, ops,
-                        data_classification, user_totp)
+                        data_classification, user_totp, slow_log_import)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await _apply_light_migrations(conn)

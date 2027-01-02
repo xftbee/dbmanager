@@ -302,6 +302,14 @@ def build_suites(full: bool) -> List[Dict]:
             "timeout": 300,
         },
         {
+            "name": "slow_log_import",
+            "title": "云 RDS 慢日志文本导入（三格式解析/幂等/脱敏/坏行/目录/审计）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "slow_log_import_regression.py")],
+            "needs": ["mysql"],
+            "timeout": 300,
+        },
+        {
             "name": "masking",
             "title": "敏感数据发现 ↔ 脱敏规则联动（覆盖判定/精确查找/口径对齐）",
             "layer": "L2",
