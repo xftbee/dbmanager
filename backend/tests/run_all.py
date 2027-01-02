@@ -342,6 +342,14 @@ def build_suites(full: bool) -> List[Dict]:
             "timeout": 180,
         },
         {
+            "name": "ops_governance",
+            "title": "运维区治理（gh-ost/归档 env 门禁、审计与时间轴、alter 校验、任务落库/对账）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "ops_governance_regression.py")],
+            "needs": ["mysql"],
+            "timeout": 120,
+        },
+        {
             "name": "maintenance",
             "title": "维护窗口静默（时间边界 / 重复展开 / 级别过滤 / 事后补发 / 风暴父事件）",
             "layer": "L2",

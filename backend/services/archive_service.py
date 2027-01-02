@@ -1,6 +1,12 @@
 """
 数据归档服务
 自己实现：分批 SELECT + INSERT + DELETE，无外部依赖
+
+2027-01 加固：
+- 任务状态落 `ops_tasks` 表（`services/ops_task_service.py`），不再用进程内字典 ——
+  重启后遗留任务标 `interrupted`，多 worker 可见/可取消。
+- 归档改为后台执行（立即返回 running），进度走状态接口查询。
+- 批次连续失败 3 次直接终止并置 failed（旧实现在此会重复同一批 → 死循环）。
 """
 import asyncio
 import time
@@ -10,13 +16,15 @@ from typing import Any, Dict, List, Optional
 
 from core.sql_safety import quote_ident, validate_identifier, validate_where_condition
 from models.connection import DbConnection
+from services.change_service import ChangeService
+from services.ops_task_service import OpsTaskService
 
 
 class ArchiveService:
     """数据归档服务"""
 
-    # 内存中的任务状态（生产环境建议存 DB 或 Redis）
-    _tasks: Dict[str, Dict[str, Any]] = {}
+    # 本进程内的运行句柄（用于防止任务被 GC）；状态本身在 ops_tasks 表
+    _runners: Dict[str, asyncio.Task] = {}
 
     @staticmethod
     def _gen_task_id() -> str:
@@ -187,188 +195,242 @@ class ArchiveService:
         condition: Optional[str],
         max_rows: int = 100000,
         batch_size: int = 1000,
-        delete_after: bool = False
+        delete_after: bool = False,
+        instance_id: Optional[int] = None,
+        instance_name: Optional[str] = None,
+        started_by: Optional[int] = None,
+        started_by_name: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """
-        执行归档任务
-        - 分批 SELECT + INSERT
-        - 可选删除源数据
-        - 失败3次跳过该批次
-        """
-        import aiomysql
+        """启动归档任务：校验参数 → 落任务表 → 后台执行，立即返回任务快照（status=running）。
 
+        进度/结果通过 `/ops/{id}/archive/status/{task_id}` 查询（读库，多 worker 可见）。
+        标识符 / condition 非法抛 SqlSafetyError（调用方映射 400）。
+        """
         dest_database = dest_database or source_database
         dest_table = dest_table or f"{source_table}_archive"
-        task_id = ArchiveService._gen_task_id()
 
-        # 安全：标识符统一校验 + 反引号转义（此方法会执行 DELETE / DROP TABLE）
+        # 安全：标识符统一校验 + 条件黑白名单（真正执行前再校验一次，纵深防御）
+        validate_identifier(source_database, "源库名")
+        validate_identifier(source_table, "源表名")
+        validate_identifier(dest_database, "目标库名")
+        validate_identifier(dest_table, "目标表名")
+        validate_identifier(time_column, "时间列")
+        if condition:
+            validate_where_condition(condition)
+
+        task_id = ArchiveService._gen_task_id()
+        inst_id = int(instance_id or getattr(conn, "id", 0) or 0)
+        params = {
+            "source_database": source_database,
+            "source_table": source_table,
+            "dest_database": dest_database,
+            "dest_table": dest_table,
+            "time_column": time_column,
+            "condition": condition or "",
+            "max_rows": int(max_rows),
+            "batch_size": int(batch_size),
+            "delete_after": bool(delete_after),
+        }
+        await OpsTaskService.create_task(
+            task_id=task_id, kind="archive", instance_id=inst_id,
+            instance_name=instance_name or getattr(conn, "name", None),
+            started_by=started_by, started_by_name=started_by_name,
+            database_name=source_database, table_name=source_table,
+            status="running", phase="running", params=params, state={"batches": []},
+        )
+
+        # 后台执行：把连接参数取值后再启动，避免依赖请求会话的 ORM 对象
+        runner = asyncio.create_task(ArchiveService._execute_archive(
+            task_id,
+            getattr(conn, "host", ""), getattr(conn, "port", 3306),
+            getattr(conn, "username", ""), password,
+            source_database, source_table, dest_database, dest_table,
+            time_column, condition, int(max_rows), int(batch_size), bool(delete_after),
+        ))
+        ArchiveService._runners[task_id] = runner
+        runner.add_done_callback(lambda _t, tid=task_id: ArchiveService._runners.pop(tid, None))
+
+        return (await OpsTaskService.get_task(task_id, kind="archive")) or {
+            "task_id": task_id, "kind": "archive", "instance_id": inst_id,
+            "status": "running", "progress_pct": 0.0,
+        }
+
+    @staticmethod
+    async def _execute_archive(
+        task_id: str,
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+        source_database: str,
+        source_table: str,
+        dest_database: str,
+        dest_table: str,
+        time_column: str,
+        condition: Optional[str],
+        max_rows: int,
+        batch_size: int,
+        delete_after: bool,
+    ) -> None:
+        """后台执行归档（进度写 ops_tasks + 心跳；每批开始前检查取消标志）。"""
+        import aiomysql
+
         _st = quote_ident(validate_identifier(source_table, "源表名"))
         _dd = quote_ident(validate_identifier(dest_database, "目标库名"))
         _dt = quote_ident(validate_identifier(dest_table, "目标表名"))
         _tc = quote_ident(validate_identifier(time_column, "时间列"))
-
-        # 初始化任务状态
-        ArchiveService._tasks[task_id] = {
-            "task_id": task_id,
-            "status": "running",
-            "source_table": source_table,
-            "dest_table": dest_table,
-            "total_rows": 0,
-            "archived_rows": 0,
-            "deleted_rows": 0,
-            "current_batch": 0,
-            "total_batches": 0,
-            "progress_pct": 0.0,
-            "started_at": datetime.now(),
-            "updated_at": datetime.now(),
-            "completed_at": None,
-            "error_message": None,
-            "batches": []
-        }
-
-        # 构建 WHERE 条件（安全：禁止堆叠语句/注释截断/UNION 取值）
         where_clause = ""
         if condition:
             where_clause = f" WHERE {validate_where_condition(condition)}"
 
-        connection = await aiomysql.connect(
-            host=conn.host, port=conn.port,
-            user=conn.username, password=password,
-            db=source_database, connect_timeout=60
-        )
+        total_rows = 0
+        total_batches = 0
+        archived = 0
+        deleted_rows = 0
+        batches: List[Dict[str, Any]] = []
+        connection = None
+        try:
+            connection = await aiomysql.connect(
+                host=host, port=port, user=username, password=password,
+                db=source_database, connect_timeout=60
+            )
+        except Exception as e:  # noqa: BLE001
+            await OpsTaskService.update_task(
+                task_id, status="failed", error_message=f"连接数据库失败: {e}"[:500],
+                completed_at=datetime.now(), heartbeat_at=datetime.now(),
+                only_if_active=True,
+            )
+            return
 
         try:
             async with connection.cursor(aiomysql.DictCursor) as cursor:
-                # 1. 获取总行数
+                # 1. 总行数
                 await cursor.execute(f"SELECT COUNT(*) as cnt FROM {_st}{where_clause}")
                 count_row = await cursor.fetchone()
-                total_rows = min(count_row.get("cnt", 0), max_rows)
-                total_batches = (total_rows + batch_size - 1) // batch_size
+                total_rows = min(int((count_row or {}).get("cnt", 0) or 0), int(max_rows))
+                total_batches = (total_rows + int(batch_size) - 1) // int(batch_size)
+                await OpsTaskService.update_task(
+                    task_id, total_rows=total_rows, total_batches=total_batches,
+                    heartbeat_at=datetime.now(), only_if_active=True,
+                )
 
-                ArchiveService._tasks[task_id]["total_rows"] = total_rows
-                ArchiveService._tasks[task_id]["total_batches"] = total_batches
-
-                # 2. 确保目标表存在（与源表同结构）
+                # 2. 确保目标表存在（与源表同结构；沿用原实现：先 DROP 再建）
                 await cursor.execute(f"SHOW CREATE TABLE {_st}")
                 create_result = await cursor.fetchone()
                 if create_result:
                     create_sql = create_result.get("Create Table", "")
-                    # 替换表名创建归档表
                     create_archive = create_sql.replace(_st, _dt)
                     try:
                         await cursor.execute(f"DROP TABLE IF EXISTS {_dd}.{_dt}")
                         await cursor.execute(create_archive)
-                    except Exception as e:
+                    except Exception:
                         # 目标表可能已存在，忽略
                         pass
-
                 await connection.commit()
 
                 if total_rows == 0:
-                    ArchiveService._tasks[task_id]["status"] = "completed"
-                    ArchiveService._tasks[task_id]["progress_pct"] = 100.0
-                    ArchiveService._tasks[task_id]["completed_at"] = datetime.now()
-                    return ArchiveService._tasks[task_id]
+                    await OpsTaskService.update_task(
+                        task_id, status="completed", progress_pct=100.0,
+                        completed_at=datetime.now(), heartbeat_at=datetime.now(),
+                        only_if_active=True,
+                    )
+                    return
 
                 # 3. 分批归档
-                archived = 0
                 batch_num = 0
-                delete_order_columns: List[str] = []
                 max_attempts = 3
 
                 while archived < total_rows:
+                    # 取消检查读库：本进程或别的 worker 发起的取消都能感知
+                    cur_task = await OpsTaskService.get_task(task_id, kind="archive")
+                    if cur_task and cur_task["status"] in ("cancelling", "cancelled"):
+                        await OpsTaskService.update_task(
+                            task_id, status="cancelled", error_message="用户手动取消",
+                            completed_at=datetime.now(), heartbeat_at=datetime.now(),
+                            only_if_active=True,
+                        )
+                        return
+
                     batch_num += 1
                     batch_start = time.time()
                     batch_attempts = 0
                     batch_success = False
+                    rows = None
 
-                    # 获取主键列（用于 DELETE）
-                    if not delete_order_columns:
-                        await cursor.execute(
-                            "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.STATISTICS "
-                            "WHERE TABLE_SCHEMA=%s AND TABLE_NAME=%s "
-                            "AND INDEX_NAME='PRIMARY' ORDER BY SEQ_IN_INDEX",
-                            (source_database, source_table)
-                        )
-                        pk_rows = await cursor.fetchall()
-                        delete_order_columns = [r["COLUMN_NAME"] for r in pk_rows]
-
-                    # 读取一批数据
                     while batch_attempts < max_attempts:
                         try:
-                            select_sql = (
+                            await cursor.execute(
                                 f"SELECT * FROM {_st}{where_clause} "
                                 f"ORDER BY {_tc} LIMIT {int(batch_size)}"
                             )
-                            await cursor.execute(select_sql)
                             rows = await cursor.fetchall()
                             if not rows:
                                 batch_success = True
                                 break
 
-                            # 获取列名
-                            if rows and not delete_order_columns:
-                                delete_order_columns = list(rows[0].keys())
-
-                            # 批量插入
-                            if rows:
-                                placeholders = ", ".join(["%s"] * len(rows[0]))
-                                columns = ", ".join(quote_ident(c) for c in rows[0].keys())
-                                values = [
-                                    tuple(v for v in row.values())
-                                    for row in rows
-                                ]
-
-                                insert_sql = (
-                                    f"INSERT INTO {_dd}.{_dt} "
-                                    f"({columns}) VALUES ({placeholders})"
-                                )
-                                await cursor.executemany(insert_sql, values)
-
+                            placeholders = ", ".join(["%s"] * len(rows[0]))
+                            columns = ", ".join(quote_ident(c) for c in rows[0].keys())
+                            values = [tuple(r.values()) for r in rows]
+                            await cursor.executemany(
+                                f"INSERT INTO {_dd}.{_dt} ({columns}) VALUES ({placeholders})",
+                                values,
+                            )
                             batch_success = True
                             break
-
-                        except Exception as e:
+                        except Exception as e:  # noqa: BLE001
                             batch_attempts += 1
                             if batch_attempts >= max_attempts:
-                                error_msg = f"批次 {batch_num} 失败 {max_attempts} 次，跳过: {str(e)}"
-                                ArchiveService._tasks[task_id]["batches"].append({
-                                    "batch": batch_num,
-                                    "status": "failed",
-                                    "error": error_msg
+                                batches.append({
+                                    "batch": batch_num, "status": "failed",
+                                    "error": f"批次 {batch_num} 失败 {max_attempts} 次: {str(e)[:200]}",
                                 })
                             else:
                                 await asyncio.sleep(0.5 * batch_attempts)
 
-                    if batch_success:
-                        archived += len(rows) if 'rows' in dir() else batch_size
-                        archived = min(archived, total_rows)
-                        ArchiveService._tasks[task_id]["archived_rows"] = archived
-                        ArchiveService._tasks[task_id]["current_batch"] = batch_num
-                        ArchiveService._tasks[task_id]["progress_pct"] = round(
-                            archived / total_rows * 100, 2
-                        ) if total_rows > 0 else 100.0
-                        ArchiveService._tasks[task_id]["updated_at"] = datetime.now()
+                    if not batch_success:
+                        # 旧实现在这里会回到 while 头重复同一批（archived 不增）→ 死循环；
+                        # 现在直接失败收尾，把错误留在任务上
+                        last_err = batches[-1]["error"] if batches else ""
+                        await OpsTaskService.update_task(
+                            task_id, status="failed",
+                            error_message=f"归档批次连续失败，已终止: {last_err}"[:500],
+                            state_patch={"batches": batches[-50:]},
+                            completed_at=datetime.now(), heartbeat_at=datetime.now(),
+                            only_if_active=True,
+                        )
+                        return
 
+                    if rows:
+                        archived = min(archived + len(rows), total_rows)
                         batch_duration = time.time() - batch_start
-                        ArchiveService._tasks[task_id]["batches"].append({
-                            "batch": batch_num,
-                            "status": "success",
-                            "rows": len(rows) if 'rows' in dir() else 0,
-                            "duration_sec": round(batch_duration, 2)
+                        batches.append({
+                            "batch": batch_num, "status": "success",
+                            "rows": len(rows), "duration_sec": round(batch_duration, 2),
                         })
-
-                    # 避免查询空结果导致无限循环
-                    if not batch_success and 'rows' in dir() and not rows:
+                        await OpsTaskService.update_task(
+                            task_id, processed_rows=archived, current_batch=batch_num,
+                            progress_pct=round(archived / total_rows * 100, 2) if total_rows > 0 else 100.0,
+                            state_patch={"batches": batches[-50:]},
+                            heartbeat_at=datetime.now(), only_if_active=True,
+                        )
+                        # 删除模式每批提交一次，避免长事务
+                        if delete_after:
+                            await connection.commit()
+                    else:
                         break
 
-                # 4. 删除源数据（可选）
-                deleted_rows = 0
+                # 4. 删除源数据（可选，只删已归档的主键）
                 if delete_after and archived > 0:
-                    # 只删除已归档的数据
-                    if delete_order_columns:
-                        pk_col = delete_order_columns[0]
-                        # 获取已归档的主键值
+                    await cursor.execute(
+                        "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.STATISTICS "
+                        "WHERE TABLE_SCHEMA=%s AND TABLE_NAME=%s "
+                        "AND INDEX_NAME='PRIMARY' ORDER BY SEQ_IN_INDEX",
+                        (source_database, source_table),
+                    )
+                    pk_rows = await cursor.fetchall()
+                    pk_cols = [r["COLUMN_NAME"] for r in pk_rows]
+                    if pk_cols:
+                        pk_col = pk_cols[0]
                         await cursor.execute(
                             f"SELECT {quote_ident(pk_col)} FROM {_dd}.{_dt} "
                             f"ORDER BY {quote_ident(pk_col)} LIMIT {int(archived)}"
@@ -377,47 +439,87 @@ class ArchiveService:
                         if archived_pks:
                             pk_values = [r[pk_col] for r in archived_pks]
                             placeholders = ", ".join(["%s"] * len(pk_values))
-                            delete_sql = (
-                                f"DELETE FROM {_st} WHERE {quote_ident(pk_col)} IN ({placeholders})"
+                            await cursor.execute(
+                                f"DELETE FROM {_st} WHERE {quote_ident(pk_col)} IN ({placeholders})",
+                                pk_values,
                             )
-                            await cursor.execute(delete_sql, pk_values)
-                            deleted_rows = cursor.rowcount
-                            ArchiveService._tasks[task_id]["deleted_rows"] = deleted_rows
+                            deleted_rows = cursor.rowcount or 0
+                            await OpsTaskService.update_task(
+                                task_id, deleted_rows=deleted_rows,
+                                heartbeat_at=datetime.now(), only_if_active=True,
+                            )
 
                 await connection.commit()
 
-        except Exception as e:
-            ArchiveService._tasks[task_id]["status"] = "failed"
-            ArchiveService._tasks[task_id]["error_message"] = str(e)
-            ArchiveService._tasks[task_id]["updated_at"] = datetime.now()
+            await OpsTaskService.update_task(
+                task_id, status="completed", progress_pct=100.0,
+                processed_rows=archived, deleted_rows=deleted_rows,
+                state_patch={"batches": batches[-50:]},
+                completed_at=datetime.now(), heartbeat_at=datetime.now(),
+                only_if_active=True,
+            )
+            task = await OpsTaskService.get_task(task_id, kind="archive")
+            if task and task.get("status") == "completed":
+                await ChangeService.record_change(
+                    "manual",
+                    f"数据归档完成：{source_database}.{source_table} → {dest_database}.{dest_table}",
+                    instance_id=task.get("instance_id"),
+                    instance_name=task.get("instance_name"),
+                    operator_id=task.get("started_by"),
+                    operator_name=task.get("started_by_name"),
+                    detail={
+                        "task_id": task_id, "archived_rows": archived,
+                        "deleted_rows": deleted_rows, "delete_after": delete_after,
+                    },
+                )
 
+        except Exception as e:  # noqa: BLE001
+            await OpsTaskService.update_task(
+                task_id, status="failed", error_message=str(e)[:500],
+                completed_at=datetime.now(), heartbeat_at=datetime.now(),
+                only_if_active=True,
+            )
         finally:
-            connection.close()
-
-        # 更新最终状态
-        task = ArchiveService._tasks[task_id]
-        if task["status"] == "running":
-            task["status"] = "completed"
-            task["progress_pct"] = 100.0
-            task["completed_at"] = datetime.now()
-
-        return ArchiveService._tasks[task_id]
+            if connection is not None:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
 
     @staticmethod
-    def get_task_status(task_id: str) -> Optional[Dict[str, Any]]:
-        """查询归档任务状态"""
-        return ArchiveService._tasks.get(task_id)
+    async def get_task_status(task_id: str) -> Optional[Dict[str, Any]]:
+        """查询归档任务状态（读库，多 worker 可见）。"""
+        return await OpsTaskService.get_task(task_id, kind="archive")
 
     @staticmethod
-    async def cancel_archive(task_id: str) -> Dict[str, Any]:
-        """取消归档任务"""
-        task = ArchiveService._tasks.get(task_id)
-        if not task:
+    async def cancel_archive(task_id: str, instance_id: Optional[int] = None) -> Dict[str, Any]:
+        """取消归档任务。
+
+        - 本进程正在跑：写 `cancelling`，由批次边界检查后自行停止并置 `cancelled`；
+        - 本进程没有 runner（其他 worker 跑 / 已失联）：直接写 `cancelled`，
+          别的 worker 的批次边界读库同样会停。
+        """
+        task = await OpsTaskService.get_task(task_id, kind="archive")
+        if not task or (instance_id is not None and task.get("instance_id") != instance_id):
             return {"success": False, "message": f"任务 {task_id} 不存在"}
 
-        if task["status"] == "completed":
-            return {"success": False, "message": "任务已完成，无法取消"}
+        if task["status"] in ("completed", "failed", "cancelled", "interrupted"):
+            return {"success": False, "message": f"任务已是 {task['status']} 状态"}
 
-        task["status"] = "cancelled"
-        task["updated_at"] = datetime.now()
-        return {"success": True, "message": "任务已取消", "task": task}
+        if ArchiveService._runners.get(task_id) is None:
+            await OpsTaskService.update_task(
+                task_id, status="cancelled", error_message="用户手动取消",
+                completed_at=datetime.now(), heartbeat_at=datetime.now(),
+                only_if_active=True,
+            )
+            message = "任务已取消"
+        else:
+            await OpsTaskService.update_task(
+                task_id, status="cancelling", heartbeat_at=datetime.now(),
+                only_if_active=True,
+            )
+            message = "已请求取消，将在当前批次结束后停止"
+        return {
+            "success": True, "message": message,
+            "task": await OpsTaskService.get_task(task_id, kind="archive"),
+        }

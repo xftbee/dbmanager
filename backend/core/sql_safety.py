@@ -175,3 +175,65 @@ def ensure_readonly_sql(sql: str, label: str = "SQL") -> str:
             r"\b(insert|update|delete|replace|merge)\b", scanned):
         raise SqlSafetyError(f"{label}不允许在 WITH 语句中执行写操作")
     return text
+
+# ── gh-ost --alter 片段校验 ─────────────────────────────────────────────
+# gh-ost 接收的是「ALTER TABLE t 之后的那段子句」（如 ADD COLUMN x INT）。
+# 前端允许直接粘贴整条 ALTER TABLE 语句，这里剥掉前缀后统一校验：
+# 只允许单条结构变更子句，禁止堆叠语句 / 注释 / 危险关键字 / 控制字符。
+# 注意：子进程调用本身是参数列表（无 shell），这里防的是「把不该改的东西
+# 塞进 --alter」以及误传整段 SQL 导致 gh-ost 解析出意料之外的 DDL。
+MAX_GHOST_ALTER_LEN = 500
+
+_GHOST_ALTER_PREFIX_RE = re.compile(
+    r"^\s*alter\s+table\s+(?:`(?:[^`]|``)+`|[A-Za-z0-9_$]+)(?:\s+|$)", re.I | re.S,
+)
+
+_GHOST_ALTER_FORBIDDEN = (
+    (r";", "分号（不允许堆叠语句）"),
+    (r"--", "行注释"),
+    (r"#", "行注释"),
+    (r"/\*|\*/", "块注释"),
+    (r"\\", "反斜杠转义"),
+    (r"\bdrop\s+(table|database|schema|view|trigger|procedure|function|user)\b",
+     "不允许整对象删除（DROP TABLE/DATABASE…）"),
+    (r"\b(truncate\s+table|rename\s+table)\b", "不允许的表级管理语句"),
+    (r"\b(select|insert|update|delete|replace|union|create|grant|revoke|call|execute|exec"
+     r"|load_file|into\s+(?:out|dump)file|sleep|benchmark)\b", "不允许的关键字"),
+)
+
+# gh-ost 可执行的 ALTER 子句起始词（常见子集；其余一律拒绝，宁可让用户
+# 显式确认，也不放行看不懂的子句）
+_GHOST_ALTER_OPS = (
+    "add", "drop", "modify", "change", "rename", "alter", "convert", "engine",
+    "comment", "partition", "truncate", "reorganize", "coalesce", "order",
+    "force", "disable", "enable", "discard", "import", "algorithm", "lock",
+)
+
+
+def validate_ghost_alter(clause: Optional[str], label: str = "DDL 变更") -> str:
+    """校验并规范化 gh-ost 的 --alter 参数。
+
+    :return: 去掉可选的 `ALTER TABLE <表名>` 前缀后的子句
+    :raises SqlSafetyError: 空、超长、含分号/注释/危险关键字或非法起始词
+    """
+    if clause is None or not str(clause).strip():
+        raise SqlSafetyError(f"{label}不能为空")
+    text = str(clause).strip()
+    text = _GHOST_ALTER_PREFIX_RE.sub("", text).strip()
+    text = text.rstrip(";").strip()
+    if not text:
+        raise SqlSafetyError(f"{label}不能为空")
+    if len(text) > MAX_GHOST_ALTER_LEN:
+        raise SqlSafetyError(f"{label}长度不能超过 {MAX_GHOST_ALTER_LEN} 字符")
+    if any(ord(ch) < 32 for ch in text):
+        raise SqlSafetyError(f"{label}不能包含控制字符")
+    masked = _mask_literals(text).lower()
+    for pattern, reason in _GHOST_ALTER_FORBIDDEN:
+        if re.search(pattern, masked):
+            raise SqlSafetyError(f"{label}包含不允许的内容：{reason}")
+    first = re.match(r"\s*([a-z]+)", text.lower())
+    if not first or first.group(1) not in _GHOST_ALTER_OPS:
+        raise SqlSafetyError(
+            f"{label}必须以合法的 ALTER 子句开头（如 ADD COLUMN / MODIFY COLUMN / DROP INDEX）"
+        )
+    return text

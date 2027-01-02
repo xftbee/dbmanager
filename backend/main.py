@@ -153,6 +153,19 @@ async def lifespan(app: FastAPI):
             )
     logger.info("✅ 数据库初始化完成")
 
+    # 运维长任务（gh-ost DDL / 数据归档）失联对账：重启后心跳超时的任务标
+    # unknown / interrupted，避免页面上永远显示「运行中」。
+    try:
+        from services.ops_task_service import OpsTaskService
+        reconciled = await OpsTaskService.reconcile_stale_tasks()
+        if reconciled.get("ddl") or reconciled.get("archive"):
+            logger.warning(
+                "⚠️ 运维长任务失联对账：DDL %s 个 → unknown，归档 %s 个 → interrupted",
+                reconciled.get("ddl", 0), reconciled.get("archive", 0),
+            )
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"⚠️ 运维长任务对账失败（不影响主服务）: {e}")
+
     # 告警规则模板：幂等 seed（表空则插入，已有则按代码里的阈值更新）。
     # 单独 try：模板是「内容」不是「结构」，seed 失败不该阻断服务启动 ——
     # 没有模板时 apply 会返回明确提示，而不是让整个平台起不来。

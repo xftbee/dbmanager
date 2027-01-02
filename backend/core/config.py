@@ -47,6 +47,8 @@ class Settings(BaseSettings):
     LOGIN_LOCKOUT_SECONDS: int = 900  # 锁定时间（秒）
     # 反向代理场景：仅当直连对端在 TRUSTED_PROXIES 内时才信任 X-Forwarded-For，
     # 否则客户端可伪造 XFF 绕过按 IP 的维度。直连公网部署请保持 false。
+    # gh-ost 二进制路径（留空则使用默认白名单路径 / PATH 中查找）
+    GH_OST_PATH: str = ""
     TRUST_PROXY_HEADERS: bool = False
     TRUSTED_PROXIES: List[str] = ["127.0.0.1", "::1"]
 

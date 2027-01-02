@@ -2,6 +2,9 @@
 运维管理 API 端点
 包含：Binlog解析、数据归档、无锁DDL、复制关系
 """
+import logging
+from typing import Optional
+
 from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks, UploadFile, File
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional, List, Dict
@@ -19,9 +22,14 @@ from schemas.ops import (
     OnlineDDLRequest, OnlineDDLTask, OnlineDDLLog,
     ReplicationTopologyResponse, OpsApiResponse
 )
+from core.access_policy import require_workflow
 from core.security import get_current_user
 from core.sql_safety import SqlSafetyError, validate_identifier
 from models.user import User
+from services.audit_service import AuditService
+from services.change_service import ChangeService
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/ops", tags=["运维管理"])
 
@@ -42,6 +50,57 @@ async def get_instance_and_check_permission(
 
     password = InstanceService.get_decrypted_password(instance)
     return instance, password
+
+
+def ensure_direct_ops_allowed(instance, action_label: str) -> None:
+    """生产 / 预发环境禁止在运维区直接改数据，必须走工单。
+
+    与 `core.access_policy.require_workflow` 同一口径：未知/缺失环境按 prod 处理
+    （宁可误拒，不可误放）。gh-ost / 归档此前直接可执行且不写审计，属于
+    「有工单门禁但被运维区绕过」——这里补上门禁。
+    """
+    env = getattr(instance, "env", None)
+    if require_workflow(env):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"实例 #{instance.id}（{getattr(instance, 'name', '')}）为生产/预发环境，"
+                f"禁止在运维区直接{action_label}；请通过 SQL 工单提交并完成审批"
+            ),
+        )
+
+
+async def _audit_ops(
+    db: AsyncSession,
+    current_user: User,
+    instance,
+    *,
+    action_type: str,
+    status: str,
+    database_name: Optional[str] = None,
+    sql_text: Optional[str] = None,
+    sql_type: Optional[str] = None,
+    detail: str = "",
+) -> None:
+    """运维区高危操作审计（失败也不阻断主流程，但要 commit 落库）。"""
+    try:
+        await AuditService.log_action(
+            db=db,
+            user_id=current_user.id,
+            username=current_user.username,
+            action_type=action_type,
+            status=status,
+            connection_id=getattr(instance, "id", None),
+            connection_name=getattr(instance, "name", None),
+            db_type=getattr(instance, "db_type", None),
+            database_name=database_name,
+            sql_text=sql_text,
+            sql_type=sql_type,
+            detail=detail[:1000] if detail else None,
+        )
+        await db.commit()
+    except Exception:  # noqa: BLE001 —— 审计失败不阻断操作，但记日志
+        logger.warning("运维操作审计写入失败", exc_info=True)
 
 
 # ============================
@@ -280,23 +339,46 @@ async def run_archive(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """执行归档任务"""
+    """执行归档任务（后台运行；生产/预发环境必须走工单）"""
     instance, password = await get_instance_and_check_permission(instance_id, db, current_user)
+    ensure_direct_ops_allowed(instance, "执行数据归档")
 
-    result = await ArchiveService.run_archive(
-        conn=instance,
-        password=password,
-        source_database=req.source_database,
-        source_table=req.source_table,
-        dest_database=req.dest_database,
-        dest_table=req.dest_table,
-        time_column=req.time_column,
-        condition=req.condition,
-        max_rows=req.max_rows,
-        batch_size=req.batch_size,
-        delete_after=req.delete_after
+    try:
+        result = await ArchiveService.run_archive(
+            conn=instance,
+            password=password,
+            source_database=req.source_database,
+            source_table=req.source_table,
+            dest_database=req.dest_database,
+            dest_table=req.dest_table,
+            time_column=req.time_column,
+            condition=req.condition,
+            max_rows=req.max_rows,
+            batch_size=req.batch_size,
+            delete_after=req.delete_after,
+            instance_id=instance.id,
+            instance_name=instance.name,
+            started_by=current_user.id,
+            started_by_name=current_user.username,
+        )
+    except SqlSafetyError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    await _audit_ops(
+        db, current_user, instance,
+        action_type="archive", status="success",
+        database_name=req.source_database,
+        detail=(f"归档任务 {result['task_id']}：{req.source_database}.{req.source_table} → "
+                f"{req.dest_database or req.source_database}.{req.dest_table or req.source_table + '_archive'}"
+                f" delete_after={req.delete_after} max_rows={req.max_rows}"),
     )
-
+    await ChangeService.record_change(
+        "manual",
+        f"发起数据归档：{req.source_database}.{req.source_table}",
+        instance_id=instance.id, instance_name=instance.name,
+        operator_id=current_user.id, operator_name=current_user.username,
+        detail={"task_id": result["task_id"], "delete_after": req.delete_after},
+    )
     return {"success": True, "message": f"归档任务已启动，ID: {result['task_id']}", "data": result}
 
 
@@ -310,8 +392,8 @@ async def get_archive_status(
     """查询归档任务状态"""
     await get_instance_and_check_permission(instance_id, db, current_user)
 
-    task = ArchiveService.get_task_status(task_id)
-    if not task:
+    task = await ArchiveService.get_task_status(task_id)
+    if not task or task.get("instance_id") != instance_id:
         raise HTTPException(status_code=404, detail=f"归档任务 {task_id} 不存在")
 
     return {"success": True, "data": task}
@@ -325,9 +407,14 @@ async def cancel_archive(
     db: AsyncSession = Depends(get_db)
 ):
     """取消归档任务"""
-    await get_instance_and_check_permission(instance_id, db, current_user)
+    instance, _ = await get_instance_and_check_permission(instance_id, db, current_user)
 
-    result = await ArchiveService.cancel_archive(task_id)
+    result = await ArchiveService.cancel_archive(task_id, instance_id=instance_id)
+    await _audit_ops(
+        db, current_user, instance,
+        action_type="archive", status="success" if result.get("success") else "fail",
+        detail=f"取消归档任务 {task_id}：{result.get('message', '')}",
+    )
     return result
 
 
@@ -387,24 +474,49 @@ async def start_online_ddl(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """启动无锁 DDL（gh-ost）"""
+    """启动无锁 DDL（gh-ost）；生产/预发环境必须走工单"""
     instance, password = await get_instance_and_check_permission(instance_id, db, current_user)
+    ensure_direct_ops_allowed(instance, "执行表结构变更（gh-ost）")
 
-    result = await DDLService.start_online_ddl(
-        conn=instance,
-        password=password,
-        database=req.database,
-        table=req.table,
-        alter_statement=req.alter_statement,
-        gh_ost_path=req.gh_ost_path,
-        batch_size=req.batch_size,
-        max_load=req.max_load,
-        critical_load=req.critical_load,
-        timeout=req.timeout
+    try:
+        result = await DDLService.start_online_ddl(
+            conn=instance,
+            password=password,
+            database=req.database,
+            table=req.table,
+            alter_statement=req.alter_statement,
+            gh_ost_path=req.gh_ost_path,
+            batch_size=req.batch_size,
+            max_load=req.max_load,
+            critical_load=req.critical_load,
+            timeout=req.timeout,
+            instance_id=instance.id,
+            instance_name=instance.name,
+            started_by=current_user.id,
+            started_by_name=current_user.username,
+        )
+    except SqlSafetyError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    ok = result.get("status") != "failed"
+    await _audit_ops(
+        db, current_user, instance,
+        action_type="ddl", status="success" if ok else "fail",
+        database_name=req.database,
+        sql_text=req.alter_statement, sql_type="ALTER",
+        detail=(f"gh-ost 任务 {result.get('task_id')}：{req.database}.{req.table} "
+                f"状态 {result.get('status')}"
+                + (f" / {result.get('error_message')}" if not ok else "")),
     )
-
-    status_code = 201 if result["status"] != "failed" else 400
-    return {"success": result["status"] != "failed", "data": result}
+    if ok:
+        await ChangeService.record_change(
+            "manual",
+            f"发起无锁 DDL：{req.database}.{req.table}",
+            instance_id=instance.id, instance_name=instance.name,
+            operator_id=current_user.id, operator_name=current_user.username,
+            detail={"task_id": result.get("task_id"), "alter": req.alter_statement},
+        )
+    return {"success": ok, "data": result}
 
 
 @router.get("/{instance_id}/ddl/status/{task_id}", response_model=Dict)
@@ -417,8 +529,8 @@ async def get_ddl_status(
     """查询 DDL 任务状态"""
     await get_instance_and_check_permission(instance_id, db, current_user)
 
-    task = DDLService.get_task_status(task_id)
-    if not task:
+    task = await DDLService.get_task_status(task_id)
+    if not task or task.get("instance_id") != instance_id:
         raise HTTPException(status_code=404, detail=f"DDL 任务 {task_id} 不存在")
 
     return {"success": True, "data": task}
@@ -430,10 +542,10 @@ async def list_ddl_tasks(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """列出所有 DDL 任务"""
+    """列出该实例的 DDL 任务（读库，重启/多 worker 均可见）"""
     await get_instance_and_check_permission(instance_id, db, current_user)
 
-    tasks = await DDLService.list_tasks()
+    tasks = await DDLService.list_tasks(instance_id=instance_id)
     return {"success": True, "data": {"tasks": tasks, "total": len(tasks)}}
 
 
@@ -445,9 +557,14 @@ async def cancel_ddl(
     db: AsyncSession = Depends(get_db)
 ):
     """取消 DDL 任务"""
-    await get_instance_and_check_permission(instance_id, db, current_user)
+    instance, _ = await get_instance_and_check_permission(instance_id, db, current_user)
 
-    result = await DDLService.cancel_task(task_id)
+    result = await DDLService.cancel_task(task_id, instance_id=instance_id)
+    await _audit_ops(
+        db, current_user, instance,
+        action_type="ddl", status="success" if result.get("success") else "fail",
+        detail=f"取消 gh-ost 任务 {task_id}：{result.get('message', '')}",
+    )
     return result
 
 
