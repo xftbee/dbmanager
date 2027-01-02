@@ -23,6 +23,11 @@ ChatOps 服务（P3）
     sql <SELECT ...>            只读查询（最多 50 行）
     动作                        待我审批的处置动作
     审批 <动作ID>               通过处置动作（仅 admin）
+    工单 [待我审批]             待我审批的 SQL 工单
+    工单 <ID>                   工单详情（当前级次 / 剩余审批人）
+    审批 WF<ID>                 发起工单审批（二次确认）
+    驳回 WF<ID> <意见>          发起工单驳回（二次确认）
+    确认审批/确认驳回 WF<ID>    完成二次确认（仅发起人本人，限时有效）
 """
 from __future__ import annotations
 
@@ -63,6 +68,9 @@ HELP_TEXT = """可用指令：
 • sql <SELECT ...> —— 执行只读查询（最多 50 行）
 • 动作 —— 查看待审批的处置动作
 • 审批 <动作ID> —— 通过处置动作（仅管理员）
+• 工单 —— 待我审批的 SQL 工单（「工单 <ID>」看详情）
+• 审批 WF<ID> —— 发起工单审批（需回复「确认审批 WF<ID>」二次确认）
+• 驳回 WF<ID> <意见> —— 发起工单驳回（需回复「确认驳回 WF<ID>」二次确认）
 """
 
 
@@ -219,7 +227,25 @@ class ChatOpsService:
             if cmd in ("动作", "actions"):
                 return await cls._cmd_actions(db, user)
             if cmd in ("审批", "approve"):
+                # 「审批 WF123」是工单审批；「审批 12」仍是 AI 处置动作审批
+                from services import chatops_workflow as cw
+                if cw.is_prefixed_wf_ref(arg):
+                    return await cw.handle_approve_cmd(db, platform, binding.open_id, user, arg)
                 return await cls._cmd_approve(db, user, arg)
+            if cmd in ("工单", "wf", "workflows"):
+                from services import chatops_workflow as cw
+                return await cw.handle_workflow_cmd(db, platform, user, arg)
+            if cmd in ("驳回", "reject"):
+                from services import chatops_workflow as cw
+                return await cw.handle_reject_cmd(db, platform, binding.open_id, user, arg)
+            if cmd in ("确认审批", "确认通过"):
+                from services import chatops_workflow as cw
+                return await cw.handle_confirm_cmd(
+                    db, platform, binding.open_id, user, arg, "approve")
+            if cmd in ("确认驳回",):
+                from services import chatops_workflow as cw
+                return await cw.handle_confirm_cmd(
+                    db, platform, binding.open_id, user, arg, "reject")
             return f"未知指令「{parts[0]}」。发送「帮助」查看可用能力。"
         except Exception as e:  # noqa: BLE001 - 机器人侧永不抛栈给用户
             logger.warning(f"ChatOps 指令失败 [{cmd}]: {e}", exc_info=True)

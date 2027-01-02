@@ -2721,6 +2721,22 @@ ChatOps 查 SQL 原来用 `startswith("select")` 之类判断，被 `SELECT ... 
   剔除（否则把 CTE 当真实表）；`EXPLAIN SELECT` 需下钻 `Describe/Explain.this` 取内层
   类型；`REPLACE` 会回落 `Command`（legacy 也归 OTHER，不算差异）。
 
+### 82. ChatOps 工单审批：指令歧义、确认落库与单次消费
+
+- `审批 <arg>` 必须按前缀分流：`审批 WF123` 是工单审批，`审批 12` 仍是 AI 处置动作审批
+  （`chatops_workflow.is_prefixed_wf_ref`）。合并成一个分支会把原有的处置动作审批
+  静默改成"工单 12"或反之。
+- 二次确认状态落 `chatops_confirmations`（不放进程内 dict：多 worker 下第一步记在 A
+  进程、第二步落到 B 进程会让确认永远失效）。消费用 `UPDATE ... WHERE status='pending'`
+  的原子占坑看 `rowcount`，并发两次「确认」只有一次成功。
+- 预检只用于提前给可读原因与"无资格者连确认令牌都拿不到"；真正表态一律走
+  `WorkflowService.approve_workflow`（多级进 `approval_service.decide`，老单级管理员
+  校验在 ChatOps 侧补，因为原 `/approve` 端点的单级校验不在 service 里）。
+- 会签 `mode=all` 下第一人通过后 `_advance` 仍停在原级次，回复不能写成"流转至第 X 级"
+  （同级），要单独说"会签尚未完成 + 剩余审批人"。
+- 测试清理：临时测试账号写出的审计日志外键指向 `users`，删测试用户前要先删它们的
+  审计行，否则 `Cannot delete or update a parent row`。
+
 ---
 
 *最后更新：2027-01-02（运维区治理：gh-ost/归档 prod 门禁 + 审计与变更时间轴 + alter 校验 + gh-ost 路径白名单；

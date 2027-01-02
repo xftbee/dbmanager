@@ -180,3 +180,26 @@ class ChatOpsUser(Base):
     __table_args__ = (
         Index("ix_chatops_platform_openid", "platform", "open_id", unique=True),
     )
+
+
+class ChatOpsConfirmation(Base):
+    """ChatOps 工单审批/驳回的二次确认记录（issue #14）。
+
+    两步确认要跨请求保持状态，落库而不是放进程内 dict —— 多 worker 下
+    「第一步记在 A 进程、第二步落到 B 进程」会让确认永远失效。单次使用靠
+    `UPDATE ... WHERE status='pending'` 的原子占坑，并发确认只会有一次成功。
+    """
+    __tablename__ = "chatops_confirmations"
+
+    id = Column(Integer, primary_key=True, index=True)
+    platform = Column(String(20), nullable=False, default="feishu")
+    open_id = Column(String(120), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    action = Column(String(20), nullable=False)          # approve / reject
+    workflow_id = Column(Integer, nullable=False, index=True)
+    comment = Column(Text, nullable=True)
+    status = Column(String(20), nullable=False, default="pending", index=True)
+    # pending / consumed / cancelled / expired
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    consumed_at = Column(DateTime(timezone=True), nullable=True)

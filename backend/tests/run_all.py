@@ -270,6 +270,14 @@ def build_suites(full: bool) -> List[Dict]:
             "timeout": 300,
         },
         {
+            "name": "chatops_workflow",
+            "title": "ChatOps 工单审批（越权/二次确认/超时/并发/审计/老工单）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "chatops_workflow_regression.py")],
+            "needs": ["mysql"],
+            "timeout": 300,
+        },
+        {
             "name": "masking",
             "title": "敏感数据发现 ↔ 脱敏规则联动（覆盖判定/精确查找/口径对齐）",
             "layer": "L2",

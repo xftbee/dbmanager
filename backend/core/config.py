@@ -127,6 +127,8 @@ class Settings(BaseSettings):
     CHATOPS_TOKEN: str = ""            # 入站回调校验串（飞书 Verification Token）
     CHATOPS_REQUIRE_BINDING: bool = True  # 未绑定 open_id 一律拒绝
     CHATOPS_TIMEOUT: int = 60
+    # 工单审批/驳回二次确认有效期（秒）：超时后需重新发起（issue #14）
+    CHATOPS_CONFIRM_TTL: int = 120
 
     INSPECTION_ENABLED: bool = True
     INSPECTION_HOUR: int = 9           # 每日巡检触发小时（本地时区）
