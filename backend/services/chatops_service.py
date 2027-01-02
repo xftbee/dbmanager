@@ -450,7 +450,8 @@ class ChatOpsService:
                                       connection_id=inst.id, connection_name=inst.name,
                                       sql_text=sql[:1000], affected_rows=len(rows),
                                       execution_time_ms=(time.time() - started) * 1000,
-                                      detail=f"ChatOps 只读查询；策略 {policy.describe()}")
+                                      detail=(f"ChatOps 只读查询；策略 {policy.describe()}"
+                                              f"；{policy.sensitive_marker(columns, scope_tables)}"))
         if not rows:
             return "查询完成，无数据返回。"
         header = " | ".join(str(c) for c in columns[:8]) if columns else ""

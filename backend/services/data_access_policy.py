@@ -68,6 +68,10 @@ class MaskingUnavailable(RuntimeError):
     """脱敏没能生效。必须让整次请求失败，不能降级成明文。"""
 
 
+class SensitiveExportBlocked(RuntimeError):
+    """L3+ 敏感列在当前脱敏结果下仍是明文，导出被拒绝（issue #15）。"""
+
+
 # ── 持久化字段的解析 ────────────────────────────────────────────
 
 
@@ -149,6 +153,10 @@ class DataAccessPolicy:
     grants: List[Grant] = field(default_factory=list)
     mask_rules: List[Any] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
+    #: (表小写, 列小写) → level（None/非法 = 未分级，按 L3 保守处理）
+    classifications: Dict[tuple, Any] = field(default_factory=dict)
+    #: 已纳入分级管理的表（出现过分级元数据的表小写名）
+    classified_tables: Set[str] = field(default_factory=set)
 
     # ── 基本能力 ────────────────────────────────────────────
 
@@ -261,6 +269,12 @@ class DataAccessPolicy:
             # 否则只能按列名全局匹配（过度脱敏）。
             decision.tables = set(refs.tables)
 
+        # 分类分级：L4 极敏感列禁止直接查询（管理员同样受限）
+        denied = self._check_sensitivity(refs)
+        if denied is not None:
+            return sql_scope.ScopeDecision(
+                False, denied[1], tables=set(refs.tables), code=denied[0])
+
         # scope 为 None（库级）只说明「表不用判」，不代表「行不用过滤」：
         # 租户隔离就是全表 + `tenant_id = 7`。
         filters = self.row_filters_for(refs.tables)
@@ -277,6 +291,107 @@ class DataAccessPolicy:
             True, sql=rewritten.sql, applied=rewritten.applied,
             tables=set(refs.tables),
         )
+
+    # ── 分类分级（issue #15）────────────────────────────────
+
+    def _has_classifications(self) -> bool:
+        return bool(self.classifications)
+
+    def _effective_level(self, table: str, column: str) -> Optional[str]:
+        """列的有效级别。表已纳入分级管理但该列没有记录 → 按 L3 保守处理。"""
+        from services.data_classification_service import UNCLASSIFIED_LEVEL, effective_level
+        tl = str(table or "").lower()
+        cl = str(column or "").lower()
+        if (tl, cl) in self.classifications:
+            return effective_level(self.classifications[(tl, cl)])
+        if tl in self.classified_tables:
+            return UNCLASSIFIED_LEVEL
+        return None
+
+    def column_level(self, column: str, tables: Optional[Iterable[str]] = None) -> Optional[str]:
+        """结果列的有效级别：在涉及的表里取最高级别（保守）。"""
+        from services.data_classification_service import LEVELS
+        targets = [str(t).lower() for t in (tables or [])] or sorted(self.classified_tables)
+        best: Optional[str] = None
+        for t in targets:
+            lv = self._effective_level(t, column)
+            if lv and (best is None or LEVELS.index(lv) > LEVELS.index(best)):
+                best = lv
+        return best
+
+    def _check_sensitivity(self, refs: "sql_scope.SqlRefs") -> Optional[tuple]:
+        """L4 禁止直接查询。返回 (code, reason) 或 None。"""
+        if not self._has_classifications():
+            return None
+        if refs.unparsed:
+            return ("SENSITIVE_UNPARSED",
+                    f"无法静态判定该语句是否访问极敏感列（{refs.reason}），已拒绝")
+        tables = {str(t).lower() for t in (refs.tables or set())}
+        # 涉及的列（投影 + 过滤/排序列，侧信道同样能读值）
+        cols = {str(c).lower() for c in (refs.columns or set())}
+        cols |= {str(c).lower() for c in (refs.filter_columns or {})}
+        for c in sorted(cols):
+            if self.column_level(c, tables) == "L4":
+                return ("SENSITIVE_L4_DENIED",
+                        f"列 {c} 属于 L4 极敏感，禁止直接查询；"
+                        "请通过脱敏导出或申请专门授权")
+        if refs.has_star:
+            for t in sorted(tables):
+                if t not in self.classified_tables and t not in {
+                        k[0] for k in self.classifications}:
+                    continue
+                for col, lv in self.classifications.items():
+                    if col[0] != t:
+                        continue
+                    from services.data_classification_service import effective_level
+                    if effective_level(lv) == "L4":
+                        return ("SENSITIVE_L4_DENIED",
+                                f"表 {t} 含 L4 极敏感列，禁止 SELECT *；"
+                                "请显式列出非 L4 列")
+        return None
+
+    def verify_export(self, result: Dict[str, Any],
+                      tables: Optional[Iterable[str]] = None) -> None:
+        """L3+ 导出必须脱敏：仍以明文出现的 L3/L4 列一律拒绝导出。
+
+        调用方必须在 `mask()` 之后调用；未分级列在已分级表里同样按 L3 拦截。
+        """
+        if not self._has_classifications():
+            return
+        columns = result.get("columns") or []
+        masked = {str(c).lower() for c in (result.get("masked_columns") or [])}
+        violations: List[str] = []
+        for col in columns:
+            name = str(col)
+            lv = self.column_level(name, tables)
+            if lv in ("L3", "L4") and name.lower() not in masked:
+                violations.append(f"{name}({lv})")
+        if violations:
+            raise SensitiveExportBlocked(
+                "以下敏感列未脱敏，禁止导出：" + "、".join(violations)
+                + "；请先配置该列的脱敏规则（可按分级模板一键生成）")
+
+    def sensitive_marker(self, columns: Optional[Iterable[str]] = None,
+                         tables: Optional[Iterable[str]] = None) -> str:
+        """审计用敏感级别标记："L4(id_card), L3(phone)" / "无 L3+ 敏感列"。"""
+        cols = list(columns or [])
+        if not cols:
+            return "无敏感级别标记"
+        hits: List[str] = []
+        for col in cols:
+            lv = self.column_level(str(col), tables)
+            if lv in ("L3", "L4"):
+                hits.append(f"{lv}({col})")
+        return ("敏感级别 " + ", ".join(hits)) if hits else "无 L3+ 敏感列"
+
+    def classification_summary(self) -> Dict[str, Any]:
+        from services.data_classification_service import effective_level
+        counts: Dict[str, int] = {}
+        for v in self.classifications.values():
+            lv = effective_level(v)
+            counts[lv] = counts.get(lv, 0) + 1
+        return {"classified_columns": len(self.classifications),
+                "by_level": counts, "tables": sorted(self.classified_tables)}
 
     # ── 脱敏 ────────────────────────────────────────────────
 
@@ -332,7 +447,10 @@ class DataAccessPolicy:
     def describe(self) -> str:
         """一句话说明策略，写进审计日志。"""
         if self.is_admin:
-            return "管理员（不受表/列/行限制）"
+            base = "管理员（不受表/列/行限制）"
+            if self.classifications:
+                base += f"；分级元数据 {len(self.classifications)} 列"
+            return base
         if not self.can_read:
             return "无授权"
         parts = [f"范围 {sql_scope.describe_scope(self.scope)}"]
@@ -342,6 +460,8 @@ class DataAccessPolicy:
         masked = self.masked_column_summary()
         if masked:
             parts.append(f"脱敏 {len(masked)} 列")
+        if self.classifications:
+            parts.append(f"分级元数据 {len(self.classifications)} 列")
         # 把读写也写进来：审计里只有「范围」，事后仍要再查一次授权表才能
         #回答「他当时能不能写」。
         parts.append("可写" if self.can_write else "只读")
@@ -368,12 +488,32 @@ class DataAccessPolicy:
                            if self.can_read else "无"),
             "row_filters": self.all_row_filters(),
             "masked_columns": self.masked_column_summary(),
+            "classifications": self.classification_summary(),
             "notes": self.notes,
             "describe": self.describe(),
         }
 
 
 # ── 解析入口 ───────────────────────────────────────────────────
+
+
+async def _load_classifications(db: AsyncSession, instance_id: int,
+                                database: Optional[str]) -> tuple:
+    """读取该实例（某库）的分级元数据 → ({(表,列): level}, {已分级表})。"""
+    from models.data_classification import DataClassification
+    q = select(DataClassification).where(
+        DataClassification.instance_id == int(instance_id))
+    if database:
+        q = q.where(DataClassification.database_name == str(database))
+    rows = (await db.execute(q)).scalars().all()
+    cmap: Dict[tuple, Any] = {}
+    tables: Set[str] = set()
+    for r in rows:
+        tl = (r.table_name or "").lower()
+        cl = (r.column_name or "").lower()
+        cmap[(tl, cl)] = r.level
+        tables.add(tl)
+    return cmap, tables
 
 
 async def resolve(
@@ -396,13 +536,16 @@ async def resolve(
     username = str(username or "")
 
     rules = await MaskingService.get_rules(db, instance_id)
+    cmap, ctables = await _load_classifications(db, instance_id, database)
 
     if role == "admin":
         return DataAccessPolicy(
             user_id=user_id, username=username, role=role,
             instance_id=instance_id, database=database,
             level=LEVEL_ADMIN, mask_rules=list(rules or []),
-            notes=["管理员不受表/列/行限制；脱敏只看规则里的明文角色白名单"],
+            classifications=cmap, classified_tables=ctables,
+            notes=["管理员不受表/列/行限制；脱敏只看规则里的明文角色白名单",
+                   "分级元数据仍生效：L4 极敏感列禁止直接查询、L3+ 导出必须脱敏"],
         )
 
     rows = (await db.execute(
@@ -440,4 +583,5 @@ async def resolve(
         instance_id=instance_id, database=database,
         level=level, grants=grants,
         mask_rules=list(rules or []), notes=notes,
+        classifications=cmap, classified_tables=ctables,
     )

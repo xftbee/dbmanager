@@ -2737,6 +2737,24 @@ ChatOps 查 SQL 原来用 `startswith("select")` 之类判断，被 `SELECT ... 
 - 测试清理：临时测试账号写出的审计日志外键指向 `users`，删测试用户前要先删它们的
   审计行，否则 `Cannot delete or update a parent row`。
 
+### 83. 分类分级模板：未分级按 L3 保守，表级「已纳入管理」才套用
+
+- 元数据表 `data_classifications`（实例+库+表+列唯一）；`level` 允许为空 = 未分级，
+  `effective_level()` 一律按 `L3`，导出模板与校验都按 L3 要求脱敏。
+- 保守策略的适用范围只在**已出现在分级元数据里的表**（`classified_tables`）：表上有
+  任一分级记录时，该表没分级的列也按 L3 处理（导出必须脱敏）；从未收过分级记录的表
+  不套用 —— 否则存量库的所有导出都会在功能上线瞬间被拦。
+- `DataAccessPolicy` 现在加载分级元数据（`resolve` 多一次查询），`check()` 在表列/行
+  判定后加了一道 `L4 禁止直接查询`（含条件/排序列这种侧信道、`SELECT *` 命中含 L4
+  列的表）；**管理员同样受限**（`verify_export` 也如此）。
+- `verify_export()` 必须在 `mask()` 之后调用：检查结果里 L3/L4 列是否都出现在
+  `masked_columns`。管理员默认的 `plaintext_roles="admin"` 会让规则不生效，于是
+  L3 导出会被 403 `SENSITIVE_EXPORT_BLOCKED` —— 这是刻意的（「导出必须脱敏」不看角色白名单）。
+- 调整分级（PUT）仅管理员或实例创建者；只读授权用户只能查看 —— 否则只读用户能把
+  L4 降成 L1 绕过「禁止直接查询」。调整写 `audit_logs`（`data_classification`，
+  detail 含旧级别 → 新级别与原因）。
+- 扫描同步（discover 内）只新增不覆盖：已有记录（尤其 `source=manual`）不动。
+
 ---
 
 *最后更新：2027-01-02（运维区治理：gh-ost/归档 prod 门禁 + 审计与变更时间轴 + alter 校验 + gh-ost 路径白名单；

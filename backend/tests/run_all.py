@@ -278,6 +278,14 @@ def build_suites(full: bool) -> List[Dict]:
             "timeout": 300,
         },
         {
+            "name": "data_classification",
+            "title": "敏感数据分类分级（模板/策略联动/导出拦截/审计/权限/扫描同步）",
+            "layer": "L2",
+            "cmd": [py, str(tests / "data_classification_regression.py")],
+            "needs": ["mysql"],
+            "timeout": 300,
+        },
+        {
             "name": "masking",
             "title": "敏感数据发现 ↔ 脱敏规则联动（覆盖判定/精确查找/口径对齐）",
             "layer": "L2",

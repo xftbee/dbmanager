@@ -143,6 +143,30 @@ def _apply_masking(policy, result, tables):
         )
 
 
+def _verify_export(policy, result, tables):
+    """L3+ 导出必须脱敏（issue #15）：脱敏后仍有 L3/L4 明文列则拒绝导出。"""
+    if policy is None:
+        return
+    try:
+        policy.verify_export(result, tables=tables)
+    except dap.SensitiveExportBlocked as e:
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "SENSITIVE_EXPORT_BLOCKED", "message": str(e)},
+        )
+
+
+def _audit_detail(policy, result, tables):
+    """审计 detail：策略描述 + 结果列的敏感级别标记。"""
+    if policy is None:
+        return None
+    base = policy.describe()
+    cols = (result or {}).get("columns") or []
+    if cols:
+        return f"{base}；{policy.sensitive_marker(cols, tables)}"
+    return base
+
+
 def _is_write_command(sql: str, db_type: str) -> bool:
     """按数据库类型判定是否为写操作（Redis 用命令白名单，其余用 SQL 首关键字）"""
     if (db_type or "").lower() == "redis":
@@ -368,7 +392,7 @@ async def execute_query(
             db_type=conn.db_type, database_name=body.database,
             affected_rows=result.get("affected_rows"),
             status="success", client_ip=client_ip,
-            detail=(policy.describe() if policy is not None else None),
+            detail=_audit_detail(policy, result, scope_tables),
         )
         return result
     except HTTPException:
@@ -508,6 +532,8 @@ async def export_data(
         # 导出结果同样过策略脱敏（失败闭合，不返回明文）
         if result.get("columns") and policy is not None:
             result = _apply_masking(policy, result, scope_tables)
+            # 分级模板：L3+（含未分级列）在导出里必须是密文，否则拒绝导出
+            _verify_export(policy, result, scope_tables)
 
         columns = result["columns"]
         rows = result["rows"]
@@ -523,7 +549,9 @@ async def export_data(
             sql_text=body.sql, rows_exported=row_count, export_format=format,
             client_ip=client_ip,
             detail=(f"导出 {row_count} 行，格式：{format.upper()}"
-                    + (f"；策略 {policy.describe()}" if policy is not None else ""))
+                    + (f"；策略 {policy.describe()}" if policy is not None else "")
+                    + (f"；{policy.sensitive_marker(columns, scope_tables)}"
+                       if policy is not None else ""))
         )
 
         if format == "csv":

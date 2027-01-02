@@ -26,6 +26,7 @@ from models import (  # noqa: F401
     case,
     change,
     connection,
+    data_classification,
     instance,
     knowledge,
     lease,
