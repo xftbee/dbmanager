@@ -1,7 +1,7 @@
 # DBManager — 企业级数据库管理平台
 
 > 类似阿里云 DMS / 华为云 DAS：SQL 开发、数据治理、工单审批、监控告警、AIOps 一体化。
-> 支持 **13 种数据库**，**309 条 API**、**42 条页面路由**，内置数据权限（表 / 列 / 行 / 脱敏）与
+> 支持 **13 种数据库**，**331 条 API**、**42 条页面路由**，内置数据权限（表 / 列 / 行 / 脱敏）与
 > 智能运维闭环（采集 · 告警 · 初诊 · 诊断 · 处置 · 验证 · 沉淀）。
 
 ![License](https://img.shields.io/badge/license-MIT-blue)
@@ -15,9 +15,9 @@
 
 | 维度 | 数值 |
 |---|---|
-| 后端 API | 309 条（254 个路径 / 39 个模块） |
-| ORM 表 | 61 张 |
-| Service | 81 个 |
+| 后端 API | 331 条（275 个路径 / 41 个模块） |
+| ORM 表 | 65 张 |
+| Service | 92 个 |
 | 采集指标 | 167 个 `dbm_*` |
 | 支持数据库 | 13 种 |
 | 前端 | 42 条页面路由（38 业务页 + 登录 + SSO 回调 + 2 条兼容旧链接） |
@@ -68,6 +68,7 @@
 | 统一策略对象 | `GET /permissions/effective` 一次答完：级别、表列范围、行过滤、待脱敏列、能否写 |
 | 动态脱敏 | 手机 / 邮箱 / 身份证 / 银行卡 / 自定义正则，按表+列匹配；失败闭合（不降级明文） |
 | 敏感数据发现 | 全库扫描敏感字段并给分类建议，结果可一键生成脱敏规则 |
+| 分类分级 | L1–L4 分级元数据 + 分级模板；未分级按 L3 保守，L3+ 导出必须脱敏，L4 禁止直接查询（管理员同样受限），人工调级留痕 |
 | SQL 审核规则 | 语句分类留代码、处置动作全交规则表；动作取最严，可用 `applies_to_type` 限作用对象 |
 | 高危拦截 | DROP / TRUNCATE / 全表 DELETE / ALTER，或 EXPLAIN 预估行数超阈值 → 强制工单 |
 | 环境分级 | `prod` 写操作必须走工单，`staging` / `dev` 直执行但仍留痕 |
@@ -77,13 +78,13 @@
 
 | 功能 | 说明 |
 |---|---|
-| 认证 | JWT（access + refresh），admin / user 角色 |
+| 认证 | JWT（access + refresh），admin / user 角色；本地账号可选 TOTP 二次验证（管理员默认要求，一次性备份码，管理员可重置） |
 | 权限申请 | 按实例 + 库申请，可同时申请表列范围与行过滤条件，管理员审批时可再收紧 |
 | 多级审批 | 按环境与权限级别算级数，支持会签，**计划快照**固定审批时的执行内容 |
 | SSO | LDAP / OIDC，组→角色映射，凭据加密存储；OIDC state 与浏览器 Cookie 绑定、一次消费，回调只下发一次性 `login_code` 再由前端换取 Token |
 | API Token | 脚本 / CI 调用，可限库与有效期，撤销即失效；全局守卫限制只读 Token 的能力范围与实例范围，Token 不能签发 Token |
 | 工单 | 提交 → 审批 → 执行，禁止自审批，计划快照防「批的和跑的不一样」；执行走 **CAS 抢单 + 内容哈希复核 + 实例租约 + attempt 留痕**，中断超时转 `RESULT_UNKNOWN` 等人工核对（不自动重试）；执行成功自动留**回滚预案**（DDL 结构快照 diff / DML binlog 反向语句），回滚同样走规则评估与审批，执行后原单置 `ROLLED_BACK`；建单固化**审核证据快照**（规则集摘要 / 结论 / 命中明细），详情页可回答「当时为什么这样判」 |
-| ChatOps | 飞书 / 企微 / 钉钉回调，`open_id` 白名单，指令：状态 / 告警 / 诊断 / 查 SQL |
+| ChatOps | 飞书 / 企微 / 钉钉回调，`open_id` 白名单，指令：状态 / 告警 / 诊断 / 查 SQL / 工单查询与待我审批 / 审批与驳回（二次确认落库） |
 | MCP Server | stdio JSON-RPC 2.0，9 个只读工具，可接 Claude Desktop / Cursor |
 
 ### 四、AIOps
@@ -107,7 +108,7 @@
 | 初诊 | 自动初诊 | firing 后自动跑 RCA，冷却期内不重复；失败留痕 |
 | 诊断 | 自然语言诊断 | 多步工具调用 Agent（≤6 轮），答案必须引用工具证据 |
 | 诊断 | 根因分析 | 当前窗口 vs 历史基线 z-score 偏离排序 |
-| 诊断 | 慢 SQL 归因 | 按 digest 聚合定位 SQL 指纹 |
+| 诊断 | 慢 SQL 归因 | 按 digest 聚合定位 SQL 指纹；支持导入阿里云 RDS / 腾讯云 CDB / MySQL slow log 文本（幂等、脱敏、坏行统计） |
 | 诊断 | 变更风险预判 | 解析 DDL 判断 INSTANT / INPLACE / 重建表与锁表风险 |
 | 处置 | 动作状态机 | 建议 → 审批 → 执行 → 审计；高危强制工单 |
 | 验证 | 处置后验证 | 执行后回采同一指标，判有效 / 无效 / 待观察 |
@@ -131,7 +132,7 @@ flowchart LR
         MCP["MCP / ChatOps<br/>Token 调用"]
     end
 
-    subgraph API["FastAPI :8000 · 309 路由"]
+    subgraph API["FastAPI :8000 · 331 路由"]
         direction TB
         A["数据开发"]
         B["数据治理<br/>权限 / 脱敏 / 审计"]
@@ -139,7 +140,7 @@ flowchart LR
         D["AIOps"]
     end
 
-    subgraph SVC["服务层 · 87 service"]
+    subgraph SVC["服务层 · 92 service"]
         direction TB
         P["DataAccessPolicy"]
         X["db_executor<br/>13 种库"]
@@ -179,7 +180,7 @@ flowchart LR
 
 ```bash
 mysql -u root -p -e "CREATE DATABASE dbmanager DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
-# 建表以启动时的 create_all 为准；init_db.sql 为按当前库导出的全量脚本（61 张表），可离线初始化
+# 建表以启动时的 create_all 为准；init_db.sql 为按当前库导出的全量脚本（65 张表），可离线初始化
 mysql -u root -p dbmanager < backend/init_db.sql   # 可选
 
 cp backend/.env.example backend/.env
@@ -220,7 +221,7 @@ curl -X POST localhost:8000/api/v1/ai/rag/reindex -H "Authorization: Bearer <tok
 
 ```bash
 cd backend && source venv/bin/activate
-python tests/run_all.py              # 36 套件，全量回归
+python tests/run_all.py              # 41 套件，全量回归
 python tests/run_all.py --offline    # 不连外部实例（CI / 无实验环境）
 python tests/scope_http_smoke.py     # 权限链路真实 HTTP 冒烟（需后端已启动）
 ```
@@ -272,7 +273,7 @@ python-oracledb / dmPython · APScheduler · Fernet · Loguru
 
 ```
 dbmanager/
-├── backend/                 # FastAPI（39 路由模块 / 309 路由 / 61 表 / 87 service）
+├── backend/                 # FastAPI（41 路由模块 / 331 路由 / 65 表 / 92 service）
 │   ├── api/v1/              # 路由层
 │   ├── services/            # 业务逻辑（含 metrics/ 指标适配 13 种库）
 │   ├── models/ schemas/     # ORM（23 文件）与序列化契约（23 文件）

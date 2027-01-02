@@ -12,15 +12,15 @@
 | 技术栈 | Vue 3 + TypeScript + Tailwind CSS v4 / FastAPI + SQLAlchemy 2.0 (async) + MySQL |
 | Python | 3.9.6（backend/venv，系统 python3 为 3.13） |
 | Node | 22.x |
-| 后端 API 路由 | 309 条 /api/v1（39 个 endpoint 模块）+ /metrics + /api/health |
-| Service 服务 | 83 个顶层文件（`services/` 含 metrics 子目录共 114 个 .py） |
-| ORM 模型 | 61 张表（29 个模型文件） |
-| Pydantic Schema | 27 个文件 |
-| 前端页面 | 42 条页面路由（64 个 .vue：views 59 + components 4 + App.vue） |
-| 前端 API 层 | 26 个 TypeScript 文件 |
+| 后端 API 路由 | 331 条 /api/v1（41 个 endpoint 模块）+ /metrics + /api/health |
+| Service 服务 | 92 个顶层文件（`services/` 含 metrics 子目录共 124 个 .py） |
+| ORM 模型 | 65 张表（32 个模型文件） |
+| Pydantic Schema | 28 个文件 |
+| 前端页面 | 42 条页面路由（69 个 .vue：views 63 + components 5 + App.vue） |
+| 前端 API 层 | 29 个 TypeScript 文件 |
 | Pinia Store | 4 个 |
 | 采集指标 | 167 个 `dbm_*`（通用 + 各库专属 + 主机） |
-| 回归套件 | 36 套（`tests/run_all.py`）+ 3 个 HTTP 冒烟脚本 |
+| 回归套件 | 41 套（`tests/run_all.py`）+ 3 个冒烟/实环境脚本 |
 | 支持数据库类型 | 13 种（M5 新增 Oracle，thin 模式无需 Instant Client） |
 | 知识库文档 | 93 篇（14 种数据库 82 篇 + 分片键设计专题 11 篇） |
 | 外部依赖进程 | 1 个（VictoriaMetrics:8428，本地二进制）；Docker 仅用于生产容器化 |
@@ -117,7 +117,7 @@ npm run build        # 构建到 dist/
 
 ```bash
 cd dbmanager/backend && source venv/bin/activate
-python tests/run_all.py            # 全量 36 个套件，约 120s（详见「踩坑记录」第 17 条）
+python tests/run_all.py            # 全量 41 个套件，约 120s（详见「踩坑记录」第 17 条）
 
 # 一次性启用 pre-push 钩子（新克隆必做，钩子文件本身随仓库分发）
 git config core.hooksPath .githooks
@@ -147,9 +147,9 @@ flowchart TB
     subgraph BE["后端 FastAPI :8000"]
         direction TB
         MAIN["main.py<br/>lifespan: init_db → admin → knowledge → scheduler<br/>middleware: GZip / CORS / Security Headers"]
-        ROUTER["api/v1/router.py<br/>39 模块 · 309 路由"]
-        SVC["services 81 个<br/>+ metrics/ 13 库适配"]
-        MODEL["models 29 文件 · 61 表<br/>schemas 27 文件"]
+        ROUTER["api/v1/router.py<br/>41 模块 · 331 路由"]
+        SVC["services 92 个<br/>+ metrics/ 13 库适配"]
+        MODEL["models 32 文件 · 65 表<br/>schemas 28 文件"]
         DB["db/database.py<br/>SQLAlchemy 2.0 async"]
         CORE["core: config / security / encryption / logger"]
     end
@@ -168,7 +168,7 @@ flowchart TB
     SVC -.->|"可选，失败降级"| LLM
 ```
 
-> 更细的分层职责、一次查询的六道关、AIOps 闭环、部署拓扑、61 表分组见
+> 更细的分层职责、一次查询的六道关、AIOps 闭环、部署拓扑、65 表分组见
 > [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)。
 
 ASCII 版（含启动流程与横切关注点）：
@@ -196,11 +196,11 @@ ASCII 版（含启动流程与横切关注点）：
 │                                                           │
 │  api/v1/router.py (prefix=/api/v1)                        │
 │      │                                                    │
-│  api/v1/endpoints/ (39 模块, 309 路由)                    │
+│  api/v1/endpoints/ (41 模块, 331 路由)                    │
 │      │                                                    │
 │  services/ (80 服务 + metrics/ 指标框架)                  │
 │      │                                                    │
-│  models/ (29 文件, 61 张 ORM 表)                          │
+│  models/ (32 文件, 65 张 ORM 表)                          │
 │      │                                                    │
 │  db/database.py (SQLAlchemy 2.0 async, aiomysql)          │
 │                                                           │
@@ -212,7 +212,7 @@ ASCII 版（含启动流程与横切关注点）：
 │  ├── core/encryption.py   Fernet 对称加密（数据库密码）     │
 │  └── core/logger.py       Loguru 日志                      │
 │                                                           │
-│  schemas/ (23 Pydantic 请求/响应模型)                     │
+│  schemas/ (28 Pydantic 请求/响应模型)                     │
 └──────────────────────────────────────────────────────────┘
 ```
 
@@ -340,7 +340,7 @@ dbmanager/
 │   ├── main.py                  # ★ FastAPI 入口（sys.path 注入 + lifespan + 中间件）
 │   ├── mcp_server.py            # ★ MCP Server（stdio JSON-RPC，复用只读工具集）
 │   ├── requirements.txt         # Python 依赖（版本已锁定）
-│   ├── init_db.sql              # 全量建表脚本（2027-01-02 按当前库导出，61 张表）
+│   ├── init_db.sql              # 全量建表脚本（2027-01-02 按当前库导出，65 张表）
 │   ├── start_prod.sh            # 生产启动脚本（多 Worker）
 │   ├── Dockerfile               # 后端 Docker
 │   ├── .env                     # 环境变量（不提交 git）
@@ -445,7 +445,7 @@ dbmanager/
 │   │   ├── chatops_service.py  # ChatOps 指令处理
 │   │   └── ...
 │   │
-│   ├── models/                  # SQLAlchemy ORM（29 文件, 61 张表）
+│   ├── models/                  # SQLAlchemy ORM（32 文件, 65 张表）
 │   │   ├── user.py             # User
 │   │   ├── instance.py         # DbInstance, InstanceDatabase, InstanceTable
 │   │   ├── connection.py       # DbConnection
@@ -462,7 +462,7 @@ dbmanager/
 │   │   │                       #   AIRemediationAction/AIInspectionReport/ChatOpsUser
 │   │   └── permission.py       # InstancePermission, UserInstanceAccess
 │   │
-│   ├── schemas/                 # Pydantic 请求/响应模型（14 文件）
+│   ├── schemas/                 # Pydantic 请求/响应模型（28 文件）
 │   │   ├── user.py             # UserCreate/Update/Response/Token/LoginRequest
 │   │   ├── instance.py         # InstanceCreate/Update/Response
 │   │   ├── connection.py       # ConnectionCreate/Update/Response/TestResult
@@ -1376,10 +1376,10 @@ MCP 对接（Claude Desktop / Cursor）：
 ---
 
 ## 数据库表结构
-共 **61 张表**，元数据库 MySQL。建表以 `models/` 为准，启动时 `create_all` 建缺失表、
-`db/database.py` 的 `_ADD_COLUMNS` 给老库补列（`init_db.sql` 已按当前库重新导出，61 张表一致）。
-按用途分组：身份与权限 10 · 资产与元数据 5 · 查询与审计 4 · 工单 6 · 数据安全 1 ·
-运维任务 8 · 告警与 SLO 6 · 值班与升级 4 · 剧本编排 3 · AIOps 诊断 7 · 知识库 4 · 指标 2 · ChatOps 1
+共 **65 张表**，元数据库 MySQL。建表以 `models/` 为准，启动时 `create_all` 建缺失表、
+`db/database.py` 的 `_ADD_COLUMNS` 给老库补列（`init_db.sql` 已按当前库重新导出，65 张表一致）。
+按用途分组：身份与权限 11 · 资产与元数据 5 · 查询与审计 4 · 工单 6 · 数据安全 2 ·
+运维任务 8 · 告警与 SLO 6 · 值班与升级 4 · 剧本编排 3 · AIOps 诊断 8 · 知识库 4 · 指标 2 · ChatOps 2
 （分组视图见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) 第八节）。
 
 | 表名 | ORM 模型 | 说明 |
@@ -1392,8 +1392,10 @@ MCP 对接（Claude Desktop / Cursor）：
 | `audit_logs` | AuditLog | SQL 审计日志 |
 | `query_favorites` | QueryFavorite | SQL 收藏夹 |
 | `slow_queries` | SlowQuery | 慢查询记录 |
+| `slow_log_imports` | SlowLogImport | 云 RDS 慢日志文本导入记录（content_sha256 幂等 + 脱敏归因结果 + 坏行统计） |
 | `sql_workflows` | SqlWorkflow | SQL 工单审批流 |
 | `masking_rules` | MaskingRule | 数据脱敏规则 |
+| `data_classifications` | DataClassification | 敏感数据分类分级元数据（实例+库+表+列唯一，L1~L4，可空=未分级按 L3） |
 | `scheduled_tasks` | ScheduledTask | 定时任务 |
 | `task_executions` | TaskExecution | 任务执行历史 |
 | `alert_rules` | AlertRule | 告警规则 |
@@ -1414,6 +1416,7 @@ MCP 对接（Claude Desktop / Cursor）：
 | `ai_remediation_actions` | AIRemediationAction | 处置动作状态机 + 审批/执行审计 |
 | `ai_inspection_reports` | AIInspectionReport | AI 巡检报告（Markdown 正文） |
 | `chatops_users` | ChatOpsUser | ChatOps 身份绑定（platform + open_id 唯一） |
+| `chatops_confirmations` | ChatOpsConfirmation | ChatOps 高危操作二次确认（落库、原子消费、TTL） |
 | `change_events` | ChangeEvent | 统一变更时间轴（workflow/remediation/backup/config/manual） |
 | `instance_topology` | InstanceTopology | 实例拓扑（单父树，instance_id 唯一） |
 | `slo_definitions` | SloDefinition | SLO 目标（instance_id + sli_type 唯一，错误预算） |
@@ -1426,6 +1429,7 @@ MCP 对接（Claude Desktop / Cursor）：
 | `login_attempts` | LoginAttempt | 登录失败限流计数（key = IP\|用户名，原子累加，过期惰性清理） |
 | `sso_auth_states` | SsoAuthState | OIDC authorize state（哈希 + Cookie 绑定哈希 + TTL 600s，一次消费） |
 | `sso_login_codes` | SsoLoginCode | OIDC 回调一次性 login_code（TTL 60s，条件 UPDATE 保证并发唯一消费） |
+| `user_totp` | UserTOTP | 本地账号 TOTP 2FA（密钥加密 + 备份码 PBKDF2 哈希 + last_used_step 防重放） |
 | `approval_templates` | ApprovalTemplate | 多级审批模板（按环境/权限级别算级数，支持会签） |
 | `workflow_approvals` | WorkflowApproval | 工单各级审批记录 + 计划快照 |
 | `workflow_execution_attempts` | WorkflowExecutionAttempt | 工单执行尝试（running/succeeded/failed/result_unknown，先落库再执行） |
@@ -1450,7 +1454,7 @@ MCP 对接（Claude Desktop / Cursor）：
 
 ## API 端点列表
 
-后端共 **309 条 `/api/v1` 路由**（254 个不同路径，39 个模块），另有 `/api/health`、`/metrics`、`/metrics/{target}`、`/sd/targets` 4 个根级端点（`APIRoute` 合计 313 条）。
+后端共 **331 条 `/api/v1` 路由**（275 个不同路径，41 个模块），另有 `/api/health`、`/metrics`、`/metrics/{target}`、`/sd/targets` 4 个根级端点（`APIRoute` 合计 335 条）。
 
 | 模块 | 前缀 | 路由数 | 说明 |
 |------|------|--------|------|
@@ -1471,7 +1475,7 @@ MCP 对接（Claude Desktop / Cursor）：
 | scheduler | `/scheduler` | 7 | 定时任务 CRUD / 执行 / 历史 |
 | ai | `/ai` | 14 | 对话（落库）/ NL2SQL / 优化 / **RAG 检索·重建·状态** |
 | knowledge | `/knowledge` | 8 | 分类 / 文章 / 搜索 / 详情 |
-| sensitive_data | `/sensitive-data` | 2 | 敏感数据扫描 |
+| sensitive_data | `/sensitive-data` | 7 | 敏感数据扫描 / 分类分级元数据 / 模板与按级生成规则 |
 | backup | `/backup` | 12 | 备份 CRUD + 定时备份 + 恢复 |
 | alerts | `/alerts` | 17 | 规则 CRUD + 事件流 + ack/resolve + 渠道 + 测试推送 + **质量看板 / 误报判定** |
 | **aiops** | `/aiops` | **21** | **诊断 / RCA / 容量 / 慢SQL归因 / 变更风险 / 处置动作 / 巡检 / status / tools** |
@@ -1482,16 +1486,19 @@ MCP 对接（Claude Desktop / Cursor）：
 | **cases** | `/aiops/cases` | **8** | **故障案例库：列表/详情/沉淀/编辑/删除/反馈/match/from-rca** |
 | **triage** | `/aiops/triage` | **5** | **自动初诊：列表/统计/详情/手动触发/重跑** |
 | **verifications** | `/aiops/verifications` | **6** | **处置验证：列表/统计/详情/补排/重采/案例回写** |
-| **metric_catalog** | `/metrics/*` | **6** | **指标目录：catalog/coverage/categories/unsupported/trends/live** |
+| **metric_catalog** | `/metrics/*` | **7** | **指标目录：catalog/coverage/categories/unsupported/trends/live** |
 | **alert_templates** | `/alerts/templates` | **4** | **规则模板：列表/实例状态/seed/apply** |
 | **schema_diff** | `/schema` | **5** | **表结构对比：快照 / 差异 / 目标端 DDL / 数据字典** |
-| **sql_rules** | `/sql-rules` | **8** | **SQL 审核规则 CRUD / 预览 / 命中统计 / 动作枚举** |
+| **sql_rules** | `/sql-rules` | **10** | **SQL 审核规则 CRUD / 预览 / 命中统计 / 动作枚举 / 批量只读审核 / 影子统计** |
 | **switchover** | `/switchover` | **7** | **切换编排：预检 / 执行 / 任务列表 / 回滚门禁** |
 | **approval** | `/approval` | **6** | **审批策略模板 CRUD / 路由预览** |
 | **sso** | `/sso` | **9** | **SSO 提供商 CRUD / 测试连接 / LDAP·OIDC 登录 / OIDC 登录码换取 Token** |
 | **maintenance** | `/alerts/maintenance-windows` | **6** | **维护窗口 CRUD / 提前结束 / 生效列表（顶部横幅）** |
 | **oncall** | `/alerts/oncall` | **14** | **排班·顶班·升级策略 CRUD / 当前值班人 / 升级轨迹 / 手动升级** |
 | **playbook** | `/playbooks` | **14** | **剧本 CRUD / 步骤类型 / 整组校验 / 干跑 / 启动运行 / 运行列表与详情 / 续跑·取消** |
+| **instance_audit** | `/instance-audit` | **6** | **实例账号与参数只读巡检：基线 / 列表 / 详情 / 账号 / 参数 / 告警上报** |
+| **two_factor** | `/auth/2fa` | **6** | **本地账号 TOTP（2FA）：状态 / setup / bind / disable / 备份码重置 / 管理员重置** |
+| **slow_log_import** | `/aiops/slow-sql` | **5** | **云 RDS 慢日志文本导入：上传 / 接口拉取 / 目录拉取 / 历史 / 详情** |
 | **health** | `/api/health` | **1** | **健康检查（根级）** |
 | **metrics** | `/metrics` | **1** | **Prometheus 抓取端点（根级，Token + IP 白名单）** |
 
@@ -2771,9 +2778,56 @@ ChatOps 查 SQL 原来用 `startswith("select")` 之类判断，被 `SELECT ... 
 - 告警上报走 `AlertEvent(source="baseline", dedup_key="audit:{iid}:{code}:{target}")`，
   按同 dedup_key 活跃事件去重；只生成告警，不做任何在线改密/改参。
 
+### 85. TOTP 二次验证：管理员强制别把存量升级锁死，重放/一次性要靠状态
+
+- 仅 `auth_source == "local"` 启用本地 2FA；SSO/LDAP/OIDC 账号 setup 直接 400
+  `TOTP_SSO_NOT_SUPPORTED`，登录路径也不要求本地 2FA（认证在 IdP）。
+- 管理员默认要求 2FA：`is_required_for_role(admin)=True`。默认只在登录响应标
+  `two_factor_setup_required=true` 提示（不拦截），因为存量部署升级后若直接拦截会
+  把全体管理员锁死；需要硬拦时开 `TOTP_ENFORCE_ADMIN_BINDING=True`，首次登录返回 403
+  + 10 分钟 `setup_token`（JWT type=`totp_setup`，只能用于 setup/bind/status，不能解绑）。
+- 登录第二因素复用 `login_attempts`（键仍是 `IP|用户名`）：密码通过但等待/未通过
+  第二因素**不清零**失败计数；错误 TOTP / 重放 / 错误备份码都 `record_login_failure`，
+  5 次后与密码错误同一把锁（429）。第一因素通过但缺验证码时返回 200
+  `two_factor_required=true` 且不签发任何 token（不记失败、不审计为 success）。
+- 防重放靠 `user_totp.last_used_step`：成功登录记下命中步号，`step <= last_used_step`
+  直接拒（窗口 ±1 仍允许，但同一码只能用一次）。**bind 不要记 last_used_step** ——
+  否则用户「刚输完当前码绑定，立刻用同一个码登录」会被判重放（实测踩到）。
+- 备份码 PBKDF2 + 每人独立 salt 存哈希 JSON 列表，校验成功就移除该哈希（一次性，
+  并发靠 `SELECT ... FOR UPDATE` 串行化）；明文只在 bind/regenerate 响应出现一次。
+  TOTP 密钥 Fernet 加密落库（复用 core/encryption）。
+- 管理员重置 = 删 `user_totp` 行 + 目标 `token_version + 1`（旧会话立即失效）；审计
+  `2fa_reset` 记在**操作者**名下、detail 写目标用户；解绑/绑定/校验失败分别写
+  `2fa_unbind/2fa_bind/2fa_verify`。
+- 二维码用 `qrcode` 的 SVG 工厂（纯标准库 XML，不依赖 Pillow）；缺包时降级只回密钥与
+  otpauth URI，不能因此让 setup 500。前端 axios 拦截器对 `/auth/login` 的 401 不能再
+  自动拿旧 refresh 重试（否则第二因素输错会被刷新逻辑吞掉）。
+
+### 86. 慢日志文本导入：解析、幂等与 rollback 后的对象过期
+
+- 三种格式：`mysql_slow`（`# Time` / `# Query_time` / SQL 块，`use db` 影响后续条目，
+  `# administrator command` 不是慢 SQL）、`aliyun_rds` / `tencent_cdb`（带表头 CSV/TSV，
+  中英文列名别名识别，耗时列按表头单位换算，裸列名按毫秒；腾讯云「原生格式」就是
+  MySQL slow log，自动按 `mysql_slow` 解析）。
+- 归因不另写一套：`SlowQueryAttributionService.build_attribution()` 是唯一聚合入口
+  （补 `digest` = 指纹 sha1 前 16 位、建议、表维度、结论），实时采集与导入共用。
+- 幂等键 `(instance_id, content_sha256)` 唯一：重复上传返回历史 `result_json` 并标
+  `duplicate=true`、`duplicate_of`；并发重复导入靠唯一键兜底。**捕获 IntegrityError
+  后 `rollback()` 会让 session 里所有 ORM 对象过期**，再访问 `inst.name` / `user.id`
+  同步懒加载直接 `MissingGreenlet` —— 必须在可能 rollback 前把标量取成局部变量，
+  目录导入这一层同理。
+- 脱敏在入库前完成：`mask_sql_literals()` 把字符串/数字/十六进制换 `?`（保留 `'?'`
+  形态），预览/指纹/结果 JSON/审计 detail 全用脱敏后的文本；原始 SQL 与字面量不落库。
+- 失败要显式：超大小/行数 413（`FILE_TOO_LARGE` / `LINE_LIMIT_EXCEEDED`）；表头缺列、
+  格式不识别、全部坏行 400（`NO_VALID_ENTRIES` 带 `bad_lines` 与 `bad_samples`），
+  失败不落 `slow_log_imports` 记录（只写 fail 审计）。
+- 目录拉取默认禁用（`SLOW_LOG_IMPORT_DIR` 为空即 400）；路径 `resolve()` 后必须仍在
+  根目录之下（防 `../` 与符号链接逃逸），单次文件数上限 `SLOW_LOG_IMPORT_DIR_MAX_FILES`。
+
 ---
 
-*最后更新：2027-01-02（运维区治理：gh-ost/归档 prod 门禁 + 审计与变更时间轴 + alter 校验 + gh-ost 路径白名单；
-DDL/归档任务状态落 `ops_tasks` 并做启动对账；新增 1 表共 61 张，init_db.sql 重新导出；
-PG 协议族接入工单执行（#11）；CI 只读 SQL 审核端点 + SQL/MyBatis 批量扫描（#13）；
-sqlglot 影子双跑与统计（#12）；新增 2 服务 2 路由 2 套件，回归套件 36 套 / 309 路由 / 87 service）*
+*最后更新：2027-01-02（issue #14–#18 全部修复：ChatOps 工单查询/审批/驳回（二次确认落库）；
+敏感数据分类分级 L1–L4 与模板（策略联动 L4 禁查 + L3 导出必脱敏）；实例账号与参数只读巡检；
+本地账号 TOTP 2FA（备份码/管理员重置/严格模式/限流）；云 RDS 慢日志文本导入（三格式解析 +
+digest 归因复用 + 幂等 + 脱敏 + 坏行统计）；新增 4 表共 65 张 / 5 服务 / 3 路由模块 / 5 套件，
+回归套件 41 套 / 331 路由 / 92 service / 32 模型文件，init_db.sql 已重新导出）*

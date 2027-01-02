@@ -6,14 +6,14 @@
 
 ---
 
-## 一、规模（2026-12-10 实测，非估算）
+## 一、规模（2027-01-02 实测，非估算）
 
 | 维度 | 数值 | 口径 |
 |---|---|---|
-| 后端 API | **309 条**（254 个不同路径） | `main.app.routes` 中 `/api/*` |
-| 后端模块 | **38 个** endpoint 模块 | `api/v1/router.py` |
-| Service | **81 个**顶层文件 | `services/*.py` |
-| ORM 表 | **61 张** | `models/*.py` 的 `__tablename__` |
+| 后端 API | **331 条**（275 个不同路径） | `main.app.routes` 中 `/api/*` |
+| 后端模块 | **41 个** endpoint 模块 | `api/v1/router.py` |
+| Service | **92 个**顶层文件 | `services/*.py` |
+| ORM 表 | **65 张** | `models/*.py` 的 `__tablename__` |
 | 指标规格 | **167 个** `dbm_*` 指标 | `services/metrics/specs/` |
 | 支持数据库 | **13 种** | 连接表单下拉，见第五节 |
 | 前端路由 | **42 条**（38 业务页 + 登录 + SSO 回调 + 2 条兼容旧链接） | `frontend/src/router/index.ts` |
@@ -33,7 +33,7 @@ flowchart TB
         TOK["API Token<br/>脚本 / CI 调用"]
     end
 
-    subgraph L2["② 接口层 · FastAPI :8000（309 条路由 / 39 模块）"]
+    subgraph L2["② 接口层 · FastAPI :8000（331 条路由 / 41 模块）"]
         direction LR
         G1["认证域<br/>auth · users · sso · approval"]
         G2["数据域<br/>query · instances · schema_diff · export"]
@@ -42,7 +42,7 @@ flowchart TB
         G5["AIOps 域<br/>aiops · alert · slo · cases · triage"]
     end
 
-    subgraph L3["③ 服务层（87 个 service）"]
+    subgraph L3["③ 服务层（92 个 service）"]
         direction LR
         POL["DataAccessPolicy<br/>表列 + 行过滤 + 脱敏"]
         EXEC["db_executor<br/>13 种库适配"]
@@ -54,7 +54,7 @@ flowchart TB
 
     subgraph L4["④ 存储层"]
         direction LR
-        META[("元数据库 MySQL<br/>61 张表")]
+        META[("元数据库 MySQL<br/>65 张表")]
         BIZ[("业务库 13 种<br/>被管实例")]
         TSDB[("VictoriaMetrics :8428<br/>时序指标")]
     end
@@ -245,23 +245,23 @@ flowchart TB
 
 ---
 
-## 八、数据模型（61 张表）分组
+## 八、数据模型（65 张表）分组
 
 | 组 | 张数 | 表 |
 |---|---|---|
-| 身份与权限 | 10 | `users` `api_tokens` `sso_providers` `instance_permissions` `user_instance_access` `approval_templates` `token_revocations` `login_attempts` `sso_auth_states` `sso_login_codes` |
+| 身份与权限 | 11 | `users` `api_tokens` `user_totp` `sso_providers` `instance_permissions` `user_instance_access` `approval_templates` `token_revocations` `login_attempts` `sso_auth_states` `sso_login_codes` |
 | 资产与元数据 | 5 | `db_instances` `db_connections` `instance_databases` `instance_tables` `instance_topology` |
 | 查询与审计 | 4 | `audit_logs` `slow_queries` `query_favorites` `sql_audit_rules` |
 | 工单与审批 | 6 | `sql_workflows` `workflow_approvals` `workflow_execution_attempts` `workflow_rollback_plans` `instance_execution_leases` `scheduler_leases` |
-| 数据安全 | 1 | `masking_rules` |
+| 数据安全 | 2 | `masking_rules` `data_classifications` |
 | 运维任务 | 8 | `scheduled_tasks` `task_executions` `scheduled_backups` `backup_tasks` `switchover_tasks` `change_events` `tablespace_snapshots` `ops_tasks` |
 | 告警与 SLO | 6 | `alert_channels` `alert_rules` `alert_events` `alert_rule_templates` `alert_triage_reports` `maintenance_windows` |
 | 值班与升级 | 4 | `oncall_schedules` `oncall_overrides` `escalation_policies` `alert_escalation_logs` |
 | 剧本编排 | 3 | `playbooks` `playbook_runs` `playbook_step_runs` |
-| AIOps 诊断 | 7 | `ai_diagnosis_reports` `ai_remediation_actions` `ai_action_verifications` `ai_inspection_reports` `ai_conversations` `ai_messages` `incident_cases` |
+| AIOps 诊断 | 8 | `ai_diagnosis_reports` `ai_remediation_actions` `ai_action_verifications` `ai_inspection_reports` `ai_conversations` `ai_messages` `incident_cases` `slow_log_imports` |
 | 知识库 | 4 | `kb_articles` `kb_categories` `kb_sections` `kb_embeddings` |
 | 指标与 SLO | 2 | `metric_targets` `slo_definitions` |
-| ChatOps | 1 | `chatops_users` |
+| ChatOps | 2 | `chatops_users` `chatops_confirmations` |
 
 ---
 
@@ -312,6 +312,8 @@ flowchart TB
 | 条件与排序列判定（侧信道） | [IMPLICIT-COLUMN](IMPLICIT-COLUMN-2026-12-01.md) |
 | 行级过滤（SQL 改写） | [ROW-LEVEL-FILTER](ROW-LEVEL-FILTER-2026-12-01.md) |
 | 统一数据访问策略对象 | [DATA-ACCESS-POLICY](DATA-ACCESS-POLICY-2026-12-01.md) |
+| 本地账号 TOTP 二次验证 | [TOTP-2FA](TOTP-2FA-2027-01-02.md) |
+| 云 RDS 慢日志文本导入 | [SLOW-LOG-IMPORT](SLOW-LOG-IMPORT-2027-01-02.md) |
 | 切换编排（主从 / MGR / DG） | [SWITCHOVER](SWITCHOVER-2026-11-30.md) |
 | 环境迁移与一键部署 | [ENV-MIGRATION](ENV-MIGRATION-2026-11-30.md) |
 | 表结构对比 | [SCHEMA-DIFF](SCHEMA-DIFF-2026-11-28.md) |
